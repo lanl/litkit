@@ -49,7 +49,7 @@ from litkit.segments import (
     save_checkpoint as seg_save_checkpoint,
 )
 from litkit.build.helpers import (
-    pack_paragraphs,
+    pack_body,
     dedupe_papers_with_doc_ids,
     dedupe_chunks_with_doc_ids,
 )
@@ -94,7 +94,7 @@ def iter_tar_articles(
         # Sequential path for compressed tars (or when parallel disabled)
         for tarinfo, fobj in iter_tar_xml_streams(tar_path):
             try:
-                article_meta = parse_xml_fileobj(fobj)
+                article_meta = parse_xml_fileobj(fobj, tarinfo.name)
                 if article_meta is not None:
                     # Wrap TarInfo in SimpleNamespace for consistent interface
                     member_meta = SimpleNamespace(
@@ -380,8 +380,8 @@ def process_tar_files(
                     # New paper: use current path as canonical doc_id
                     canon_doc_id = str(f)
                     cur.execute(
-                        "INSERT INTO papers(doc_id, pmid, pmcid, title, abstract) VALUES (?,?,?,?,?)",
-                        (canon_doc_id, pmid, pmcid, meta["title"], meta["abstract"]),
+                        "INSERT INTO papers(doc_id, pmid, pmcid, title, abstract, source_path) VALUES (?,?,?,?,?,?)",
+                        (canon_doc_id, pmid, pmcid, meta["title"], meta["abstract"], meta.get("source_path")),
                     )
                     pid = cur.lastrowid
                 
@@ -426,28 +426,14 @@ def process_tar_files(
                 paper_texts_buf.append(ta_ab)
                 paper_doc_ids_buf.append(canon_doc_id)
                 
-                proposed_chunks = []
-                if ta_ab:
-                    proposed_chunks.append((-1, ta_ab))
-                
-                paras = meta["paragraphs"] or ([ab] if ab else [])
-                chunks = (
-                    pack_paragraphs(
-                        paras,
-                        max_chars=chunk_target_chars,
-                        min_chars=chunk_min_chars,
-                        overlap_chars=chunk_overlap,
-                    )
-                    if paras
-                    else []
-                )
-                for ord_i, ch in enumerate(chunks):
-                    proposed_chunks.append((ord_i, ch))
-                
-                for ord_i, text_i in proposed_chunks:
+                body = pack_body(meta, chunk_target_chars, chunk_min_chars, chunk_overlap)
+                proposed_chunks = [(-1, ta_ab, None)] if ta_ab else []
+                proposed_chunks.extend((i, text, page) for i, (text, page) in enumerate(body))
+
+                for ord_i, text_i, page in proposed_chunks:
                     cur.execute(
-                        "INSERT INTO chunks(paper_id, ord, text) VALUES (?,?,?)",
-                        (pid, ord_i, text_i),
+                        "INSERT INTO chunks(paper_id, ord, text, page) VALUES (?,?,?,?)",
+                        (pid, ord_i, text_i, page),
                     )
                     cid = cur.lastrowid
                     chunk_ids_buf.append(cid)

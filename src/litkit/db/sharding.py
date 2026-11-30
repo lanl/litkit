@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+from litkit.db.schema import citation_columns
+
 
 # ---------------------------------------------------------------------------
 # Shard Path Utilities
@@ -123,18 +125,20 @@ def merge_shard_databases(
                     "SELECT COUNT(*) FROM files"
                 ).fetchone()[0]
                 
+                source_path, page = citation_columns(main_conn, shard_alias)
+
                 # 1) BULK MERGE PAPERS
                 # Insert papers that don't already exist (by doc_id)
                 main_cur.execute(f"""
                     INSERT OR IGNORE INTO papers(
-                        doc_id, pmid, pmcid, title, abstract, in_index
+                        doc_id, pmid, pmcid, title, abstract, source_path, in_index
                     )
-                    SELECT s.doc_id, s.pmid, s.pmcid, s.title, s.abstract, 0
-                    FROM {shard_alias}.papers s
-                    WHERE s.doc_id IS NOT NULL 
-                      AND s.doc_id != ''
+                    SELECT p.doc_id, p.pmid, p.pmcid, p.title, p.abstract, {source_path}, 0
+                    FROM {shard_alias}.papers p
+                    WHERE p.doc_id IS NOT NULL
+                      AND p.doc_id != ''
                       AND NOT EXISTS (
-                          SELECT 1 FROM papers m WHERE m.doc_id = s.doc_id
+                          SELECT 1 FROM papers m WHERE m.doc_id = p.doc_id
                       )
                 """)
                 
@@ -151,13 +155,13 @@ def merge_shard_databases(
                 
                 # Insert chunks with remapped paper_id
                 main_cur.execute(f"""
-                    INSERT OR IGNORE INTO chunks(paper_id, ord, text, in_index)
-                    SELECT pm.main_pid, sc.ord, sc.text, 0
-                    FROM {shard_alias}.chunks sc
-                    JOIN {temp_map_table} pm ON pm.shard_pid = sc.paper_id
+                    INSERT OR IGNORE INTO chunks(paper_id, ord, text, page, in_index)
+                    SELECT pm.main_pid, c.ord, c.text, {page}, 0
+                    FROM {shard_alias}.chunks c
+                    JOIN {temp_map_table} pm ON pm.shard_pid = c.paper_id
                     WHERE NOT EXISTS (
                         SELECT 1 FROM chunks mc 
-                        WHERE mc.paper_id = pm.main_pid AND mc.ord = sc.ord
+                        WHERE mc.paper_id = pm.main_pid AND mc.ord = c.ord
                     )
                 """)
                 

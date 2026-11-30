@@ -24,7 +24,7 @@ from litkit.index import (
     auto_set_nprobe,
     PQ_BITS,
 )
-from litkit.build.helpers import pack_paragraphs, ensure_parent, maybe_fsync_dir
+from litkit.build.helpers import pack_body, ensure_parent, maybe_fsync_dir
 from litkit.ingest import iter_tar_paths
 from litkit.ingest.ingest import (
     count_tar_xml_members,
@@ -200,26 +200,16 @@ def train_ivfpq_index(
         train_total = sum(int(x.shape[0]) for x in X_train_list)
         
         for tpath in tar_paths_list:
-            for _member, fobj in iter_tar_xml_streams(tpath):
+            for member, fobj in iter_tar_xml_streams(tpath):
                 try:
-                    meta = parse_xml_fileobj(fobj)
+                    meta = parse_xml_fileobj(fobj, member.name)
                     if not meta:
                         continue
                     
-                    paras = meta["paragraphs"] or (
-                        [meta["abstract"]] if meta["abstract"] else []
-                    )
-                    chunks = (
-                        pack_paragraphs(
-                            paras,
-                            max_chars=chunk_target_chars,
-                            min_chars=chunk_min_chars,
-                            overlap_chars=chunk_overlap,
-                        )
-                        if paras
-                        else []
-                    )
-                    
+                    chunks = [
+                        text for text, _ in pack_body(meta, chunk_target_chars, chunk_min_chars, chunk_overlap)
+                    ]
+
                     if chunks and papers_used < target_papers:
                         sel = (
                             chunks

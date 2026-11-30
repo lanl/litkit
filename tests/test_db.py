@@ -161,3 +161,41 @@ def test_chunk_ids_to_paper_ids_batches_at_500(conn):
 
 def test_chunk_ids_to_paper_ids_empty(conn):
     assert chunk_ids_to_paper_ids(conn, []) == {}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_merge_and_retrieve_chunk_citation(tmp_path, legacy):
+    from litkit.db import merge_shard_databases
+    from litkit.retrieval import get_chunks
+
+    path = tmp_path / "litkit_shard_00.sqlite3"
+    shard = init_db(path)
+    shard.execute("INSERT INTO papers(id, doc_id, source_path) VALUES (4, 'doc', 'notes/manual.pdf')")
+    shard.execute("INSERT INTO chunks(paper_id, ord, text, page) VALUES (4, 0, 'Stop.', 3)")
+    if legacy:
+        shard.execute("ALTER TABLE papers DROP COLUMN source_path")
+        shard.execute("ALTER TABLE chunks DROP COLUMN page")
+    shard.commit()
+    shard.close()
+
+    if legacy:
+        # Searching an old workspace must also work for a read-only user.
+        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True) as old:
+            row, = get_chunks(old, [1])
+            assert (row["text"], row["source_path"], row["page"]) == ("Stop.", None, None)
+        old.close()
+    main = init_db(tmp_path / "main.sqlite3")
+    try:
+        assert merge_shard_databases(main, delete_after_merge=False)["chunks"] == 1
+        row, = get_chunks(main, [1])
+        assert (row["source_path"], row["page"]) == ((None, None) if legacy else ("notes/manual.pdf", 3))
+    finally:
+        main.close()
+
+    migrated = init_db(path)
+    try:
+        assert get_chunks(migrated, [1])[0]["text"] == "Stop."
+        migrated.execute("UPDATE chunks SET page=7")
+        migrated.execute("UPDATE papers SET source_path='new.pdf'")
+    finally:
+        migrated.close()

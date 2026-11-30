@@ -176,6 +176,42 @@ def test_short_jats_paragraphs_reach_the_body_index(isolated_env, tmp_path):
     assert {chunk_id for _, _, chunk_id in rows} <= indexed
 
 
+@pytest.mark.parametrize("extension", [".tar", ".tar.gz"])
+def test_imported_sources_survive_indexing(isolated_env, tmp_path, extension):
+    from litkit.retrieval import get_chunks
+
+    tars = tmp_path / "tars"
+    tars.mkdir()
+    pdf = """<article xmlns="urn:jats"><front><article-meta>
+      <article-id pub-id-type="publisher-id">north/field.PDF</article-id>
+      <title-group><article-title>Field manual</article-title></title-group>
+      <abstract><p>Setup instructions.</p></abstract></article-meta></front>
+      <body><sec sec-type="page"><label>1</label><p>Clean the rim.</p></sec>
+      <sec sec-type="page"><label>2</label></sec>
+      <sec sec-type="page"><label>3</label><sec><p>Level the base.</p></sec></sec>
+      </body></article>"""
+    note = """<article><front><article-meta>
+      <article-id pub-id-type="publisher-id" specific-use="corpus-source">south/note.md</article-id>
+      <title-group><article-title>Logbook</article-title></title-group>
+      </article-meta></front><body><p>Record the time.</p></body></article>"""
+    write_tar(tars / ("inputs" + extension), {
+        "north/field.PDF.xml": pdf,
+        "renamed.xml": note,
+        "journal.xml": note.replace(' specific-use="corpus-source"', ""),
+    })
+    _ok(litkit(isolated_env, "--build-only", "--faiss-writer", "--tar-dir", str(tars), *FLAT))
+    with _db(isolated_env) as conn:
+        ids = [row[0] for row in conn.execute("SELECT id FROM chunks ORDER BY id DESC")]
+        rows = get_chunks(conn, ids)
+    assert [r["id"] for r in rows] == ids
+    assert {(r["text"], r["page"]) for r in rows if r["source_path"] == "north/field.PDF"} == {
+        ("Field manual Setup instructions.", None), ("Clean the rim.", 1), ("Level the base.", 3),
+    }
+    assert {(r["source_path"], r["page"]) for r in rows if r["text"] == "Record the time."} == {
+        ("south/note.md", None), (None, None),
+    }
+
+
 def test_reconcile_only_can_run_without_explicit_writer_flag(built):
     ws, _ = built
     _ok(litkit(ws, "--reconcile-only"))
