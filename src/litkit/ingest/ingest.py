@@ -42,13 +42,14 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 import tarfile
 import threading
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
-from pathlib import Path
-from typing import IO, Any, TypedDict
+from pathlib import Path, PureWindowsPath
+from typing import IO, Any, NotRequired, TypedDict
 
 from lxml import etree
 
@@ -87,6 +88,8 @@ class ArticleMeta(TypedDict):
     title: str
     abstract: str
     paragraphs: list[str]
+    source_path: NotRequired[str]
+    paragraph_pages: NotRequired[list[int | None]]
 
 
 @contextmanager
@@ -117,7 +120,40 @@ def _txt(node: Any) -> str:
     return " ".join(" ".join(node.itertext()).split())
 
 
-def parse_jats(tree: etree._ElementTree) -> ArticleMeta:
+def _source_path(tree: etree._ElementTree, member_name: str) -> str | None:
+    # Earlier text-fetch archives used an unmarked publisher-id and named each
+    # member after the input (e.g. guides/manual.pdf.xml). Journal publisher
+    # IDs otherwise have no relationship to filenames.
+    ids = tree.getroot().findall(
+        "./{*}front/{*}article-meta/{*}article-id[@pub-id-type='publisher-id']"
+    )
+    for node in ids:
+        if node.get("specific-use") == "corpus-source":
+            path = node.text or ""
+            break
+    else:
+        path = member_name.removesuffix(".xml")
+        if (member_name == path or not path.lower().endswith((".md", ".markdown", ".txt", ".pdf"))
+                or not any(node.get("specific-use") is None and node.text == path for node in ids)):
+            return None
+    # Import paths use POSIX separators on every platform.
+    relative = PureWindowsPath(path)
+    if path and not relative.anchor and ".." not in relative.parts:
+        return path
+    return None
+
+
+def _physical_page(paragraph: etree._Element) -> int | None:
+    for section in paragraph.iterancestors("{*}sec"):
+        if section.get("sec-type") == "page":
+            label = section.findtext("{*}label", "").strip()
+            if re.fullmatch(r"[1-9][0-9]{0,8}", label):
+                return int(label)
+            break
+    return None
+
+
+def parse_jats(tree: etree._ElementTree, member_name: str = "") -> ArticleMeta:
     """Parse JATS (N)XML article into metadata and paragraph list.
     Returns: {pmid, pmcid, title, abstract, paragraphs}
     """
@@ -146,6 +182,9 @@ def parse_jats(tree: etree._ElementTree) -> ArticleMeta:
     abstract_nodes = xp('//*[local-name()="abstract"]')
     abstract = _txt(abstract_nodes[0]) if abstract_nodes else ""
 
+    source = _source_path(tree, member_name)
+    pdf = bool(source and source.lower().endswith(".pdf"))
+    pages: list[int | None] = []
     paras: list[str] = []
     # Body paragraphs but not in ref-list/table-wrap/fig/caption
     for p in xp(
@@ -158,14 +197,21 @@ def parse_jats(tree: etree._ElementTree) -> ArticleMeta:
         t = _txt(p)
         if t:
             paras.append(t)
+            if pdf:
+                pages.append(_physical_page(p))
 
-    return {
+    meta: ArticleMeta = {
         "pmid": pmid,
         "pmcid": pmcid,
         "title": title or "",
         "abstract": abstract or "",
         "paragraphs": paras,
     }
+    if source:
+        meta["source_path"] = source
+    if pdf:
+        meta["paragraph_pages"] = pages
+    return meta
 
 
 def parse_pubmed(tree: etree._ElementTree) -> ArticleMeta:
@@ -186,7 +232,7 @@ def parse_pubmed(tree: etree._ElementTree) -> ArticleMeta:
     }
 
 
-def parse_xml_fileobj(fobj: IO[bytes]) -> ArticleMeta | None:
+def parse_xml_fileobj(fobj: IO[bytes], member_name: str = "") -> ArticleMeta | None:
     """Parse a single XML/JATS/PubMed record from an open binary file-like object.
 
     This uses a defensive lxml parser (recovery enabled; entity resolution, DTD
@@ -222,16 +268,16 @@ def parse_xml_fileobj(fobj: IO[bytes]) -> ArticleMeta | None:
         tree = etree.parse(fobj, parser=parser)
     except Exception:
         return None
-    return _parse_tree(tree)
+    return _parse_tree(tree, member_name)
 
 
-def _parse_tree(tree: etree._ElementTree) -> ArticleMeta | None:
+def _parse_tree(tree: etree._ElementTree, member_name: str) -> ArticleMeta | None:
     root = tree.getroot()
     rootname = etree.QName(root).localname.lower() if root is not None else ""
-    meta = parse_jats(tree) if rootname == "article" else parse_pubmed(tree)
+    meta = parse_jats(tree, member_name) if rootname == "article" else parse_pubmed(tree)
     # Fallback: sometimes PubMed-ish roots still contain JATS sections
     if not (meta["title"] or meta["abstract"]):
-        meta = parse_jats(tree)
+        meta = parse_jats(tree, member_name)
     if not (meta["title"] or meta["abstract"] or meta["paragraphs"]):
         return None
     return meta
@@ -514,7 +560,7 @@ def _parse_xml_bytes(data: bytes, member_name: str = "") -> tuple[ArticleMeta | 
             dtd_validation=False,
         )
         tree = etree.parse(io.BytesIO(data), parser=parser)
-        result = _parse_tree(tree)
+        result = _parse_tree(tree, member_name)
     except Exception:
         result = None
     

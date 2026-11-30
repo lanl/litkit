@@ -57,7 +57,7 @@ def _version_banner() -> str:
 import argparse
 import threading
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 
 # Third-party import used early in XML parsing utilities.
@@ -1024,7 +1024,7 @@ def iter_tar_articles(
         # Sequential path for compressed tars (or when parallel disabled)
         for tarinfo, fobj in d.iter_tar_xml_streams(tar_path):
             try:
-                article_meta = d.parse_xml_fileobj(fobj)
+                article_meta = d.parse_xml_fileobj(fobj, tarinfo.name)
                 if article_meta is not None:
                     # Wrap TarInfo in SimpleNamespace for consistent interface
                     member_meta = SimpleNamespace(
@@ -1588,7 +1588,7 @@ def search_chunks_constrained(
     )
 
 
-def get_chunks(conn, ids: list[int]) -> list[dict[str, str]]:
+def get_chunks(conn, ids: list[int]) -> list[dict[str, Any]]:
     """Thin wrapper: delegates to litkit.retrieval.get_chunks."""
     _load_heavy_deps()  # litkit.retrieval pulls in faiss/numpy
     from litkit.retrieval import get_chunks as retrieval_get_chunks

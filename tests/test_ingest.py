@@ -53,6 +53,20 @@ def test_parse_jats_keeps_nonempty_body_paragraphs_in_order():
     ]
 
 
+def test_corpus_source_marker_precedes_legacy_publisher_id():
+    ids = '<article-id pub-id-type="publisher-id">vendor.pdf</article-id>'
+    marked = '<article-id pub-id-type="publisher-id" specific-use="{}">{}</article-id>'
+
+    def parse(ids):
+        xml = f"<article><front><article-meta>{ids}</article-meta></front><body><p>Text.</p></body></article>"
+        return parse_xml_fileobj(io.BytesIO(xml.encode()), "vendor.pdf.xml")
+
+    assert parse(ids + marked.format("corpus-source", "manuals/gauge.pdf"))["source_path"] == "manuals/gauge.pdf"
+    assert "source_path" not in parse(marked.format("other", "vendor.pdf"))
+    for path in ["/home/user/manual.pdf", "../manual.pdf", r"..\manual.pdf", "C:/manual.pdf"]:
+        assert "source_path" not in parse(marked.format("corpus-source", path))
+
+
 def test_parse_jats_whitespace_is_collapsed():
     xml = jats(title="A\n   split\ttitle", abstract="one\n\n two", pmcid="PMC1")
     meta = _parse(xml)

@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS papers (
   pmcid TEXT,
   title TEXT,
   abstract TEXT,
+  source_path TEXT,
   in_index INTEGER DEFAULT 0        -- 0=not yet in FAISS, 1=added
 );
 CREATE TABLE IF NOT EXISTS chunks (
@@ -26,6 +27,7 @@ CREATE TABLE IF NOT EXISTS chunks (
   paper_id INTEGER NOT NULL,
   ord INTEGER NOT NULL,
   text TEXT NOT NULL,
+  page INTEGER,
   in_index INTEGER DEFAULT 0,       -- 0=not yet in FAISS, 1=added
   FOREIGN KEY(paper_id) REFERENCES papers(id)
 );
@@ -47,8 +49,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS papers_doc_id_uq ON papers(doc_id) WHERE doc_i
 # Schema Migration
 # ---------------------------------------------------------------------------
 
+def citation_columns(conn: sqlite3.Connection, schema: str = "main") -> tuple[str, str]:
+    """Select available citation fields without writing to old indexes or producer shards."""
+    paper_cols = {row[1] for row in conn.execute(f"PRAGMA {schema}.table_info(papers)")}
+    chunk_cols = {row[1] for row in conn.execute(f"PRAGMA {schema}.table_info(chunks)")}
+    return ("p.source_path" if "source_path" in paper_cols else "NULL",
+            "c.page" if "page" in chunk_cols else "NULL")
+
+
 def ensure_in_index_columns(conn: sqlite3.Connection) -> None:
-    """Idempotent migration: ensure `in_index` and `doc_id` columns exist.
+    """Add missing index, document identity and citation columns to writable databases.
     
     This handles databases created before these columns were added to the
     schema. Safe to call on every database open.
@@ -61,6 +71,10 @@ def ensure_in_index_columns(conn: sqlite3.Connection) -> None:
         if "in_index" not in cols:
             cur.execute(f"ALTER TABLE {table} ADD COLUMN in_index INTEGER DEFAULT 0")
     
+        column, sql_type = ("source_path", "TEXT") if table == "papers" else ("page", "INTEGER")
+        if column not in cols:
+            cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+
     # Ensure doc_id column exists on papers table (for multi-producer deduplication)
     papers_cols = {row[1] for row in cur.execute("PRAGMA table_info(papers)")}
     if "doc_id" not in papers_cols:

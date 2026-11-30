@@ -12,7 +12,10 @@ Functions:
 from __future__ import annotations
 
 import os
+from itertools import groupby
 from pathlib import Path
+
+from litkit.ingest.ingest import ArticleMeta
 
 # Default chunking parameters (can be overridden via args)
 CHUNK_TARGET_CHARS = 1200
@@ -66,6 +69,20 @@ def pack_paragraphs(
             tail = chunks[i - 1][-overlap_chars:]
             out.append((tail + " " + chunks[i]).strip())
         chunks = out
+    return chunks
+
+
+def pack_body(meta: ArticleMeta, max_chars: int, min_chars: int, overlap_chars: int) -> list[tuple[str, int | None]]:
+    """Pack the body for indexing and training, keeping PDF overlap on one page."""
+    paragraphs = meta["paragraphs"] or ([meta["abstract"]] if meta["abstract"] else [])
+    pages = meta.get("paragraph_pages")
+    if not pages:
+        return [(text, None) for text in pack_paragraphs(paragraphs, max_chars, min_chars, overlap_chars)]
+
+    chunks = []
+    for page, group in groupby(zip(pages, paragraphs, strict=True), key=lambda item: item[0]):
+        texts = [paragraph for _, paragraph in group]
+        chunks.extend((text, page) for text in pack_paragraphs(texts, max_chars, min_chars, overlap_chars))
     return chunks
 
 

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import faiss
 import numpy as np
 
+from litkit.db.schema import citation_columns
 from litkit.retrieval.helpers import (
     avg_chunks_for_papers,
 )
@@ -289,7 +290,7 @@ def search_chunks_constrained(
     return out, meta
 
 
-def get_chunks(conn, ids: list[int]) -> list[dict[str, str]]:
+def get_chunks(conn, ids: list[int]) -> list[dict[str, Any]]:
     """Retrieve chunk rows joined with paper metadata.
     
     Preserves input `ids` order.
@@ -300,14 +301,15 @@ def get_chunks(conn, ids: list[int]) -> list[dict[str, str]]:
     
     Returns:
         List of dicts with keys:
-        id, paper_id, ord, text, paper_title, pmid, pmcid
+        id, paper_id, ord, text, paper_title, pmid, pmcid, source_path, page
     """
     if not ids:
         return []
     marks = ",".join("?" for _ in ids)
     cur = conn.cursor()
+    source_path, page = citation_columns(conn)
     cur.execute(
-        f"""SELECT c.id, c.paper_id, c.ord, c.text, p.title, p.pmid, p.pmcid
+        f"""SELECT c.id, c.paper_id, c.ord, c.text, p.title, p.pmid, p.pmcid, {source_path}, {page}
             FROM chunks c JOIN papers p ON p.id=c.paper_id
             WHERE c.id IN ({marks})""",
         ids,
@@ -327,5 +329,7 @@ def get_chunks(conn, ids: list[int]) -> list[dict[str, str]]:
             "paper_title": row[4] or "",
             "pmid": row[5] or "",
             "pmcid": row[6] or "",
+            "source_path": row[7],
+            "page": row[8],
         })
     return out
