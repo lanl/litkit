@@ -7,7 +7,7 @@ internal versions are summarized under 0.3.33.
 ## [Unreleased]
 
 ### Fixed
-- `query_terms()` and `find_rare_terms()` now retain 3–4 character all-uppercase acronyms (such as `HIV` and `EGFR`) through Stage-2 lexical front-loading, normalize Unicode variants before tokenizing, and ignore punctuation-only tokens. (#9)
+- `query_terms()`, `find_rare_terms()`, and Stage-2 lexical front-loading now retain 3–4 character all-uppercase acronyms (such as `HIV` and `EGFR`) with word-boundary matching, prioritize digit/hyphen and long-term matches ahead of acronyms, and normalize SQLite-compatible dashes and subscripts before tokenizing. (#9)
 
 ## [0.3.36] - 2026-11-30
 

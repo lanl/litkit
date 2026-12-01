@@ -15,52 +15,84 @@ _STOPWORDS = {
     "about", "does", "what", "when", "where", "which", "who", "whom",
     "whose", "why", "how", "are", "is", "was", "were", "be", "been",
     "being", "of", "on", "in", "to", "a", "an", "as", "by", "at", "it",
-    "its", "their", "them", "we", "you", "i",
+    "its", "their", "them", "we", "you", "i", "can", "did", "not", "may",
+    "has", "had", "but", "all", "one", "use", "will",
 }
 
+_ACRONYM_MAX_LEN = 4
+_ALPHA_WORD_RE = re.compile(r"[A-Za-z]+")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*")
-_UNICODE_NORM_TRANS = str.maketrans(
+_EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[A-Za-z0-9])[\u2012\u2013](?=[A-Za-z0-9])")
+
+# Single source of truth shared by sqlite_norm_expr() and normalize_for_search_py().
+_SQLITE_NORM_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("\u00ad", ""),   # soft hyphen (strip)
+    ("\u2010", "-"),  # hyphen
+    ("\u2011", "-"),  # non-breaking hyphen
+    ("\u2012", "-"),  # figure dash
+    ("\u2013", "-"),  # en dash
+    ("\u2014", "-"),  # em dash
+    ("\u2212", "-"),  # minus sign
+    *zip("₀₁₂₃₄₅₆₇₈₉", "0123456789", strict=True),
+)
+_SQLITE_NORM_TRANS = str.maketrans(dict(_SQLITE_NORM_REPLACEMENTS))
+
+# Tokenization mapping derived from _SQLITE_NORM_REPLACEMENTS (no NFKC until #20):
+# em dashes separate words instead of joining them, and en/figure dashes are handled
+# contextually so "Michaelis–Menten" joins while "cells – specifically" splits.
+_TOKENIZE_TRANS = str.maketrans(
     {
-        "\u00ad": "",   # soft hyphen (strip)
-        "\u2010": "-",  # hyphen
-        "\u2011": "-",  # non-breaking hyphen
-        "\u2012": "-",  # figure dash
-        "\u2013": "-",  # en dash
-        "\u2014": "-",  # em dash
-        "\u2212": "-",  # minus sign
-        **dict(zip("₀₁₂₃₄₅₆₇₈₉", "0123456789", strict=True)),
+        **{
+            ch: repl
+            for ch, repl in _SQLITE_NORM_REPLACEMENTS
+            if ch not in ("\u2012", "\u2013", "\u2014")
+        },
+        "\u2014": " ",
     }
 )
 
 
-def _normalize_unicode(s: str) -> str:
-    """Normalize NFKC forms, hyphen/dash variants, and subscript digits."""
-    return unicodedata.normalize("NFKC", s).translate(_UNICODE_NORM_TRANS)
+def _normalize_for_tokenize(s: str) -> str:
+    """Normalize SQLite-compatible dashes/subscripts without fusing prose."""
+    out = s.translate(_TOKENIZE_TRANS)
+    out = _EN_FIGURE_DASH_BETWEEN_ALNUM_RE.sub("-", out)
+    return out.replace("\u2012", " ").replace("\u2013", " ")
+
+
+def _is_all_caps_prose(s: str) -> bool:
+    """Detect all-caps sentences/headings where uppercase does not mark acronyms."""
+    if any(ch.isascii() and ch.islower() for ch in s):
+        return False
+    words = [w for w in _ALPHA_WORD_RE.findall(s) if len(w) >= 2]
+    if not words:
+        return False
+    return any(
+        (w.lower() in _STOPWORDS and w.lower() != "and") or len(w) > _ACRONYM_MAX_LEN
+        for w in words
+    )
 
 
 def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
-    """Extract normalized query terms paired with an all-uppercase flag.
+    """Extract normalized query terms paired with an acronym flag.
 
-    Normalizes Unicode compatibility forms, hyphen variants, and subscript
-    digits before tokenizing ASCII alphanumeric/hyphen/underscore words of at
-    least 3 characters, checking uppercase status before lowercasing.
+    Applies SQLite-compatible dash and subscript normalization (without NFKC)
+    before tokenizing ASCII alphanumeric/hyphen/underscore words of at least 3
+    characters, checking uppercase status before lowercasing. All-uppercase
+    3-4 character tokens are flagged as acronyms unless the input is all-caps
+    prose.
     """
+    normalized = _normalize_for_tokenize(s)
+    allow_acronyms = not _is_all_caps_prose(normalized)
     out: list[tuple[str, bool]] = []
     seen: set[str] = set()
-    for w in _TOKEN_RE.findall(_normalize_unicode(s)):
+    for w in _TOKEN_RE.findall(normalized):
         if len(w) < 3:
             continue
         lowered = w.lower()
         if lowered in _STOPWORDS or lowered in seen:
             continue
-        is_acronym = w.isupper()
-        if (
-            len(w) >= 5
-            or is_acronym
-            or any(ch.isdigit() for ch in w)
-            or "_" in w
-            or "-" in w
-        ):
+        is_acronym = allow_acronyms and w.isupper() and len(w) <= _ACRONYM_MAX_LEN
+        if len(w) >= 5 or is_acronym or any(ch.isdigit() for ch in w) or "_" in w or "-" in w:
             seen.add(lowered)
             out.append((lowered, is_acronym))
     return out
@@ -69,11 +101,12 @@ def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
 def query_terms(s: str) -> list[str]:
     """Extract meaningful query terms from a string.
 
-    Normalizes Unicode variants, extracts hyphen/underscore-joined ASCII
-    alphanumeric tokens of 3+ characters, filters out stopwords, and lowercases
-    kept terms while preserving order. Keeps tokens that are:
+    Normalizes SQLite-compatible dashes and subscript digits, extracts
+    hyphen/underscore-joined ASCII alphanumeric tokens of 3+ characters,
+    filters out stopwords, and lowercases kept terms while preserving order.
+    Keeps tokens that are:
     - 5+ characters long
-    - All uppercase (checked before lowercasing)
+    - 3-4 character all-uppercase acronyms (unless input is all-caps prose)
     - Contain digits
     - Contain underscores or hyphens
 
@@ -101,21 +134,8 @@ def sqlite_norm_expr(field: str = "text") -> str:
         SQL expression string
     """
     f = f"lower({field})"
-    # Hyphen/minus variants: U+2010..U+2014, U+2212, plus soft hyphen
-    for ch, repl in [
-        ("\u00ad", ""),      # soft hyphen (strip)
-        ("\u2010", "-"),     # hyphen
-        ("\u2011", "-"),     # non-breaking hyphen
-        ("\u2012", "-"),     # figure dash
-        ("\u2013", "-"),     # en dash
-        ("\u2014", "-"),     # em dash
-        ("\u2212", "-"),     # minus sign
-    ]:
+    for ch, repl in _SQLITE_NORM_REPLACEMENTS:
         f = f"replace({f}, '{ch}', '{repl}')"
-    # Subscript digits → ASCII
-    subs = "₀₁₂₃₄₅₆₇₈₉"
-    for d_sub, d in zip(subs, "0123456789", strict=False):
-        f = f"replace({f}, '{d_sub}', '{d}')"
     return f
 
 
@@ -148,7 +168,7 @@ def normalize_for_search_py(s: str) -> str:
     Returns:
         Normalized string
     """
-    return _normalize_unicode(s).lower()
+    return unicodedata.normalize("NFKC", s).lower().translate(_SQLITE_NORM_TRANS)
 
 
 def avg_chunks_for_papers(

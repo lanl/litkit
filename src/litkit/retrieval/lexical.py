@@ -18,11 +18,14 @@ Design:
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, Protocol
 
 from litkit.retrieval.helpers import (
+    _ACRONYM_MAX_LEN,
     _extract_query_terms,
     escape_like,
     normalize_for_search_py,
@@ -31,6 +34,23 @@ from litkit.retrieval.helpers import (
 
 if TYPE_CHECKING:
     from sqlite3 import Connection
+
+
+@lru_cache(maxsize=256)
+def _word_boundary_re(term: str) -> re.Pattern[str]:
+    # Require ASCII alphanumeric boundaries (matching _TOKEN_RE) so short
+    # acronyms match 'RNA-seq', '(HIV)', and 'TNFα' without matching 'journal'.
+    return re.compile(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])")
+
+
+def _word_match(text: str | None, term: str | None) -> int:
+    if not text or not term:
+        return 0
+    return 1 if _word_boundary_re(term).search(text) else 0
+
+
+def _needs_word_boundary(norm_term: str) -> bool:
+    return norm_term.isascii() and norm_term.isalpha() and len(norm_term) <= _ACRONYM_MAX_LEN
 
 
 @dataclass
@@ -49,7 +69,7 @@ class LexicalConfig:
         allow_global: Force global scope (ignore candidate filter)
         min_term_length: Threshold for long-term fallback
         max_terms: Cap # of rare terms to use
-        require_rare_terms: Retained for config compatibility (long-term fallback always runs)
+        require_rare_terms: Ignored; the long-term fallback runs whenever no digit or hyphen/underscore terms are found
     """
     enabled: bool = True
     cap: int | None = None
@@ -107,10 +127,10 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
     This is a pure function - no DB dependencies, easy to test.
 
     Prioritizes:
-    1. Terms with digits (H1N1, IL-6, CD4)
-    2. Terms with LIKE-sensitive chars (hyphens, underscores, %, \\)
-    3. All-uppercase acronyms of 3+ chars (HIV, EGFR)
-    4. Very long terms (config.min_term_length+) as fallback
+    1. Terms with digits (H1N1, IL-6, CD4) or hyphens/underscores (P-gp, a_b)
+    2. Long terms (config.min_term_length+) as fallback when tier 1 is empty
+    3. 3-4 character all-uppercase acronyms (HIV, EGFR), ordered after higher
+       tiers so they never crowd out digit/hyphen terms or disable fallback
 
     Args:
         question: The user's question
@@ -122,18 +142,20 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
     # Use shared extraction so acronym flags are preserved before lowercasing
     terms = _extract_query_terms(question)
 
-    # Find "rare" terms: digits, LIKE-sensitive chars, or all-uppercase acronyms
-    rare = [
-        t
-        for t, is_acronym in terms
-        if is_acronym
-        or any(ch.isdigit() for ch in t)
-        or any(ch in "-_%\\" for ch in t)
-    ]
+    # Priority 1: digits or hyphens/underscores
+    primary = [t for t, _ in terms if any(ch.isdigit() for ch in t) or any(ch in "-_" for ch in t)]
+    primary_set = set(primary)
 
-    # Fallback: long terms when no rare terms matched
-    if not rare:
-        rare = [t for t, _ in terms if len(t) >= config.min_term_length]
+    # Priority 3: 3-4 char all-uppercase acronyms not already in priority 1
+    acronyms = [t for t, is_acronym in terms if is_acronym and t not in primary_set]
+
+    if primary:
+        rare = primary + acronyms
+    else:
+        # Priority 2 fallback: long terms still run even when acronyms are present
+        long_terms = [t for t, _ in terms if len(t) >= config.min_term_length]
+        long_set = set(long_terms)
+        rare = long_terms + [t for t in acronyms if t not in long_set]
 
     return rare[: config.max_terms]
 
@@ -161,6 +183,7 @@ class SqliteLexicalBackend:
         self.db_conn = db_conn
         self.load_temp_candidates = load_temp_candidates
         self._warn_once = False
+        self.db_conn.create_function("litkit_word_match", 2, _word_match, deterministic=True)
     
     def search(
         self,
@@ -182,22 +205,40 @@ class SqliteLexicalBackend:
         
         scope = "global" if candidate_papers is None else "candidates"
         
-        # Build LIKE clause with normalization
-        norm = sqlite_norm_expr("text")
-        like_parts = [f"{norm} LIKE ? ESCAPE '\\'"] * len(terms)
+        # Build LIKE clause with normalization; short alphabetic terms (such as
+        # 3-4 char acronyms) also require word boundaries so 'rna' does not
+        # match 'journal' or 'internal'.
+        norm = sqlite_norm_expr("c.text")
+        like_parts: list[str] = []
+        params: list[object] = []
+        for t in terms:
+            nt = normalize_for_search_py(t)
+            like_param = f"%{escape_like(nt)}%"
+            if _needs_word_boundary(nt):
+                like_parts.append(
+                    f"({norm} LIKE ? ESCAPE '\\' AND litkit_word_match({norm}, ?))"
+                )
+                params.extend([like_param, nt])
+            else:
+                like_parts.append(f"{norm} LIKE ? ESCAPE '\\'")
+                params.append(like_param)
         like_clause = " OR ".join(like_parts)
-        params = [
-            f"%{escape_like(normalize_for_search_py(t))}%"
-            for t in terms
-        ]
-        
+
         # Title hint for sorting (prefer chunks from papers with matching title)
         title_hint = normalize_for_search_py(terms[0] if terms else "")
-        title_like_param = f"%{escape_like(title_hint)}%" if title_hint else "%"
-        
+        title_norm = sqlite_norm_expr("p.title")
+        if title_hint and _needs_word_boundary(title_hint):
+            title_expr = (
+                f"({title_norm} LIKE ? ESCAPE '\\' AND litkit_word_match({title_norm}, ?))"
+            )
+            title_params: list[object] = [f"%{escape_like(title_hint)}%", title_hint]
+        else:
+            title_expr = f"{title_norm} LIKE ? ESCAPE '\\'"
+            title_params = [f"%{escape_like(title_hint)}%" if title_hint else "%"]
+
         cur = self.db_conn.cursor()
         chunk_ids: list[int] = []
-        
+
         try:
             if scope == "global":
                 cur.execute(
@@ -205,15 +246,15 @@ class SqliteLexicalBackend:
                     SELECT c.id
                     FROM chunks c
                     JOIN papers p ON p.id = c.paper_id
-                    WHERE ({like_clause.replace('text', 'c.text')})
+                    WHERE ({like_clause})
                     ORDER BY (c.ord = -1) DESC,
-                            ({sqlite_norm_expr('p.title')} LIKE ? ESCAPE '\\') DESC,
+                            ({title_expr}) DESC,
                             (p.pmid IS NOT NULL) DESC,
                             (p.pmcid IS NOT NULL) DESC,
                             c.id ASC
                     LIMIT ?
                     """,
-                    params + [title_like_param, config.limit],
+                    params + title_params + [config.limit],
                 )
             else:
                 # Scope to candidate papers
@@ -223,16 +264,16 @@ class SqliteLexicalBackend:
                     SELECT c.id
                     FROM chunks c
                     JOIN papers p ON p.id = c.paper_id
-                    WHERE ({like_clause.replace('text', 'c.text')})
+                    WHERE ({like_clause})
                     AND c.paper_id IN (SELECT id FROM cand_papers)
                     ORDER BY (c.ord = -1) DESC,
-                            ({sqlite_norm_expr('p.title')} LIKE ? ESCAPE '\\') DESC,
+                            ({title_expr}) DESC,
                             (p.pmid IS NOT NULL) DESC,
                             (p.pmcid IS NOT NULL) DESC,
                             c.id ASC
                     LIMIT ?
                     """,
-                    params + [title_like_param, config.limit],
+                    params + title_params + [config.limit],
                 )
             chunk_ids = [row[0] for row in cur.fetchall()]
             
