@@ -397,6 +397,22 @@ def test_numeric_powers_do_not_match_unrelated_integers(lexical_db, sample):
     assert backend.search(terms, None, config).chunk_ids == [20]
 
 
+@pytest.mark.parametrize(
+    ("formatted", "plain"), [("m⁶A", "m6A"), ("m¹A", "m1A"), ("m³C", "m3C"), ("m⁶Am", "m6Am")]
+)
+def test_internal_superscript_is_part_of_a_scientific_identifier(lexical_db, formatted, plain):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, f"Detection of {plain}."), (21, 21, f"Detection of {formatted}.")],
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms(f"What is {formatted}?", config)
+    assert terms == find_rare_terms(f"What is {plain}?", config) == [plain.lower()]
+    assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
+        terms, None, config
+    ).chunk_ids == [20, 21]
+
+
 def test_numbered_scientific_identifiers_keep_priority(lexical_db):
     lexical_db.executemany(
         "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
@@ -486,6 +502,27 @@ def test_single_superscripts_preserve_query_subject_and_identifier(lexical_db, q
         SqliteLexicalBackend(lexical_db, load_temp_candidates).search(terms, None, config).chunk_ids
         == ids
     )
+
+
+def test_number_query_does_not_retrieve_a_flattened_power_or_citation(lexical_db):
+    lexical_db.executemany(
+        "INSERT INTO papers(id,title) VALUES (?,?)", [(4, "10⁶ cells"), (5, "１０６ participants")]
+    )
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,?,0,?)",
+        [
+            (20, 4, "Aliquots contained 10⁶ cells."),
+            (21, 4, "Findings in 106 participants."),
+            (22, 5, "Results for １０６ subjects."),
+            (23, 4, "Gene expression [¹⁰⁶]."),
+        ],
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms("What are the findings in 106 participants?", config)
+    assert terms == ["106"]
+    assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
+        terms, None, config
+    ).chunk_ids == [22, 21]
 
 
 @pytest.mark.parametrize("spelling", ["EGFRᵃ", "EGFR™", "ＥＧＦＲᵇ"])

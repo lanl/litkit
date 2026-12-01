@@ -73,6 +73,31 @@ def _needs_word_boundary(norm_term: str) -> bool:
     return norm_term.isascii() and norm_term.isalpha() and len(norm_term) <= _ACRONYM_MAX_LEN
 
 
+def _number_match(text: object, term: object) -> int:
+    """Match literal or compatibility digits without joining a base to its exponent."""
+    if not isinstance(text, str) or not isinstance(term, str):
+        return 0
+    if term in text:
+        return 1
+    if text.isascii() or term not in normalize_for_search_py(text):
+        return 0
+    return int(term in _query_spellings(text)[0])
+
+
+def _match_spec(term: str) -> tuple[str | None, str]:
+    if _needs_word_boundary(term):
+        return "litkit_word_match", term
+    if term.isdecimal():
+        return "litkit_number_match", term
+    return None, f"%{escape_like(term)}%"
+
+
+def _match_sql(field: str, function: str | None) -> str:
+    if function is not None:
+        return f"{function}({field}, ?)"
+    return f"{sqlite_norm_expr(field)} LIKE ? ESCAPE '\\'"
+
+
 def _has_sql_function(conn: sqlite3.Connection, call: str) -> bool:
     """Check whether the connection can prepare a call with this name and arity."""
     try:
@@ -246,34 +271,12 @@ class SqliteLexicalBackend:
         
         scope = "global" if candidate_papers is None else "candidates"
         
-        # Build LIKE clause with normalization; short alphabetic terms (such as
-        # 3-4 char acronyms) also require word boundaries so 'rna' does not
-        # match 'journal' or 'internal'.
-        norm = sqlite_norm_expr("c.text")
-        like_parts: list[str] = []
-        params: list[object] = []
-        uses_normalizer = uses_word_match = False
-        normalized_terms = [normalize_for_search_py(t) for t in terms]
-        for nt in normalized_terms:
-            if _needs_word_boundary(nt):
-                uses_word_match = True
-                like_parts.append("litkit_word_match(c.text, ?)")
-                params.append(nt)
-            else:
-                uses_normalizer = True
-                like_parts.append(f"{norm} LIKE ? ESCAPE '\\'")
-                params.append(f"%{escape_like(nt)}%")
-        like_clause = " OR ".join(like_parts)
-
-        # Title hint for sorting (prefer chunks from papers with matching title)
-        title_hint = normalized_terms[0]
-        title_norm = sqlite_norm_expr("p.title")
-        if title_hint and _needs_word_boundary(title_hint):
-            title_expr = "litkit_word_match(p.title, ?)"
-            title_params: list[object] = [title_hint]
-        else:
-            title_expr = f"{title_norm} LIKE ? ESCAPE '\\'"
-            title_params = [f"%{escape_like(title_hint)}%" if title_hint else "%"]
+        # Apply the same matching rule to the body and the first term's title hint.
+        specs = [_match_spec(normalize_for_search_py(t)) for t in terms]
+        like_clause = " OR ".join(_match_sql("c.text", name) for name, _ in specs)
+        title_expr = _match_sql("p.title", specs[0][0])
+        params = [value for _, value in specs] + [specs[0][1], config.limit]
+        required = {name for name, _ in specs}
 
         cur = self.db_conn.cursor()
         chunk_ids: list[int] = []
@@ -282,10 +285,11 @@ class SqliteLexicalBackend:
             # Probe only functions this query needs. Replacing an existing one
             # can fail while a client cursor is active, and a locked database
             # must follow the same lexical fallback as the SELECT below.
-            if uses_normalizer and not _has_sql_function(self.db_conn, "litkit_normalize(NULL)"):
+            if None in required and not _has_sql_function(self.db_conn, "litkit_normalize(NULL)"):
                 register_search_normalizer(self.db_conn)
-            if uses_word_match and not _has_sql_function(self.db_conn, "litkit_word_match(NULL, NULL)"):
-                self.db_conn.create_function("litkit_word_match", 2, _word_match, deterministic=True)
+            for name, matcher in (("litkit_word_match", _word_match), ("litkit_number_match", _number_match)):
+                if name in required and not _has_sql_function(self.db_conn, f"{name}(NULL, NULL)"):
+                    self.db_conn.create_function(name, 2, matcher, deterministic=True)
             if scope == "global":
                 cur.execute(
                     f"""
@@ -300,7 +304,7 @@ class SqliteLexicalBackend:
                             c.id ASC
                     LIMIT ?
                     """,
-                    params + title_params + [config.limit],
+                    params,
                 )
             else:
                 # Scope to candidate papers
@@ -319,7 +323,7 @@ class SqliteLexicalBackend:
                             c.id ASC
                     LIMIT ?
                     """,
-                    params + title_params + [config.limit],
+                    params,
                 )
             chunk_ids = [row[0] for row in cur.fetchall()]
             

@@ -46,7 +46,7 @@ _DECIMAL = r"\d+(?:[.,]\d+)?"
 _LENGTH_UNIT = r"[fpnuµμmck]?m"
 _QUANTITY_POWER_RE = re.compile(
     rf"(?<!\w)(?<!\w-)(?:{_DECIMAL}\s*[×·⋅xX-]\s*)?"
-    rf"(?:{_DECIMAL}|(?:{_DECIMAL}\s*)?{_LENGTH_UNIT})[⁺⁻]?[{_SUPERSCRIPT_DIGITS}]+"
+    rf"(?:{_DECIMAL}|(?:{_DECIMAL}\s*)?{_LENGTH_UNIT})[⁺⁻]?[{_SUPERSCRIPT_DIGITS}]+(?!\w)"
 )
 # Both micromolar (µM) and micrometres (µm) become μm in a search. Recognize
 # common units before lowercasing. A bare letter is ambiguous (16S rRNA, 14C).
