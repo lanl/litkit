@@ -38,33 +38,45 @@ _PROSE_WORD_MIN_LEN = 6
 _VOWELS = frozenset("AEIOU")
 _TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*")
 _EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[^\W_])[‒–](?=[^\W_])")
+_SUPERSCRIPT_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
+_SUPERSCRIPTS_RE = re.compile(f"[{_SUPERSCRIPT_DIGITS}⁺⁻]+")
+_NON_SUPERSCRIPT_RE = re.compile(f"[^{_SUPERSCRIPT_DIGITS}⁺⁻]+")
 # Separate numerical powers from identifiers before NFKC flattens their
 # typography. A numeric exponent is not an ordinary integer (10⁶ ≠ 106).
 _DECIMAL = r"\d+(?:[.,]\d+)?"
 _LENGTH_UNIT = r"[fpnuµμmck]?m"
 _QUANTITY_POWER_RE = re.compile(
-    rf"(?<!\w)(?:{_DECIMAL}\s*[×·⋅xX]\s*)?"
-    rf"(?:{_DECIMAL}|(?:{_DECIMAL}\s*)?{_LENGTH_UNIT})[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+"
+    rf"(?<!\w)(?<!\w-)(?:{_DECIMAL}\s*[×·⋅xX-]\s*)?"
+    rf"(?:{_DECIMAL}|(?:{_DECIMAL}\s*)?{_LENGTH_UNIT})[⁺⁻]?[{_SUPERSCRIPT_DIGITS}]+"
 )
-# Signed exponents on units and ionic charges (Ca²⁺) also separate terms.
-_SUPERSCRIPTS_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+")
 # Both micromolar (µM) and micrometres (µm) become μm in a search. Recognize
 # common units before lowercasing. A bare letter is ambiguous (16S rRNA, 14C).
 _MEASUREMENT_RE = re.compile(
-    r"\d+(?:-\d+)?(?:μ[^\W\d_]*|[fpnumk][mglLMs]|cm|[fpnumk]?(?:mol|Hz|Pa|Gy|Sv|Da)|Å)"
+    r"\d+(?:-\d+)?(?:μ[^\W\d_]*|[fpnumk][mglLMs]|cm|[fpnumk](?:mol|Hz|Pa|Gy|Sv|Da)|mol|Å)"
 )
+
+
+def _query_superscript(match: re.Match[str]) -> str:
+    if "⁺" in match[0] or "⁻" in match[0]:
+        return " "
+    # Standalone powers have been removed. After an identifier's final digit,
+    # a pasted citation (IL-6¹, CD4¹) must leave the identifier searchable.
+    if match.start() and match.string[match.start() - 1].isdecimal():
+        return " "
+    return unicodedata.normalize("NFKC", match[0])
 
 
 def _normalize_for_tokenize(s: str) -> str:
     """Normalize compatibility characters while preserving acronym case and prose boundaries."""
     if s.isascii():
         return s
-    s = _QUANTITY_POWER_RE.sub(" ", s)
-    if "⁺" in s or "⁻" in s:
-        s = _SUPERSCRIPTS_RE.sub(lambda m: " " if "⁺" in m[0] or "⁻" in m[0] else m[0], s)
-    s = unicodedata.normalize("NFKC", s).replace("\u00ad", "")
+    # Normalize the context first so e.g. IL‑6 and CD₄ are recognizable while
+    # the superscript itself still carries its typographic information.
+    s = _NON_SUPERSCRIPT_RE.sub(lambda m: unicodedata.normalize("NFKC", m[0]), s)
+    s = s.replace("\u00ad", "")
     s = _EN_FIGURE_DASH_BETWEEN_ALNUM_RE.sub("-", s)
-    return fold_search_dashes(s.replace("‒", " ").replace("–", " ").replace("—", " "))
+    s = fold_search_dashes(s.replace("‒", " ").replace("–", " ").replace("—", " "))
+    return _SUPERSCRIPTS_RE.sub(_query_superscript, _QUANTITY_POWER_RE.sub(" ", s))
 
 
 def _is_prose_word(word: str) -> bool:

@@ -382,7 +382,8 @@ def test_measurements_do_not_displace_the_query_subject(lexical_db):
 
 
 @pytest.mark.parametrize(
-    "sample", ["10⁶ cells", "3×10⁵ cells", "1.25 × 10⁶ cells", "10⁻³ M", "10 cm²", "2µm³"]
+    "sample",
+    ["10⁶ cells", "3×10⁵ cells", "1.25 × 10⁶ cells", "5–10⁶ cells", "10⁻³ M", "10 cm²", "2µm³"],
 )
 def test_numeric_powers_do_not_match_unrelated_integers(lexical_db, sample):
     lexical_db.executemany(
@@ -410,6 +411,30 @@ def test_numbered_scientific_identifiers_keep_priority(lexical_db):
     assert find_rare_terms("137Cs accumulation", config) == ["137cs"]
     assert find_rare_terms("25Mg accumulation", config) == ["25mg"]
     assert find_rare_terms("25mg of 25Mg tracer, accumulation", config) == ["25mg"]
+    assert find_rare_terms("What is the role of 231Pa in sedimentation?", config) == ["231pa"]
+
+
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("How does IL-6¹ change?", "il-6"),
+        ("How does IL‑6¹ change?", "il-6"),
+        ("What about SARS-CoV-2¹?", "sars-cov-2"),
+        ("What about CD₄¹?", "cd4"),
+    ],
+)
+def test_superscript_reference_preserves_the_numbered_identifier(lexical_db, question, expected):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, "SARS-CoV-2 and CD4."), (21, 21, "SARS-CoV-1.")],
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms(question, config)
+    assert terms == [expected]
+    ids = (
+        SqliteLexicalBackend(lexical_db, load_temp_candidates).search(terms, None, config).chunk_ids
+    )
+    assert ids == ([12, 11, 10, 14, 15] if expected == "il-6" else [20])
 
 
 def test_unused_denied_sql_function_does_not_block_lexical_search(lexical_db):
