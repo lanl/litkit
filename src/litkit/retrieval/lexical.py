@@ -59,6 +59,17 @@ def _needs_word_boundary(norm_term: str) -> bool:
     return norm_term.isascii() and norm_term.isalpha() and len(norm_term) <= _ACRONYM_MAX_LEN
 
 
+def _has_sql_function(conn: sqlite3.Connection, call: str) -> bool:
+    """Check whether the connection can prepare a call with this name and arity."""
+    try:
+        conn.execute(f"EXPLAIN SELECT {call}").close()
+    except sqlite3.OperationalError as exc:
+        if str(exc).startswith(("no such function:", "wrong number of arguments to function ")):
+            return False
+        raise
+    return True
+
+
 @dataclass
 class LexicalConfig:
     """Configuration for lexical front-loading behavior.
@@ -191,10 +202,9 @@ class SqliteLexicalBackend:
         self._warn_once = False
         # SQLite rejects replacing a function while a caller has an active cursor.
         # Connections supplied by a library client may still need both functions.
-        functions = {(row[0], row[4]) for row in db_conn.execute("PRAGMA function_list")}
-        if ("litkit_normalize", 1) not in functions:
+        if not _has_sql_function(db_conn, "litkit_normalize(NULL)"):
             register_search_normalizer(db_conn)
-        if ("litkit_word_match", 2) not in functions:
+        if not _has_sql_function(db_conn, "litkit_word_match(NULL, NULL)"):
             db_conn.create_function("litkit_word_match", 2, _word_match, deterministic=True)
     
     def search(

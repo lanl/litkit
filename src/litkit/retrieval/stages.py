@@ -239,6 +239,8 @@ def search_chunks_constrained(
             for _ in range(2):
                 if len(out) >= k or K >= 10000:
                     break
+                if cand is not None and all(counts[pid] >= per_paper_cap for pid in cand):
+                    break
                 K = min(K * 2, 10000)
                 more_ids, more_dists, _ = faiss_search(chunk_index_path, q, K, nprobe=nprobe)
                 new_hits = [

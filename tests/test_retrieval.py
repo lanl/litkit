@@ -2,6 +2,7 @@
 lexical search, ANN/lexical merging, the per-paper cap and nprobe selection."""
 
 import sqlite3
+from unittest.mock import patch
 
 import faiss
 import numpy as np
@@ -11,7 +12,7 @@ from litkit.db import chunk_ids_to_paper_ids, connect_db, init_db, load_temp_can
 from litkit.frontload.cap import cap_chunks_per_paper
 from litkit.index import flat_ip_index
 from litkit.index.search import pick_nprobe
-from litkit.retrieval import search_chunks_constrained
+from litkit.retrieval import faiss_search, search_chunks_constrained
 from litkit.retrieval.helpers import (
     escape_like,
     normalize_for_search_py,
@@ -360,6 +361,13 @@ def test_unicode_match_and_title_order_on_client_connection(tmp_path):
     writer.close()
     db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
     try:
+        # A client may allow SELECTs and functions while denying PRAGMA introspection.
+        db.set_authorizer(
+            lambda action, *_: (
+                sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_PRAGMA else sqlite3.SQLITE_OK
+            )
+        )
+        db.create_function("litkit_word_match", 1, lambda text: 0)
         backend = SqliteLexicalBackend(db, load_temp_candidates)
         assert backend.search(["HIV"], None, LexicalConfig()).chunk_ids == [2, 1]
         cursor = db.execute("SELECT id FROM chunks ORDER BY id")
@@ -485,26 +493,7 @@ def test_stage2_lexical_frontloads_uppercase_acronyms(tmp_path):
 # ------------------------------------------------------------- Stage 2 scope
 
 
-@pytest.mark.parametrize(
-    ("shortlist", "minimum", "global_lexical", "duplicate_window", "expected", "fallback"),
-    [
-        ([1, 2], 2.0, False, False, [203, 1, 201, 202], False),
-        ([1, 1, 2], 2.0, False, False, [203, 1, 201, 202], False),
-        ([1, 2], 2.0, False, True, [203, 1, 201, 202], False),
-        ([1, 2], 2.0, True, False, [2, 1, 203, 201], False),
-        ([1, 2], 2.1, False, False, [2, 1, 203, 3], True),
-    ],
-    ids=[
-        "constrained",
-        "duplicate-paper",
-        "duplicate-window",
-        "global-lexical-only",
-        "sparse-fallback",
-    ],
-)
-def test_stage2_unicode_frontload_and_widening(
-    tmp_path, capsys, shortlist, minimum, global_lexical, duplicate_window, expected, fallback
-):
+def _search_widening_index(tmp_path, shortlist, minimum, global_lexical, duplicate_window=False):
     db_path = tmp_path / "stage2.db"
     db = init_db(db_path)
     with db:
@@ -538,7 +527,7 @@ def test_stage2_unicode_frontload_and_widening(
         def encode(self, texts):
             return np.array([[1.0, 0.0]], dtype=np.float32)
 
-    ids, _ = search_chunks_constrained(
+    return search_chunks_constrained(
         "Is this fibrosis-associated?",
         shortlist,
         4,
@@ -553,8 +542,41 @@ def test_stage2_unicode_frontload_and_widening(
         allow_global_lexical=global_lexical,
         per_paper_cap=2,
     )
+
+
+@pytest.mark.parametrize(
+    ("shortlist", "minimum", "global_lexical", "duplicate_window", "expected", "fallback"),
+    [
+        ([1, 2], 2.0, False, False, [203, 1, 201, 202], False),
+        ([1, 1, 2], 2.0, False, False, [203, 1, 201, 202], False),
+        ([1, 2], 2.0, False, True, [203, 1, 201, 202], False),
+        ([1, 2], 2.0, True, False, [2, 1, 203, 201], False),
+        ([1, 2], 2.1, False, False, [2, 1, 203, 3], True),
+    ],
+    ids=[
+        "constrained",
+        "duplicate-paper",
+        "duplicate-window",
+        "global-lexical-only",
+        "sparse-fallback",
+    ],
+)
+def test_stage2_unicode_frontload_and_widening(
+    tmp_path, capsys, shortlist, minimum, global_lexical, duplicate_window, expected, fallback
+):
+    ids, _ = _search_widening_index(tmp_path, shortlist, minimum, global_lexical, duplicate_window)
     assert ids == expected
     assert ("global Stage-2 fallback" in capsys.readouterr().err) == fallback
+
+
+@pytest.mark.parametrize(("global_lexical", "expected"), [(False, [203, 1]), (True, [2, 1, 203])])
+def test_saturated_shortlist_stops_ann_widening(tmp_path, global_lexical, expected):
+    # The initial results already fill paper 1's two slots. A global keyword hit
+    # can occupy a third slot, but a larger ANN window cannot supply a fourth.
+    with patch("litkit.retrieval.stages.faiss_search", wraps=faiss_search) as search:
+        ids, _ = _search_widening_index(tmp_path, [1], 2.0, global_lexical)
+    assert ids == expected
+    search.assert_called_once()
 
 
 # ------------------------------------------------------------------- merging
