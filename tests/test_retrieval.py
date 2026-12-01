@@ -568,6 +568,9 @@ def test_leading_footnote_preserves_query_and_stored_acronym_boundaries(lexical_
     [
         ("How was ¹HIV diagnosed?", 20),
         ("How was ¹COPD diagnosed?", 21),
+        ("How was ²HIV diagnosed?", 20),
+        ("How was ¹³COPD diagnosed?", 21),
+        ("How was ²HPV diagnosed?", 27),
         ("How were ¹CD4 counts measured?", 25),
         ("What were ¹COVID-19 outcomes?", 26),
         ("¹We studied methyltransferase activity.", 22),
@@ -588,6 +591,7 @@ def test_leading_notes_keep_acronyms_and_prose_subjects(lexical_db, question, ex
             (24, 24, "Unrelated specimen codes 1we, 1methods and 1in."),
             (25, 25, "We measured CD4 counts."),
             (26, 26, "Long-term outcomes after COVID-19."),
+            (27, 27, "HPV diagnosis."),
         ],
     )
     config = LexicalConfig(max_terms=max_terms)
@@ -614,6 +618,33 @@ def test_isotope_specificity_for_a_formula_or_named_tracer(lexical_db, formatted
     assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
         terms, None, config
     ).chunk_ids == [20]
+
+
+@pytest.mark.parametrize(
+    ("formatted", "plain", "other"),
+    [
+        ("¹³C¹⁸O₂", "13C18O2", "¹²C¹⁸O₂"),
+        ("¹³C₆¹⁵N₂-lysine", "13C615N2-lysine", "¹²C₆¹⁵N₂-lysine"),
+        (
+            "¹⁸F-2-fluoro-2-deoxy-D-glucose",
+            "18F-2-fluoro-2-deoxy-D-glucose",
+            "¹⁹F-2-fluoro-2-deoxy-D-glucose",
+        ),
+        ("⁹⁹ᵐTc-DTPA", "99mTc-DTPA", "99Tc-DTPA"),
+        ("¹³COOH", "13COOH", "COOH"),
+    ],
+)
+def test_labelled_compounds_distinguish_the_first_isotope(lexical_db, formatted, plain, other):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, f"We measured {other}."), (21, 21, f"We measured {formatted}.")],
+    )
+    config = LexicalConfig(limit=1)
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    for spelling in (formatted, plain):
+        terms = find_rare_terms(f"How was {spelling} detected?", config)
+        assert terms == [plain.lower()]
+        assert backend.search(terms, None, config).chunk_ids == [21]
 
 
 @pytest.mark.parametrize("spelling", ["EGFRᵃ", "EGFR™", "ＥＧＦＲᵇ"])

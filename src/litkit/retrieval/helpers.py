@@ -42,6 +42,9 @@ _SUPERSCRIPT_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
 _NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
 _ELEMENT_RE = re.compile(r"[A-Z][a-z]?")
 _FORMULA_RE = re.compile(r"(?:[A-Z][a-z]?\d*)+")
+_ISOTOPE_MASS_RE = re.compile(r"([0-9]{1,3})(?:m[0-9]*)?")
+# These biomedical acronyms can each be read entirely as element symbols.
+_AMBIGUOUS_BIOMEDICAL_ACRONYMS = {"COPD", "HBV", "HCV", "HIV", "HPV"}
 _ATOMIC_NUMBERS = {
     symbol: number
     for number, symbol in enumerate(
@@ -85,21 +88,28 @@ def _keep_leading_number(match: re.Match[str], *, numbered_acronyms: bool) -> bo
     following = _TOKEN_RE.match(match.string, match.end())
     if not following:
         return False
-    word = following[0]
-    if word.isalpha() and word.lower() not in _STOPWORDS and _acronym_stem(word):
+    word = unicodedata.normalize("NFKC", following[0])
+    acronym = word.isalpha() and word.lower() not in _STOPWORDS and bool(_acronym_stem(word))
+    if acronym and word.removesuffix("s") in _AMBIGUOUS_BIOMEDICAL_ACRONYMS:
         return numbered_acronyms
+    mass = _ISOTOPE_MASS_RE.fullmatch(unicodedata.normalize("NFKC", match[0]))
+    if not mass:
+        return False
     # A mass can prefix a formula or a named tracer such as ¹⁸F-FDG. For
     # ¹CD4 the mass is below carbon's atomic number, so it is a table note.
     formula, _, suffix = word.partition("-")
-    if suffix[:1].isdigit() or not _FORMULA_RE.fullmatch(formula):
-        return False
-    elements = _ELEMENT_RE.findall(formula)
-    mass = unicodedata.normalize("NFKC", match[0])
-    return (
-        len(mass) <= 3
-        and all(symbol in _ATOMIC_NUMBERS for symbol in elements)
-        and int(mass) >= _ATOMIC_NUMBERS[elements[0]]
-    )
+    if _FORMULA_RE.fullmatch(formula) and (not suffix.isdecimal() or formula in _ATOMIC_NUMBERS):
+        elements = _ELEMENT_RE.findall(formula)
+        number = int(mass[1])
+        # In bare acronyms ¹ is commonly a note (¹HIV). Keep explicit
+        # isotope masses in formulas such as ¹³COOH.
+        if (
+            all(symbol in _ATOMIC_NUMBERS for symbol in elements)
+            and number >= _ATOMIC_NUMBERS[elements[0]]
+            and (not acronym or number > 1)
+        ):
+            return True
+    return acronym and numbered_acronyms
 
 
 def _query_superscript(match: re.Match[str]) -> str:
@@ -113,7 +123,7 @@ def _query_superscript(match: re.Match[str]) -> str:
         return " "
     if (
         not before.isalnum()
-        and match[0].isdigit()
+        and match[0][0].isdigit()
         and not _keep_leading_number(match, numbered_acronyms=True)
     ):
         return " "
@@ -126,7 +136,7 @@ def _cited_reading(s: str, pattern: str, *, keep_isotope_labels: bool = False) -
         after = s[match.end() : match.end() + 1]
         if before.isalnum() and after.isalnum():
             return _query_superscript(match)
-        if keep_isotope_labels and not before.isalnum() and match[0].isdigit():
+        if keep_isotope_labels and not before.isalnum() and match[0][0].isdigit():
             if _keep_leading_number(match, numbered_acronyms=False):
                 return unicodedata.normalize("NFKC", match[0])
         return " "
