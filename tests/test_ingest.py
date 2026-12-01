@@ -1,8 +1,10 @@
 """Tests for litkit.ingest: JATS/PubMed parsing, chunk packing, tar and manifest handling."""
 
+import errno
 import io
 import tarfile
 from contextlib import closing
+from pathlib import Path
 from threading import Event
 
 import pytest
@@ -360,6 +362,25 @@ def test_manifest_requires_a_file_and_respects_explicit_tar_suffix(tmp_path):
     manifest = tmp_path / "m.manifest"
     manifest.write_text("dir\ndir.tar\nmissing.tgz\n")
     assert list(iter_tar_paths(None, manifest)) == []
+
+
+def test_manifest_tries_shorter_suffix_after_overlong_candidate(tmp_path, monkeypatch, caplog):
+    stem = "baseline.2025"
+    archive = tmp_path / f"{stem}.tgz"
+    archive.touch()
+    manifest = tmp_path / "m.manifest"
+    manifest.write_text(f"missing.tar\n{stem}\n")
+    is_file = Path.is_file
+
+    def check_path(path):
+        # Filesystem name limits vary. Model a stem for which .tgz fits but .tar.gz does not.
+        if path.name in {"missing.tar", f"{stem}.tar.gz"}:
+            raise OSError(errno.ENAMETOOLONG, "File name too long")
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", check_path)
+    assert list(iter_tar_paths(None, manifest)) == [archive.resolve()]
+    assert "missing.tar" in caplog.text
 
 
 def test_no_dir_and_no_manifest_is_an_error():

@@ -40,6 +40,7 @@ Notes:
 
 from __future__ import annotations
 
+import errno
 import io
 import logging
 import re
@@ -387,12 +388,16 @@ def iter_tar_paths(
 
     def _resolve_token(tok: str, base: Path) -> Path | None:
         candidate = base / tok
-        if _is_tar_path(candidate):
-            return candidate if candidate.is_file() else None
-        for ext in _TAR_EXTS:
+        extensions = ("",) if _is_tar_path(candidate) else _TAR_EXTS
+        for ext in extensions:
             archive = Path(f"{candidate}{ext}")
-            if archive.is_file():
-                return archive
+            try:
+                if archive.is_file():
+                    return archive
+            except OSError as e:
+                # A longer suffix may exceed the filesystem's filename limit.
+                if e.errno != errno.ENAMETOOLONG:
+                    raise
         return None
 
     if manifest is not None:
