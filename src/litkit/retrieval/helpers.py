@@ -41,6 +41,9 @@ _EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[^\W_])[‒–](?=[^\W_])")
 _SUPERSCRIPT_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
 _SUPERSCRIPTS_RE = re.compile(f"[{_SUPERSCRIPT_DIGITS}⁺⁻]+")
 _NON_SUPERSCRIPT_RE = re.compile(f"[^{_SUPERSCRIPT_DIGITS}⁺⁻]+")
+_CITATION_LIST_RE = re.compile(
+    rf"[{_SUPERSCRIPT_DIGITS}]+(?:\s*[,;‐‒–—−⁻-]\s*[{_SUPERSCRIPT_DIGITS}]+)+"
+)
 # Separate numerical powers from identifiers before NFKC flattens their
 # typography. A numeric exponent is not an ordinary integer (10⁶ ≠ 106).
 _DECIMAL = r"\d+(?:[.,]\d+)?"
@@ -74,6 +77,7 @@ def _normalize_for_tokenize(s: str) -> str:
     # the superscript itself still carries its typographic information.
     s = _NON_SUPERSCRIPT_RE.sub(lambda m: unicodedata.normalize("NFKC", m[0]), s)
     s = s.replace("\u00ad", "")
+    s = _CITATION_LIST_RE.sub(" ", s)
     s = _EN_FIGURE_DASH_BETWEEN_ALNUM_RE.sub("-", s)
     s = fold_search_dashes(s.replace("‒", " ").replace("–", " ").replace("—", " "))
     return _SUPERSCRIPTS_RE.sub(_query_superscript, _QUANTITY_POWER_RE.sub(" ", s))

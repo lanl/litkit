@@ -437,6 +437,26 @@ def test_superscript_reference_preserves_the_numbered_identifier(lexical_db, que
     assert ids == ([12, 11, 10, 14, 15] if expected == "il-6" else [20])
 
 
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("Does EGFR¹–³ affect tumors?", "egfr"),
+        ("How is methyltransferase¹,² measured?", "methyltransferase"),
+        ("Does EGFR [¹, ²–⁴] affect tumors?", "egfr"),
+    ],
+)
+def test_superscript_citation_lists_keep_the_cited_term(lexical_db, question, expected):
+    lexical_db.execute(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (20,1,20,'EGFR and methyltransferase.')"
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms(question, config)
+    assert terms == [expected]
+    assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
+        terms, None, config
+    ).chunk_ids == [20]
+
+
 def test_unused_denied_sql_function_does_not_block_lexical_search(lexical_db):
     def authorize(action, arg1, arg2, database, trigger):
         if action == sqlite3.SQLITE_FUNCTION and arg2 == "litkit_word_match":
