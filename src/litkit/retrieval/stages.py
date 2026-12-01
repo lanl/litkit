@@ -246,7 +246,8 @@ def search_chunks_constrained(
                     for cid, dist in zip(more_ids, more_dists, strict=True)
                     if cid not in seen_ann
                 ]
-                if not new_hits:
+                # A full window can consist entirely of duplicate external IDs.
+                if not new_hits and len(more_ids) < K:
                     break
                 seen_ann.update(more_ids)
                 top_up(scoped_ann_hits(new_hits))

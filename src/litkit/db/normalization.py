@@ -11,11 +11,11 @@ def fold_search_dashes(text: str) -> str:
     return text.replace("\u00ad", "")
 
 
-def normalize_for_search_py(text: str) -> str:
+def normalize_for_search_py(s: str) -> str:
     """Normalize compatibility characters, case and dashes for lexical matching."""
-    if text.isascii():
-        return text.lower()
-    return fold_search_dashes(unicodedata.normalize("NFKC", text).lower())
+    if s.isascii():
+        return s.lower()
+    return fold_search_dashes(unicodedata.normalize("NFKC", s).lower())
 
 
 def _sqlite_normalize(text: str | None) -> str | None:

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterator
+from itertools import groupby
 from pathlib import Path
 
 from litkit.db.normalization import fold_search_dashes
@@ -35,12 +37,11 @@ _CAPS_PLURAL_S_RE = re.compile(r"(?<=[A-Z0-9])s\b")
 _PROSE_WORD_MIN_LEN = 6
 _VOWELS = frozenset("AEIOU")
 _TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*")
+_ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*")
 _EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[^\W_])[‒–](?=[^\W_])")
 # A signed exponent or ionic charge must not turn into a high-priority query
 # term ("10⁻³", "Ca²⁺") and displace the longer descriptive words.
 _SUPERSCRIPTS_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+")
-# Preserve the acronym used to search Greek variants such as TNF-α and IFNγ.
-_GREEK_ACRONYM_SUFFIX = re.compile(r"([A-Z]{3,4})-?[α-ωΑ-Ω]")
 
 
 def _normalize_for_tokenize(s: str) -> str:
@@ -85,6 +86,23 @@ def _acronym_stem(token: str) -> str | None:
     return None
 
 
+def _non_latin_letter(ch: str) -> bool:
+    return not ch.isascii() and ch.isalpha() and not unicodedata.name(ch, "").startswith("LATIN ")
+
+
+def _query_words(text: str) -> Iterator[str]:
+    for word in _TOKEN_RE.findall(text):
+        if word.isascii() or not any(_acronym_stem(t) for t in _ASCII_TOKEN_RE.findall(word)):
+            yield word
+            continue
+        # Keep an acronym searchable beside another script (αSMA, TNF-α,
+        # IFNγR, HIV感染). Accented Latin words such as ÉPIDÉMIE stay whole.
+        for _, chars in groupby(word, key=_non_latin_letter):
+            part = "".join(chars).strip("-_")
+            if part:
+                yield part
+
+
 def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
     """Extract normalized query terms paired with an acronym flag.
 
@@ -98,10 +116,7 @@ def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
     allow_acronyms = not _is_all_caps_prose(normalized)
     out: list[tuple[str, bool]] = []
     seen: set[str] = set()
-    for w in _TOKEN_RE.findall(normalized):
-        variant = _GREEK_ACRONYM_SUFFIX.fullmatch(w)
-        if variant:
-            w = variant[1]
+    for w in _query_words(normalized):
         if len(w) < 3:
             continue
         stem = _acronym_stem(w) if allow_acronyms else None

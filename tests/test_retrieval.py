@@ -109,6 +109,16 @@ def test_query_terms_normalize_unicode_before_selecting_rare_terms():
     assert query_terms("Michaelis\u00ad–Menten") == ["michaelis-menten"]
 
 
+def test_mixed_script_names_keep_acronyms_and_accented_words():
+    assert find_rare_terms("Does αSMA bind IFNγR in HIV感染?", LexicalConfig()) == [
+        "sma",
+        "ifn",
+        "hiv",
+    ]
+    assert query_terms("ÉPIDÉMIE") == ["épidémie"]
+    assert find_rare_terms("β-catenin", LexicalConfig()) == ["β-catenin"]
+
+
 def test_find_rare_terms_prefers_digits_and_hyphens():
     cfg = LexicalConfig()
     assert find_rare_terms("Does IL-6 bind CD4 in methyltransferase pathways?", cfg) == [
@@ -236,7 +246,7 @@ def test_normalization_expected_values():
     ],
 )
 def test_python_and_sql_normalization_agree_beyond_ascii(s, expected, sql_norm):
-    assert normalize_for_search_py(s) == sql_norm(s) == expected
+    assert normalize_for_search_py(s=s) == sql_norm(s) == expected
 
 
 def test_sql_normalization_preserves_null_and_text_affinity(sql_norm):
@@ -250,7 +260,9 @@ def test_register_search_normalizer_on_a_raw_connection():
     conn = sqlite3.connect(":memory:")
     try:
         register_search_normalizer(conn)
-        assert conn.execute(f"SELECT {sqlite_norm_expr('?')}", ("ﬁbrosis",)).fetchone() == ("fibrosis",)
+        assert conn.execute(f"SELECT {sqlite_norm_expr('?')}", ("ﬁbrosis",)).fetchone() == (
+            "fibrosis",
+        )
     finally:
         conn.close()
 
@@ -474,17 +486,24 @@ def test_stage2_lexical_frontloads_uppercase_acronyms(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("shortlist", "minimum", "global_lexical", "expected", "fallback"),
+    ("shortlist", "minimum", "global_lexical", "duplicate_window", "expected", "fallback"),
     [
-        ([1, 2], 2.0, False, [203, 1, 201, 202], False),
-        ([1, 1, 2], 2.0, False, [203, 1, 201, 202], False),
-        ([1, 2], 2.0, True, [2, 1, 203, 201], False),
-        ([1, 2], 2.1, False, [2, 1, 203, 3], True),
+        ([1, 2], 2.0, False, False, [203, 1, 201, 202], False),
+        ([1, 1, 2], 2.0, False, False, [203, 1, 201, 202], False),
+        ([1, 2], 2.0, False, True, [203, 1, 201, 202], False),
+        ([1, 2], 2.0, True, False, [2, 1, 203, 201], False),
+        ([1, 2], 2.1, False, False, [2, 1, 203, 3], True),
     ],
-    ids=["constrained", "duplicate-paper", "global-lexical-only", "sparse-fallback"],
+    ids=[
+        "constrained",
+        "duplicate-paper",
+        "duplicate-window",
+        "global-lexical-only",
+        "sparse-fallback",
+    ],
 )
 def test_stage2_unicode_frontload_and_widening(
-    tmp_path, capsys, shortlist, minimum, global_lexical, expected, fallback
+    tmp_path, capsys, shortlist, minimum, global_lexical, duplicate_window, expected, fallback
 ):
     db_path = tmp_path / "stage2.db"
     db = init_db(db_path)
@@ -505,6 +524,8 @@ def test_stage2_unicode_frontload_and_widening(
     # The first widening (ranks 101–200) sees only outsiders. The second
     # reaches paper 2, including a repeated ID as can occur in older indexes.
     index_ids = [*range(1, 202), 201, 202, 203]
+    if duplicate_window:
+        index_ids[100:100] = range(1, 101)
     scores = np.linspace(1.0, 0.0, len(index_ids), dtype=np.float32)
     vectors = np.column_stack((scores, np.sqrt(1 - scores**2)))
     index = faiss.IndexIDMap2(flat_ip_index(2))
