@@ -21,9 +21,11 @@ CREATE TABLE IF NOT EXISTS papers (
   pmcid TEXT,
   title TEXT,
   abstract TEXT,
-  embedding_text TEXT,                -- paper vector input when multiple versions share an ID
   source_path TEXT,
-  in_index INTEGER DEFAULT 0        -- 0=not yet in FAISS, 1=added
+  -- 0=not yet in FAISS, 1=added
+  in_index INTEGER DEFAULT 0,
+  -- Paper vector input when multiple versions share an ID
+  embedding_text TEXT
 );
 CREATE TABLE IF NOT EXISTS chunks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -66,6 +68,12 @@ def paper_embedding_column(conn: sqlite3.Connection, schema: str = "main") -> st
     return "p.embedding_text" if "embedding_text" in columns else "NULL"
 
 
+def ensure_paper_embedding_column(conn: sqlite3.Connection) -> None:
+    """Upgrade a writable connection opened on a database from an earlier release."""
+    if paper_embedding_column(conn) == "NULL":
+        conn.execute("ALTER TABLE main.papers ADD COLUMN embedding_text TEXT")
+
+
 def ensure_in_index_columns(conn: sqlite3.Connection) -> None:
     """Add missing index, document identity and citation columns to writable databases.
     
@@ -86,8 +94,7 @@ def ensure_in_index_columns(conn: sqlite3.Connection) -> None:
 
     # Ensure doc_id column exists on papers table (for multi-producer deduplication)
     papers_cols = {row[1] for row in cur.execute("PRAGMA table_info(papers)")}
-    if "embedding_text" not in papers_cols:
-        cur.execute("ALTER TABLE papers ADD COLUMN embedding_text TEXT")
+    ensure_paper_embedding_column(conn)
     if "doc_id" not in papers_cols:
         cur.execute("ALTER TABLE papers ADD COLUMN doc_id TEXT")
         # Create unique index for doc_id if it doesn't exist

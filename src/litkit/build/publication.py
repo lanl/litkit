@@ -6,60 +6,18 @@ import os
 import shutil
 import sqlite3
 from collections.abc import Callable
-from contextlib import closing
 from pathlib import Path
-from typing import NamedTuple
 from uuid import UUID, uuid4
 
 from litkit.build.helpers import maybe_fsync_dir
+from litkit.db.publication import PublicationRecord, read_publication
 from litkit.segments.checkpoint import load_checkpoint, save_checkpoint
 from litkit.segments.writer import finalized_name
 
 
-class _Publication(NamedTuple):
-    token: str
-    source_db: str
-    paper_root: str
-    chunk_root: str
-    tar: str | None
-    members: int | None
-    paper: str | None
-    chunk: str | None
-
-
-def _record(conn: sqlite3.Connection) -> _Publication | None:
-    if not conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingest_publication'"
-    ).fetchone():
-        return None
-    row = conn.execute(
-        "SELECT token, source_db, paper_root, chunk_root, tar, members, paper, chunk FROM ingest_publication"
-    ).fetchone()
-    return _Publication(*row) if row else None
-
-
-def unpublished_shards(shards: list[Path]) -> list[Path]:
-    """Find producers that committed rows and still have files to publish."""
-    pending = []
-    for shard in shards:
-        uri = shard.resolve().as_uri()
-        try:
-            with closing(sqlite3.connect(uri + "?mode=ro", uri=True)) as conn:
-                row = _record(conn)
-        except sqlite3.OperationalError as error:
-            if error.sqlite_errorcode & 0xFF != sqlite3.SQLITE_READONLY:
-                raise
-            # Inspecting a hot rollback journal requires SQLite to undo uncommitted pages.
-            with closing(sqlite3.connect(uri + "?mode=rw", uri=True)) as conn:
-                row = _record(conn)
-        if row and row.tar is not None:
-            pending.append(shard)
-    return pending
-
-
 def reset_publication(conn: sqlite3.Connection) -> None:
     """Invalidate the active batch in the same transaction as an explicit rebuild."""
-    if _record(conn):
+    if read_publication(conn):
         conn.execute("UPDATE ingest_publication SET tar=NULL WHERE singleton=1")
 
 
@@ -82,7 +40,7 @@ class BatchPublication:
     def _database(self) -> str:
         return self.conn.execute("PRAGMA database_list").fetchone()[2]
 
-    def _shares_source_staging(self, record: _Publication) -> bool:
+    def _shares_source_staging(self, record: PublicationRecord) -> bool:
         """A backup may publish its own copy of staging, or resume the original DB in place."""
         current = self._database()
         if current == record.source_db or (
@@ -130,7 +88,7 @@ class BatchPublication:
 
     def discard_uncommitted(self) -> None:
         """Drop a reservation after an empty batch or after SQLite rolled back the articles."""
-        record = _record(self.conn)
+        record = read_publication(self.conn)
         if record is None:
             self.token = None
             return
@@ -171,7 +129,7 @@ class BatchPublication:
         except BaseException:
             self.conn.rollback()
             # A signal can arrive after SQLite made the commit durable.
-            row = _record(self.conn)
+            row = read_publication(self.conn)
             if row is None or row.tar is None:
                 self.discard_uncommitted()
             raise
@@ -208,7 +166,7 @@ class BatchPublication:
 
     def recover(self) -> bool:
         """Finish a committed batch or discard its rolled-back staging files."""
-        record = _record(self.conn)
+        record = read_publication(self.conn)
         if record is None:
             return False
         if record.tar is None:

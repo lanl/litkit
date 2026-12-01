@@ -5,7 +5,7 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from functools import partial
 from pathlib import Path
 from threading import Event
@@ -17,7 +17,7 @@ import pytest
 from conftest import FakeEmbedder, jats, write_tar
 from litkit.build.ingest_loop import process_tar_files
 from litkit.concurrent.locking import FileLock
-from litkit.db import init_db, init_shard_db, merge_shard_databases, shard_db_path
+from litkit.db import connect_db, init_db, init_shard_db, merge_shard_databases, shard_db_path
 from litkit.index import faiss_load, flat_ip_index
 from litkit.segments import ChunkSegmentWriter, SegmentWriter, load_checkpoint
 from litkit.segments.ingest import _glob_segment_files, ingest_chunk_segments, ingest_paper_segments
@@ -51,14 +51,16 @@ class Build:
         self.paper_path = root / "papers.faiss"
         self.chunk_path = root / "chunks.faiss"
 
-    def run(self, **overrides):
+    def run(self, *, conn=None, **overrides):
         def open_index(path):
             if self.producer:
                 return None
             return faiss_load(path) if path.exists() else flat_ip_index(32)
 
-        conn = init_shard_db(self.db, 0) if self.producer else init_db(self.db)
-        with closing(conn):
+        connection = nullcontext(conn) if conn is not None else closing(
+            init_shard_db(self.db, 0) if self.producer else init_db(self.db)
+        )
+        with connection as conn:
             options = dict(
                 tar_paths=[self.tar],
                 conn=conn,
@@ -132,6 +134,26 @@ class InjectedFailure(Exception):
     pass
 
 
+def test_ingest_and_merge_through_existing_pre_embedding_text_connections(tmp_path):
+    archive = tmp_path / "revisions.tar"
+    write_tar(archive, {
+        "original.xml": jats(pmcid="PMC42", title="Original"),
+        "revised.xml": jats(pmcid="PMC42", title="Revised"),
+    })
+    build = Build(tmp_path / "workspace", archive)
+    main_db = build.root / "main.sqlite3"
+    for path in (build.db, main_db):
+        with closing(init_db(path)) as conn:
+            conn.execute("ALTER TABLE papers DROP COLUMN embedding_text")
+    with closing(connect_db(build.db)) as producer:
+        assert build.run(conn=producer)[2:] == (1, 2)
+        assert producer.execute("SELECT embedding_text FROM papers").fetchall() == [("Revised",)]
+    with closing(connect_db(main_db)) as main:
+        stats = merge_shard_databases(main)
+        assert stats["papers"] == 1
+        assert main.execute("SELECT embedding_text FROM papers").fetchall() == [("Revised",)]
+
+
 @pytest.mark.parametrize("paper_batch,chunk_batch", [(2, 100), (100, 4)])
 def test_failed_batch_resumes_through_consumption(tmp_path, archive, paper_batch, chunk_batch):
     build = Build(tmp_path / "interrupted", archive)
@@ -193,6 +215,11 @@ def test_resume_finishes_committed_publication(tmp_path, archive, monkeypatch, p
     if producer:
         assert len(_glob_segment_files(build.segments, "papers")) == 1
         assert len(_glob_segment_files(build.segments, "chunks")) == int(failure == "checkpoint")
+        with closing(init_db(build.root / "consumer.sqlite3")) as main:
+            with pytest.raises(RuntimeError, match="committed batch awaiting publication"):
+                merge_shard_databases(main)
+            assert main.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
+        assert build.db.is_file()
     assert build.run()[2:] == (1, 2)
     assert build.progress() == 3
     if producer:
@@ -311,7 +338,7 @@ def test_failed_writer_save_rolls_back_both_indexes_and_rows(tmp_path, archive, 
 
 
 def test_rebuild_can_inspect_a_shard_with_a_hot_rollback_journal(tmp_path):
-    from litkit.build.publication import unpublished_shards
+    from litkit.db.publication import unpublished_shards
 
     db = shard_db_path(tmp_path, 0)
     init_shard_db(db, 0).close()
@@ -422,6 +449,21 @@ def test_update_aliases_follow_the_last_embedded_text(tmp_path, monkeypatch):
                     FileLock=build.lock,
                 )
                 np.testing.assert_array_equal(reopened.reconstruct(1), paper.reconstruct(1))
+
+
+def test_revision_persists_before_restarting_with_an_identical_alias(tmp_path, monkeypatch):
+    monkeypatch.setattr("litkit.index.io._SAVE_MIN_SEC", 3600)
+    build = Build(tmp_path / "writer", tmp_path / "first.tar", producer=False)
+    for i, (title, expected_added) in enumerate([("A", 1), ("B", 1), ("B", 0)]):
+        archive = tmp_path / f"{i}.tar"
+        write_tar(archive, {"paper.xml": jats(pmcid="PMC1001", title=title)})
+        _, _, papers_added, _ = build.run(tar_paths=[archive])
+        assert papers_added == expected_added
+        saved = faiss_load(build.paper_path)
+        assert saved.ntotal == 1
+        np.testing.assert_allclose(
+            saved.reconstruct(1), FakeEmbedder().encode([title])[0], atol=1e-7
+        )
 
 
 def test_resume_retries_interrupted_staging_cleanup(tmp_path, archive, monkeypatch):

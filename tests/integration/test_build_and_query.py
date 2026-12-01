@@ -713,12 +713,12 @@ def test_consumer_finishes_merge_before_next_producer_opens_shard(isolated_env, 
 import os, runpy, sys, time
 from pathlib import Path
 from litkit import cli
-from litkit.build import publication
+from litkit.db import sharding
 runner, root, role = sys.argv[1:4]
 root = Path(root)
 sys.argv = [runner, *sys.argv[4:]]
 if role == "consumer":
-    inspect = publication.unpublished_shards
+    inspect = sharding.unpublished_shards
     def pause_after_check(shards):
         result = inspect(shards)
         (root / "checked").touch()
@@ -728,7 +728,7 @@ if role == "consumer":
                 raise RuntimeError("producer did not reach the lock")
             time.sleep(0.02)
         return result
-    publication.unpublished_shards = pause_after_check
+    sharding.unpublished_shards = pause_after_check
 else:
     class ContendingLock(cli.FileLock):
         def __enter__(self):

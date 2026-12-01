@@ -1238,7 +1238,7 @@ def _build_or_update_indices(args):
             if d.seg_has_segment_files(seg_dir):
                 conflict_reasons.append(f"Segment directory {seg_dir} contains unconsumed segment files")
             
-            from litkit.build.publication import unpublished_shards
+            from litkit.db.publication import unpublished_shards
             from litkit.db.sharding import list_shard_dbs
 
             pending = unpublished_shards(list_shard_dbs(SQLITE_DIR))

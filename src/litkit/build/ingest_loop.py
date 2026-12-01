@@ -46,6 +46,7 @@ from litkit.db import (
     flush_pending_marks as db_flush_pending_marks,
 )
 from litkit.build.publication import BatchPublication
+from litkit.db.schema import ensure_paper_embedding_column
 from litkit.build.helpers import (
     pack_body,
     dedupe_papers_with_doc_ids,
@@ -116,8 +117,9 @@ def _stage_index(cur, table, index, path, ids, vectors, removed, *, rebuild):
         index = faiss.IndexIDMap2(index)
     force = not index.ntotal or bool(removed)
     if removed:
-        safe_remove_ids(index, make_id_selector(sorted(removed)))
-    added, ids_added = add_with_ids_dedup(index, ids, vectors, skip_dedup=rebuild)
+        stale = removed if rebuild else removed.union(ids)
+        safe_remove_ids(index, make_id_selector(sorted(stale)))
+    added, ids_added = add_with_ids_dedup(index, ids, vectors, skip_dedup=rebuild or bool(removed))
     save = faiss_save_force if force else faiss_save
     if (added or removed) and save(index, path):
         db_mark_in_index(cur, table, [int(i) for i in ids_added])
@@ -556,8 +558,10 @@ def process_tar_files(
                     # ---------- END INGEST BODY ----------
 
                     conn.execute("RELEASE SAVEPOINT member_sp")
-                    if seen_this_path:
+                    if existing_row and not reuse_embedding:
+                        # A saved ID alone cannot distinguish two revisions after restart.
                         replaced_papers.add(pid)
+                    if seen_this_path:
                         replaced_chunks.update(old_ids)
 
                 except Exception as e:
@@ -618,6 +622,7 @@ def process_tar_files(
         if embed_producer and not _producer_locked else nullcontext()
     )
     with owner_lock:
+        ensure_paper_embedding_column(conn)
         publication = BatchPublication(
             conn,
             ckpt_path,

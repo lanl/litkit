@@ -236,3 +236,26 @@ def test_merge_failure_preserves_source_shard_and_rolls_back_its_rows(tmp_path):
         assert main.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
         assert {r[1] for r in main.execute("PRAGMA database_list")} <= {"main", "temp"}
     assert path.is_file()
+
+
+def test_merge_accepts_padded_and_unpadded_paths_for_the_same_producer(tmp_path):
+    from contextlib import closing, contextmanager
+    from litkit.concurrent.locking import FileLock
+    from litkit.db.sharding import merged_shard_databases
+
+    for name in ("litkit_shard_0.sqlite3", "litkit_shard_00.sqlite3"):
+        with closing(init_db(tmp_path / name)) as shard, shard:
+            shard.execute("INSERT INTO papers(doc_id) VALUES (?)", (name,))
+    acquired = []
+
+    @contextmanager
+    def lock_once(path):
+        assert path not in acquired, "a second flock on the same path would deadlock"
+        acquired.append(path)
+        with FileLock(path):
+            yield
+
+    with closing(init_db(tmp_path / "main.sqlite3")) as main:
+        with merged_shard_databases(main, expected_shards=1, lock_factory=lock_once) as stats:
+            assert stats["papers"] == stats["shards"] == 2
+    assert acquired == [tmp_path / "producer_0.lock"]

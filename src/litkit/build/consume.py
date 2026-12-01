@@ -10,16 +10,12 @@ This module handles the consumer role in producer/consumer multi-node builds:
 
 from __future__ import annotations
 
-from contextlib import ExitStack
 from pathlib import Path
 from sqlite3 import Connection
 from typing import TYPE_CHECKING, Callable
 
-from litkit.db import (
-    merge_shard_databases,
-    flush_pending_marks,
-)
-from litkit.db.sharding import list_shard_dbs, shard_db_path
+from litkit.db import flush_pending_marks
+from litkit.db.sharding import merged_shard_databases
 from litkit.index import faiss_load, faiss_save_force
 from litkit.segments import (
     ConsumerCoordinator,
@@ -99,31 +95,8 @@ def run_consume_only_mode(
     
     eprint("[consumer] All producers have completed")
     
-    # An old completion marker can outlive an interrupted producer. Merging
-    # and deleting that shard would discard its record of unpublished files.
-    from litkit.build.publication import unpublished_shards
-
-    sqlite_dir = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
-    candidates = sorted(set(list_shard_dbs(sqlite_dir)) |
-                        {shard_db_path(sqlite_dir, i) for i in range(num_shards)})
-    with ExitStack() as locks:
-        for shard in candidates:
-            suffix = shard.stem.removeprefix("litkit_shard_")
-            shard_id = int(suffix) if suffix.isdecimal() else suffix
-            locks.enter_context(FileLock(sqlite_dir / f"producer_{shard_id}.lock"))
-        shards = [shard for shard in candidates if shard.is_file()]
-        pending = unpublished_shards(shards)
-        if pending:
-            names = ", ".join(shard.name for shard in pending)
-            raise RuntimeError(
-                f"Cannot consume: {names} has a committed batch awaiting publication. "
-                "Resume the interrupted producer in its original workspace and segment directory."
-            )
-
-        # Merge shard databases FIRST (before segment ingestion)
-        # This populates the main DB so doc_id → paper_id resolution works
-        eprint("[consumer] Merging shard databases...")
-        merge_stats = merge_shard_databases(conn, delete_after_merge=True, shard_dbs=shards)
+    eprint("[consumer] Merging shard databases...")
+    with merged_shard_databases(conn, expected_shards=num_shards, lock_factory=FileLock) as merge_stats:
         if merge_stats["shards"] > 0:
             eprint(
                 f"[consumer] Merged {merge_stats['shards']} shard DB(s): "

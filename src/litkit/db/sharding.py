@@ -3,13 +3,15 @@
 
 from __future__ import annotations
 
-import os
 import sqlite3
 import sys
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from litkit.db.schema import citation_columns, paper_embedding_column
+from litkit.concurrent.locking import FileLock
+from litkit.db.publication import unpublished_shards
+from litkit.db.schema import citation_columns, ensure_paper_embedding_column, paper_embedding_column
 
 
 # ---------------------------------------------------------------------------
@@ -63,8 +65,6 @@ def _eprint(msg: str = "", *, end: str = "\n") -> None:
 def merge_shard_databases(
     main_conn: sqlite3.Connection,
     delete_after_merge: bool = True,
-    *,
-    shard_dbs: list[Path] | None = None,
 ) -> dict[str, int]:
     """Merge all per-shard SQLite databases into the main database.
     
@@ -78,21 +78,51 @@ def merge_shard_databases(
     Args:
         main_conn: Connection to the main litkit.sqlite3 database
         delete_after_merge: If True, delete shard DBs after successful merge
-        shard_dbs: Optional snapshot of databases already locked by the consumer
     
     Returns:
         Dict with merge statistics: {"papers": N, "chunks": M, "files": F, 
         "shards": S}
     """
-    # Derive sqlite_dir from main database path
-    # The main_conn is typically to sqlite_dir/litkit.sqlite3
+    with merged_shard_databases(main_conn, delete_after_merge) as stats:
+        return stats
+
+
+@contextmanager
+def merged_shard_databases(
+    main_conn: sqlite3.Connection,
+    delete_after_merge: bool = True,
+    *,
+    expected_shards: int = 0,
+    lock_factory=FileLock,
+):
+    """Hold producer ownership through the merge and the caller's segment ingestion."""
     db_path = main_conn.execute("PRAGMA database_list").fetchone()[2]
     sqlite_dir = Path(db_path).parent if db_path else Path(".")
-    
-    if shard_dbs is None:
-        shard_dbs = list_shard_dbs(sqlite_dir)
+    candidates = set(list_shard_dbs(sqlite_dir))
+    candidates.update(shard_db_path(sqlite_dir, i) for i in range(expected_shards))
+    lock_paths = set()
+    for shard in candidates:
+        suffix = shard.stem.removeprefix("litkit_shard_")
+        shard_id = int(suffix) if suffix.isdecimal() else suffix
+        lock_paths.add(sqlite_dir / f"producer_{shard_id}.lock")
+    with ExitStack() as locks:
+        for path in sorted(lock_paths):
+            locks.enter_context(lock_factory(path))
+        shards = sorted(shard for shard in candidates if shard.is_file())
+        pending = unpublished_shards(shards)
+        if pending:
+            names = ", ".join(shard.name for shard in pending)
+            raise RuntimeError(
+                f"Cannot merge: {names} has a committed batch awaiting publication. "
+                "Resume the interrupted producer in its original workspace and segment directory."
+            )
+        yield _merge_locked_shards(main_conn, shards, delete_after_merge)
+
+
+def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge):
     if not shard_dbs:
         return {"papers": 0, "chunks": 0, "files": 0, "shards": 0}
+    ensure_paper_embedding_column(main_conn)
     
     _eprint(
         f"[merge] Found {len(shard_dbs)} shard database(s) to merge "
