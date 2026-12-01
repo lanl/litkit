@@ -1,7 +1,7 @@
 # litkit/segments/writer.py
 """Segment writers for embedding data in litkit.
 
-Two-phase durability: segments are written to .npz.pending files first,
+Two-phase durability: segments are written to _pending.npz files first,
 then atomically renamed to .npz on finalize(). This ensures:
 - If chunk write fails after paper write: cleanup_pending() removes orphans
 - Consumer only sees finalized (.npz) segments
@@ -13,26 +13,20 @@ from __future__ import annotations
 import os
 import sys
 import uuid
-from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from litkit.segments.constants import (
+    PENDING_SUFFIX,
     DEFAULT_EMBED_SEGMENT_SIZE,
     DEFAULT_EMBED_SEGMENT_DTYPE,
     PAPER_SEGMENT_PREFIX,
     CHUNK_SEGMENT_PREFIX,
     SEGMENT_EXTENSION,
 )
-
-# Suffix for pending (not-yet-finalized) segment files
-# NOTE: This goes BEFORE .npz, not after, because np.savez_compressed
-# auto-appends .npz if the filename doesn't already end with it.
-PENDING_SUFFIX = "_pending"
-
 
 def _eprint(msg: str = "", *, end: str = "\n") -> None:
     """Print to stderr with flush."""
@@ -45,11 +39,32 @@ def _eprint(msg: str = "", *, end: str = "\n") -> None:
 
 def _write_segment(path: Path, **arrays: np.ndarray) -> None:
     """Close the writable handle before the pending file can be renamed."""
-    with path.open("wb") as segment:
-        np.savez_compressed(segment, **arrays)
-        segment.flush()
-        with suppress(OSError):  # fsync is best effort on shared filesystems.
+    try:
+        with path.open("xb") as segment:
+            np.savez_compressed(segment, **arrays)
+            segment.flush()
             os.fsync(segment.fileno())
+    except FileExistsError:
+        raise
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def finalized_name(pending: Path) -> str:
+    suffix = PENDING_SUFFIX + SEGMENT_EXTENSION
+    if not pending.name.endswith(suffix):
+        raise ValueError(f"Invalid pending segment name: {pending.name}")
+    return pending.name.removesuffix(suffix) + SEGMENT_EXTENSION
+
+
+def _finalize_paths(paths: list[Path]) -> int:
+    count = len(paths)
+    while paths:
+        path = paths[-1]
+        path.replace(path.with_name(finalized_name(path)))
+        paths.pop()
+    return count
 
 
 def cleanup_orphan_pending_files(outdir: Path, kinds: list[str] | None = None) -> int:
@@ -104,7 +119,7 @@ class SegmentWriter:
     Buffers embeddings and flushes to disk when segment_size is reached.
     
     Two-phase write protocol:
-    1. write() -> flushes to .npz.pending files (not visible to consumer)
+    1. write() -> flushes to _pending.npz files (not visible to consumer)
     2. finalize() -> atomic rename .pending -> .npz (visible to consumer)
     
     If write fails, call cleanup_pending() to remove orphan .pending files.
@@ -185,11 +200,13 @@ class SegmentWriter:
         Returns:
             Path to the written .pending segment file, or None if empty
         """
+        if len(doc_ids) != len(vecs):
+            raise ValueError("Segment identifiers and vectors must have the same length")
         if len(doc_ids) == 0:
             return None
         
         # Add all to buffer and flush
-        for doc_id, vec in zip(doc_ids, vecs):
+        for doc_id, vec in zip(doc_ids, vecs, strict=True):
             self._doc_ids.append(doc_id)
             self._embeddings.append(vec.reshape(1, -1))
         
@@ -206,73 +223,35 @@ class SegmentWriter:
         if not self._doc_ids:
             return None
         
-        # Stack embeddings and convert dtype
-        X = np.vstack(self._embeddings)
-        if self.dtype == "fp16":
-            X = X.astype("float16")
-        else:
-            X = X.astype("float32")
-        
-        # Generate unique filename with _pending suffix BEFORE .npz
-        # (np.savez_compressed auto-appends .npz if not present)
-        seg_id = f"{self.shard_id}_{self._segment_counter}_{uuid.uuid4().hex[:8]}"
-        prefix = PAPER_SEGMENT_PREFIX if self.kind == "papers" else self.kind
-        filename = f"{prefix}_{seg_id}{PENDING_SUFFIX}{SEGMENT_EXTENSION}"
-        path = self.outdir / filename
-        
-        _write_segment(
-            path,
-            doc_ids=np.array(self._doc_ids, dtype=object),
-            vecs=X,  # Use 'vecs' key for consistency with ingest.py
-            kind=np.array(self.kind),
-        )
-
-        n = len(self._doc_ids)
-        _eprint(f"[segment] Wrote {n} {self.kind} embeddings to {filename} (pending)")
-        
-        # Track pending path for finalization
+        path = self.stage(self.outdir, doc_ids=self._doc_ids, vecs=np.vstack(self._embeddings))
         self._pending_paths.append(path)
-        
+
         # Clear buffers
         self._doc_ids.clear()
         self._embeddings.clear()
-        self._segment_counter += 1
         
         return path
-    
+
+    def stage(self, directory: Path, *, doc_ids: list[str], vecs: np.ndarray) -> Path:
+        """Write a complete batch to a pending file owned by the caller."""
+        if len(doc_ids) != len(vecs):
+            raise ValueError("Segment identifiers and vectors must have the same length")
+        prefix = PAPER_SEGMENT_PREFIX if self.kind == "papers" else self.kind
+        seg_id = f"{self.shard_id}_{self._segment_counter}_{uuid.uuid4().hex}"
+        path = directory / f"{prefix}_{seg_id}{PENDING_SUFFIX}{SEGMENT_EXTENSION}"
+        _write_segment(
+            path,
+            doc_ids=np.asarray(doc_ids, dtype=object),
+            vecs=np.asarray(vecs, dtype="float16" if self.dtype == "fp16" else "float32"),
+            kind=np.array(self.kind),
+        )
+        self._segment_counter += 1
+        return path
+
     def finalize(self) -> int:
-        """Atomically rename all _pending.npz files to final .npz names.
-        
-        Call this AFTER conn.commit() succeeds to make segments visible to consumers.
-        
-        Renames: paper_seg_0_0_abc_pending.npz -> paper_seg_0_0_abc.npz
-        
-        Returns:
-            Number of segments finalized
-        """
-        finalized = 0
-        for pending_path in self._pending_paths:
-            if not pending_path.exists():
-                continue
-            
-            # Remove _pending from the stem (before .npz)
-            # e.g., paper_seg_0_0_abc_pending.npz -> paper_seg_0_0_abc.npz
-            final_path = pending_path.with_name(
-                pending_path.name.replace(f"{PENDING_SUFFIX}{SEGMENT_EXTENSION}", SEGMENT_EXTENSION)
-            )
-            
-            try:
-                os.replace(pending_path, final_path)
-                finalized += 1
-            except Exception as e:
-                _eprint(f"[segment] WARNING: failed to finalize {pending_path.name}: {e}")
-        
-        if finalized:
-            _eprint(f"[segment] Finalized {finalized} {self.kind} segment(s)")
-        
-        self._pending_paths.clear()
-        return finalized
-    
+        """Publish pending files. On failure the remaining paths can be retried."""
+        return _finalize_paths(self._pending_paths)
+
     def cleanup_pending(self) -> int:
         """Remove all pending files (for rollback scenarios).
         
@@ -324,7 +303,7 @@ class ChunkSegmentWriter:
     Buffers embeddings and flushes to disk when segment_size is reached.
     
     Two-phase write protocol:
-    1. write() -> flushes to .npz.pending files (not visible to consumer)
+    1. write() -> flushes to _pending.npz files (not visible to consumer)
     2. finalize() -> atomic rename .pending -> .npz (visible to consumer)
     
     If write fails, call cleanup_pending() to remove orphan .pending files.
@@ -408,11 +387,13 @@ class ChunkSegmentWriter:
         Returns:
             Path to the written .pending segment file, or None if empty
         """
+        if len(paper_doc_ids) != len(vecs) or len(ords) != len(vecs):
+            raise ValueError("Segment identifiers and vectors must have the same length")
         if len(paper_doc_ids) == 0:
             return None
         
         # Add all to buffer and flush
-        for doc_id, ord_, vec in zip(paper_doc_ids, ords, vecs):
+        for doc_id, ord_, vec in zip(paper_doc_ids, ords, vecs, strict=True):
             self._doc_ids.append(doc_id)
             self._ords.append(ord_)
             self._embeddings.append(vec.reshape(1, -1))
@@ -430,74 +411,37 @@ class ChunkSegmentWriter:
         if not self._doc_ids:
             return None
         
-        # Stack embeddings and convert dtype
-        X = np.vstack(self._embeddings)
-        if self.dtype == "fp16":
-            X = X.astype("float16")
-        else:
-            X = X.astype("float32")
-        
-        # Generate unique filename with _pending suffix BEFORE .npz
-        # (np.savez_compressed auto-appends .npz if not present)
-        seg_id = f"{self.shard_id}_{self._segment_counter}_{uuid.uuid4().hex[:8]}"
-        filename = f"{CHUNK_SEGMENT_PREFIX}_{seg_id}{PENDING_SUFFIX}{SEGMENT_EXTENSION}"
-        path = self.outdir / filename
-        
-        _write_segment(
-            path,
-            paper_doc_ids=np.array(self._doc_ids, dtype=object),
-            ords=np.array(self._ords, dtype="int32"),
-            vecs=X,
-            kind=np.array("chunks"),
-        )
-
-        n = len(self._doc_ids)
-        _eprint(f"[segment] Wrote {n} chunk embeddings to {filename} (pending)")
-        
-        # Track pending path for finalization
+        path = self.stage(self.outdir, paper_doc_ids=self._doc_ids, ords=self._ords, vecs=np.vstack(self._embeddings))
         self._pending_paths.append(path)
-        
+
         # Clear buffers
         self._doc_ids.clear()
         self._ords.clear()
         self._embeddings.clear()
-        self._segment_counter += 1
         
         return path
-    
+
+    def stage(self, directory: Path, *, paper_doc_ids: list[str], ords: list[int], vecs: np.ndarray) -> Path:
+        """Write a complete batch to a pending file owned by the caller."""
+        if len(paper_doc_ids) != len(vecs) or len(ords) != len(vecs):
+            raise ValueError("Segment identifiers and vectors must have the same length")
+        prefix = CHUNK_SEGMENT_PREFIX
+        seg_id = f"{self.shard_id}_{self._segment_counter}_{uuid.uuid4().hex}"
+        path = directory / f"{prefix}_{seg_id}{PENDING_SUFFIX}{SEGMENT_EXTENSION}"
+        _write_segment(
+            path,
+            paper_doc_ids=np.asarray(paper_doc_ids, dtype=object),
+            ords=np.asarray(ords, dtype="int32"),
+            vecs=np.asarray(vecs, dtype="float16" if self.dtype == "fp16" else "float32"),
+            kind=np.array("chunks"),
+        )
+        self._segment_counter += 1
+        return path
+
     def finalize(self) -> int:
-        """Atomically rename all _pending.npz files to final .npz names.
-        
-        Call this AFTER conn.commit() succeeds to make segments visible to consumers.
-        
-        Renames: chunk_seg_0_0_abc_pending.npz -> chunk_seg_0_0_abc.npz
-        
-        Returns:
-            Number of segments finalized
-        """
-        finalized = 0
-        for pending_path in self._pending_paths:
-            if not pending_path.exists():
-                continue
-            
-            # Remove _pending from the stem (before .npz)
-            # e.g., chunk_seg_0_0_abc_pending.npz -> chunk_seg_0_0_abc.npz
-            final_path = pending_path.with_name(
-                pending_path.name.replace(f"{PENDING_SUFFIX}{SEGMENT_EXTENSION}", SEGMENT_EXTENSION)
-            )
-            
-            try:
-                os.replace(pending_path, final_path)
-                finalized += 1
-            except Exception as e:
-                _eprint(f"[segment] WARNING: failed to finalize {pending_path.name}: {e}")
-        
-        if finalized:
-            _eprint(f"[segment] Finalized {finalized} chunk segment(s)")
-        
-        self._pending_paths.clear()
-        return finalized
-    
+        """Publish pending files. On failure the remaining paths can be retried."""
+        return _finalize_paths(self._pending_paths)
+
     def cleanup_pending(self) -> int:
         """Remove all pending files (for rollback scenarios).
         

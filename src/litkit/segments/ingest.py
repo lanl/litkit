@@ -22,6 +22,7 @@ import faiss
 import numpy as np
 
 from litkit.db.queries import preload_paper_id_map, preload_chunk_id_map
+from litkit.segments.metadata import iter_segment_files
 from litkit.index.dedup import add_with_ids_dedup
 from litkit.index.io import faiss_save, faiss_save_force
 from litkit.index.ids import make_id_selector, safe_remove_ids
@@ -59,30 +60,7 @@ def _glob_segment_files(outdir: Path, kind: str) -> list[Path]:
     Returns:
         Sorted list of segment file paths (including .ingesting files)
     """
-    cand = []
-    
-    if kind == "papers":
-        # Current style: paper_seg_*.npz (matches PAPER_SEGMENT_PREFIX from constants.py)
-        cand.extend(outdir.glob("paper_seg_*.npz"))
-        # Legacy styles for backward compatibility
-        cand.extend(outdir.glob("papers_*.npz"))
-        cand.extend(outdir.glob("papers.seg.*.npz"))
-        # In-progress files from previous interrupted runs
-        cand.extend(outdir.glob("paper_seg_*.npz.ingesting"))
-        cand.extend(outdir.glob("papers_*.npz.ingesting"))
-        cand.extend(outdir.glob("papers.seg.*.npz.ingesting"))
-    else:  # chunks
-        # Current style: chunk_seg_*.npz (matches CHUNK_SEGMENT_PREFIX from constants.py)
-        cand.extend(outdir.glob("chunk_seg_*.npz"))
-        # Legacy styles for backward compatibility
-        cand.extend(outdir.glob("chunks_*.npz"))
-        cand.extend(outdir.glob("chunks.seg.*.npz"))
-        # In-progress files from previous interrupted runs
-        cand.extend(outdir.glob("chunk_seg_*.npz.ingesting"))
-        cand.extend(outdir.glob("chunks_*.npz.ingesting"))
-        cand.extend(outdir.glob("chunks.seg.*.npz.ingesting"))
-    
-    return sorted(cand)
+    return sorted(iter_segment_files(outdir, kind))
 
 
 def ingest_paper_segments(

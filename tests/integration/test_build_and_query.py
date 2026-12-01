@@ -568,3 +568,75 @@ def test_rebuild_without_yes_refuses_noninteractively(isolated_env, corpus_dir):
     )
     assert proc.returncode == 2
     assert "Refusing to proceed non-interactively" in proc.stderr
+
+
+@pytest.mark.parametrize("interruption", ["before-commit", "after-commit"])
+def test_two_producers_resume_after_process_exit(
+    isolated_env, corpus_dir, monkeypatch, interruption
+):
+    from litkit.segments.checkpoint import load_checkpoint
+    from litkit.segments.metadata import has_segment_files
+
+    ws = isolated_env
+    write_tar(corpus_dir / "b.tar", {"notes.xml": jats(title="Instrument notes")})
+    # --init-indices-only creates 768-dimensional indices.
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(ws, "--init-indices-only", "--faiss-writer", "--num-shards", "2", *FLAT))
+    args = [
+        "--build-only",
+        "--embed-producer",
+        "--tar-dir",
+        str(corpus_dir),
+        "--num-shards",
+        "2",
+        "--paper-batch",
+        "1",
+    ]
+    # os._exit bypasses Python cleanup and SQLite context managers.
+    crash = """
+import os, runpy, sys
+from pathlib import Path
+from litkit.segments.writer import SegmentWriter
+runner, point = sys.argv[1:3]
+sys.argv = [runner, *sys.argv[3:]]
+if point == "before-commit":
+    stage = SegmentWriter.stage
+    def stop_after_write(self, *args, **kwargs):
+        stage(self, *args, **kwargs)
+        os._exit(86)
+    SegmentWriter.stage = stop_after_write
+else:
+    replace = Path.replace
+    def stop_after_rename(self, target):
+        result = replace(self, target)
+        if self.name.startswith("paper_seg_"):
+            os._exit(86)
+        return result
+    Path.replace = stop_after_rename
+runpy.run_path(runner, run_name="__main__")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", crash, str(RUNNER), interruption, *args, "--shard-id", "0"],
+        env=dict(os.environ, LITKIT_WORKSPACE=str(ws)),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 86, proc.stderr
+    seg_dir = ws / "emb_segments"
+    checkpoint = ws / "sqlite" / "build_checkpoint.json"
+    assert has_segment_files(seg_dir) == (interruption == "after-commit")
+    assert load_checkpoint(checkpoint, 0) == {}
+    assert not (seg_dir / "producer_0.done").exists()
+
+    _ok(litkit(ws, *args, "--shard-id", "1"))
+    _ok(litkit(ws, *args, "--shard-id", "0"))
+    assert not list(seg_dir.glob(".litkit-batch-*"))
+    _ok(litkit(ws, "--build-only", "--consume-only", "--faiss-writer", "--num-shards", "2"))
+    assert not has_segment_files(seg_dir)
+    with _db(ws) as conn:
+        for table, expected in [("papers", 4), ("chunks", 7)]:
+            ids = [r[0] for r in conn.execute(f"SELECT id FROM {table} ORDER BY id")]
+            assert len(ids) == expected
+            index = faiss_load(ws / "indices" / f"{table}.faiss")
+            assert sorted(faiss.vector_to_array(index.id_map)) == ids

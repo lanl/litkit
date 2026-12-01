@@ -1038,6 +1038,15 @@ def iter_tar_articles(
                     pass
 
 
+def _recover_writer_batch(conn):
+    from litkit.build.publication import BatchPublication
+
+    with FileLock(DB_LOCK), FileLock(FAISS_LOCK):
+        BatchPublication(
+            conn, CKPT_PATH, CKPT_LOCK, None, PAPER_INDEX_PATH.parent, CHUNK_INDEX_PATH.parent
+        ).recover()
+
+
 def build_or_update_indices(args):
     """Build or update indices & DB depending on flags.
 
@@ -1154,6 +1163,9 @@ def build_or_update_indices(args):
         conn = d.db_init_db(DB_PATH, args.sqlite_journal_mode, args.sqlite_busy_timeout_ms)
     cur = conn.cursor()
 
+    if args.faiss_writer and not args.rebuild:
+        _recover_writer_batch(conn)
+
     if args.init_indices_only:
         # Build a minimal config for the module function
         cfg = BuildConfig(
@@ -1257,9 +1269,12 @@ def build_or_update_indices(args):
             CKPT_PATH.unlink()
 
         # wipe tables (DELETE in transaction, VACUUM outside)
-        cur.executescript("DELETE FROM chunks; DELETE FROM papers; DELETE FROM files;")
-        conn.commit()
-        
+        with conn:
+            conn.execute("BEGIN")
+            for table in ("chunks", "papers", "files"):
+                cur.execute(f"DELETE FROM {table}")
+            cur.execute("DROP TABLE IF EXISTS ingest_publication")
+
         # VACUUM must run outside any transaction (autocommit mode)
         # Without this, sqlite3.OperationalError: cannot VACUUM from within a transaction
         old_isolation = conn.isolation_level
@@ -2200,6 +2215,7 @@ def main():
         
         conn = d.db_connect_db(DB_PATH)
         try:
+            _recover_writer_batch(conn)
             try:
                 paper_index = faiss_load(PAPER_INDEX_PATH)
                 chunk_index = faiss_load(CHUNK_INDEX_PATH)

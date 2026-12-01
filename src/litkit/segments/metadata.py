@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 from litkit.segments.constants import (
     BUILD_META_FILENAME,
+    PENDING_SUFFIX,
     PAPER_SEGMENT_PREFIX,
     CHUNK_SEGMENT_PREFIX,
     SEGMENT_EXTENSION,
@@ -24,28 +26,20 @@ def _eprint(msg: str = "", *, end: str = "\n") -> None:
         pass
 
 
+def iter_segment_files(seg_dir: Path, kind: str) -> Iterator[Path]:
+    """Yield finalized segments and interrupted consumer claims, including legacy names."""
+    prefix = PAPER_SEGMENT_PREFIX if kind == "papers" else CHUNK_SEGMENT_PREFIX
+    for pattern in (f"{prefix}_*", f"{kind}_*", f"{kind}.seg.*"):
+        for claim in ("", ".ingesting"):
+            suffix = SEGMENT_EXTENSION + claim
+            for path in seg_dir.glob(pattern + suffix):
+                if not path.name.endswith(PENDING_SUFFIX + suffix):
+                    yield path
+
+
 def has_segment_files(seg_dir: Path) -> bool:
-    """Check if directory contains any segment files.
-    
-    Args:
-        seg_dir: Directory to check
-    
-    Returns:
-        True if any paper or chunk segment files exist
-    """
-    seg_dir = Path(seg_dir)
-    if not seg_dir.exists():
-        return False
-    
-    # Check for paper segments
-    if list(seg_dir.glob(f"{PAPER_SEGMENT_PREFIX}_*{SEGMENT_EXTENSION}")):
-        return True
-    
-    # Check for chunk segments
-    if list(seg_dir.glob(f"{CHUNK_SEGMENT_PREFIX}_*{SEGMENT_EXTENSION}")):
-        return True
-    
-    return False
+    """Whether the consumer has any segments to ingest or finish."""
+    return any(path for kind in ("papers", "chunks") for path in iter_segment_files(Path(seg_dir), kind))
 
 
 def write_build_meta(

@@ -1,0 +1,253 @@
+"""Interrupted tar batches, from SQLite savepoints to the consumer's FAISS IDs."""
+
+import sqlite3
+from contextlib import closing
+from functools import partial
+from pathlib import Path
+
+import faiss
+import numpy as np
+import pytest
+
+from conftest import FakeEmbedder, jats, write_tar
+from litkit.build.ingest_loop import process_tar_files
+from litkit.concurrent.locking import FileLock
+from litkit.db import init_db, init_shard_db, merge_shard_databases, shard_db_path
+from litkit.index import faiss_load, flat_ip_index
+from litkit.segments import ChunkSegmentWriter, SegmentWriter, load_checkpoint
+from litkit.segments.ingest import _glob_segment_files, ingest_chunk_segments, ingest_paper_segments
+
+
+@pytest.fixture
+def archive(tmp_path):
+    tar = tmp_path / "articles.tar"
+    write_tar(
+        tar,
+        {
+            f"{i}.xml": jats(title=f"Article {i}", paragraphs=[f"Body of article {i}."])
+            for i in range(3)
+        },
+    )
+    return tar
+
+
+class Build:
+    def __init__(self, root, tar, *, producer=True):
+        self.root = root
+        self.tar = tar
+        self.producer = producer
+        self.shard = 0 if producer else None
+        self.segments = root / "segments"
+        self.db = shard_db_path(root, 0) if producer else root / "main.sqlite3"
+        self.checkpoint = root / "checkpoint.json"
+        self.db_lock = root / "db.lock"
+        self.index_lock = root / "faiss.lock"
+        self.lock = partial(FileLock, db_lock_path=self.db_lock, faiss_lock_path=self.index_lock)
+        self.paper_path = root / "papers.faiss"
+        self.chunk_path = root / "chunks.faiss"
+
+    def run(self, **overrides):
+        def open_index(path):
+            if self.producer:
+                return None
+            return faiss_load(path) if path.exists() else flat_ip_index(32)
+
+        conn = init_shard_db(self.db, 0) if self.producer else init_db(self.db)
+        with closing(conn):
+            options = dict(
+                tar_paths=[self.tar],
+                conn=conn,
+                paper_embedder=FakeEmbedder(),
+                chunk_embedder=FakeEmbedder(),
+                paper_index=open_index(self.paper_path),
+                chunk_index=open_index(self.chunk_path),
+                paper_seg_writer=SegmentWriter(self.segments) if self.producer else None,
+                chunk_seg_writer=ChunkSegmentWriter(self.segments) if self.producer else None,
+                ckpt_path=self.checkpoint,
+                ckpt_lock=self.root / "ckpt.lock",
+                db_lock=self.db_lock,
+                faiss_lock=self.index_lock,
+                paper_index_path=self.paper_path,
+                chunk_index_path=self.chunk_path,
+                sqlite_dir=self.root,
+                FileLock=self.lock,
+                rebuild=False,
+                embed_producer=self.producer,
+                faiss_writer=not self.producer,
+                strict_ingest=True,
+                paper_batch=2,
+                chunk_batch=100,
+                ckpt_every=100,
+                paper_embed_bs=8,
+                chunk_embed_bs=8,
+                chunk_target_chars=1200,
+                chunk_min_chars=300,
+                chunk_overlap=0,
+                ckpt_shard_id=self.shard,
+                parse_workers=1,
+            )
+            return process_tar_files(**(options | overrides))
+
+    def rows(self):
+        with closing(sqlite3.connect(self.db, timeout=1)) as conn:
+            return tuple(
+                conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in ("papers", "chunks", "files")
+            )
+
+    def progress(self):
+        return (
+            load_checkpoint(self.checkpoint, self.shard)
+            .get("build_stream", {})
+            .get(str(self.tar), 0)
+        )
+
+    def consume(self):
+        with closing(init_db(self.root / "consumer.sqlite3")) as conn:
+            assert merge_shard_databases(conn, delete_after_merge=False)["shards"] == 1
+            for table, ingest, path in (
+                ("papers", ingest_paper_segments, self.paper_path),
+                ("chunks", ingest_chunk_segments, self.chunk_path),
+            ):
+                index, _ = ingest(
+                    conn,
+                    flat_ip_index(32),
+                    self.segments,
+                    self.index_lock,
+                    path,
+                    self.db_lock,
+                    FileLock=self.lock,
+                )
+                ids = sorted(faiss.vector_to_array(index.id_map).tolist())
+                assert ids == [r[0] for r in conn.execute(f"SELECT id FROM {table} ORDER BY id")]
+                yield ids, np.stack([index.reconstruct(i) for i in ids])
+
+
+class InjectedFailure(Exception):
+    pass
+
+
+@pytest.mark.parametrize("paper_batch,chunk_batch", [(2, 100), (100, 4)])
+def test_failed_batch_resumes_through_consumption(tmp_path, archive, paper_batch, chunk_batch):
+    build = Build(tmp_path / "interrupted", archive)
+    limits = dict(paper_batch=paper_batch, chunk_batch=chunk_batch)
+    observations = []
+
+    class FailOnFinalChunkBatch(FakeEmbedder):
+        def encode(self, texts, **kwargs):
+            observations.append((build.rows(), build.progress()))
+            if any("Article 2" in text for text in texts):
+                raise InjectedFailure
+            return super().encode(texts, **kwargs)
+
+    with pytest.raises(InjectedFailure):
+        build.run(chunk_embedder=FailOnFinalChunkBatch(), **limits)
+    assert observations == [((0, 0, 0), 0), ((2, 4, 2), 2)]
+    assert build.rows() == (2, 4, 2)
+    assert build.progress() == 2
+    assert build.run(**limits)[2:] == (1, 2)
+    assert build.rows() == (3, 6, 3)
+    assert build.progress() == 3
+
+    reference = Build(tmp_path / "uninterrupted", archive)
+    reference.run(**limits)
+    for (ids, vectors), (expected_ids, expected_vectors) in zip(
+        build.consume(), reference.consume(), strict=True
+    ):
+        assert ids == expected_ids
+        np.testing.assert_array_equal(vectors, expected_vectors)
+
+
+@pytest.mark.parametrize("producer", [True, False], ids=["producer", "writer"])
+@pytest.mark.parametrize("failure", ["rename", "checkpoint"])
+def test_resume_finishes_committed_publication(tmp_path, archive, monkeypatch, producer, failure):
+    # Inspect the persisted snapshots after every writer batch in this test.
+    monkeypatch.setattr("litkit.index.io._SAVE_MIN_SEC", 0)
+    build = Build(tmp_path / "build", archive, producer=producer)
+    with monkeypatch.context() as fault:
+        if failure == "rename":
+            replace = Path.replace
+
+            def fail_chunk_rename(path, target):
+                if path.name.startswith("chunk"):
+                    raise InjectedFailure
+                return replace(path, target)
+
+            fault.setattr(Path, "replace", fail_chunk_rename)
+        else:
+            from litkit.build import publication
+
+            def fail_checkpoint(*args, **kwargs):
+                raise InjectedFailure
+
+            fault.setattr(publication, "save_checkpoint", fail_checkpoint)
+        with pytest.raises(InjectedFailure):
+            build.run()
+    assert build.rows() == (2, 4, 2)
+    assert build.progress() == 0
+    if producer:
+        assert len(_glob_segment_files(build.segments, "papers")) == 1
+        assert len(_glob_segment_files(build.segments, "chunks")) == int(failure == "checkpoint")
+    assert build.run()[2:] == (1, 2)
+    assert build.progress() == 3
+    if producer:
+        assert [len(ids) for ids, _ in build.consume()] == [3, 6]
+    else:
+        for path, n in [(build.paper_path, 3), (build.chunk_path, 6)]:
+            assert sorted(faiss.vector_to_array(faiss_load(path).id_map)) == list(range(1, n + 1))
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_member_savepoint_preserves_only_successful_members(tmp_path, archive, monkeypatch, strict):
+    from litkit.build import ingest_loop
+
+    real_pack = ingest_loop.pack_body
+
+    def fail_middle(meta, *args):
+        if meta["title"] == "Article 1":
+            raise InjectedFailure
+        return real_pack(meta, *args)
+
+    build = Build(tmp_path / "producer", archive)
+    with monkeypatch.context() as fault:
+        fault.setattr(ingest_loop, "pack_body", fail_middle)
+        if strict:
+            with pytest.raises(InjectedFailure):
+                build.run()
+            assert build.rows() == (0, 0, 0)
+            assert build.progress() == 0
+        else:
+            assert build.run(strict_ingest=False)[2:] == (2, 4)
+            assert build.rows() == (2, 4, 2)
+            assert build.progress() == 3
+            with closing(sqlite3.connect(build.db)) as conn:
+                assert conn.execute("SELECT title FROM papers ORDER BY id").fetchall() == [
+                    ("Article 0",),
+                    ("Article 2",),
+                ]
+            assert [len(ids) for ids, _ in build.consume()] == [2, 4]
+    if strict:
+        assert build.run()[2:] == (3, 6)
+
+
+def test_failed_writer_save_rolls_back_both_indexes_and_rows(tmp_path, archive, monkeypatch):
+    from litkit.build import ingest_loop
+
+    build = Build(tmp_path / "writer", archive, producer=False)
+    save = ingest_loop.faiss_save_force
+
+    def fail_chunk_save(index, path):
+        assert build.rows() == (0, 0, 0)
+        if path.name.startswith("chunks"):
+            raise InjectedFailure
+        return save(index, path)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(ingest_loop, "faiss_save_force", fail_chunk_save)
+        with pytest.raises(InjectedFailure):
+            build.run()
+    assert build.rows() == (0, 0, 0)
+    assert build.progress() == 0
+    assert not build.paper_path.exists()
+    assert not build.chunk_path.exists()
+    assert build.run()[2:] == (3, 6)

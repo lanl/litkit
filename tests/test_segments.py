@@ -107,6 +107,38 @@ def test_cleanup_orphan_pending_files(seg_dir, unit_vectors):
     assert cleanup_orphan_pending_files(seg_dir / "missing") == 0
 
 
+@pytest.mark.parametrize("kind", ["papers", "chunks"])
+def test_segment_writer_keeps_failed_rename_for_retry(seg_dir, unit_vectors, monkeypatch, kind):
+    from pathlib import Path
+
+    writer = _write_one(kind, seg_dir, unit_vectors(1, 4))
+    with monkeypatch.context() as fault:
+
+        def fail_replace(*args):
+            raise OSError("rename failed")
+
+        fault.setattr(Path, "replace", fail_replace)
+        with pytest.raises(OSError, match="rename failed"):
+            writer.finalize()
+    assert writer.pending_count == 1
+    assert not has_segment_files(seg_dir)
+    assert writer.finalize() == 1
+
+
+@pytest.mark.parametrize("kind", ["papers", "chunks"])
+def test_segment_writer_rejects_incomplete_embedding_batch(seg_dir, unit_vectors, kind):
+    if kind == "papers":
+        writer = SegmentWriter(seg_dir)
+        keys = dict(doc_ids=["a", "b"])
+    else:
+        writer = ChunkSegmentWriter(seg_dir)
+        keys = dict(paper_doc_ids=["a", "b"], ords=[0, 1])
+    with pytest.raises(ValueError, match="same length"):
+        writer.write(**keys, vecs=unit_vectors(1, 4))
+    assert writer.flush() is None
+    assert list(seg_dir.iterdir()) == []
+
+
 def _write_one(kind, seg_dir, vec):
     if kind == "papers":
         w = SegmentWriter(seg_dir, dtype="fp32")
@@ -117,7 +149,6 @@ def _write_one(kind, seg_dir, vec):
     return w
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#4: glob matches pending")
 @pytest.mark.parametrize("kind", ["papers", "chunks"])
 def test_consumer_does_not_see_pending_segments(seg_dir, unit_vectors, kind):
     _write_one(kind, seg_dir, unit_vectors(1, 4))  # pending, not finalized
@@ -131,6 +162,17 @@ def test_consumer_sees_finalized_segments(seg_dir, unit_vectors, kind):
     _write_one(kind, seg_dir, unit_vectors(1, 4)).finalize()
     assert len(_glob_segment_files(seg_dir, kind)) == 1
     assert has_segment_files(seg_dir) is True
+
+
+@pytest.mark.parametrize("kind,prefix", [("papers", "papers.seg."), ("chunks", "chunks_")])
+def test_legacy_segments_and_interrupted_claims_remain_discoverable(seg_dir, kind, prefix):
+    ready = seg_dir / f"{prefix}old.npz.ingesting"
+    pending = seg_dir / f"{prefix}new_pending.npz.ingesting"
+    pending.touch()
+    assert not has_segment_files(seg_dir)
+    ready.touch()
+    assert _glob_segment_files(seg_dir, kind) == [ready]
+    assert has_segment_files(seg_dir)
 
 
 # ------------------------------------------------------------------ checkpoints

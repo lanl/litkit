@@ -29,6 +29,7 @@ DEFAULT_EMBED_SEGMENT_DTYPE: str = os.environ.get(
 PAPER_SEGMENT_PREFIX = "paper_seg"
 CHUNK_SEGMENT_PREFIX = "chunk_seg"
 SEGMENT_EXTENSION = ".npz"
+PENDING_SUFFIX = "_pending"
 
 # Build metadata file
 BUILD_META_FILENAME = "build_meta.json"
