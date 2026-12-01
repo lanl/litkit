@@ -351,6 +351,9 @@ def test_lexical_search_respects_limit_and_disable(lexical_db):
         ("PD-L1陽性", "PD-L1 staining in tissue."),
         ("p53突变", "Loss of p53 activity."),
         ("研究methyltransferase", "Characterizing a methyltransferase."),
+        ("研究β-galactosidase活性", "Assay of β-galactosidase activity."),
+        ("研究β-lactamase", "Expression of β-lactamase."),
+        ("研究α2β1活性", "Binding of integrin α2β1."),
     ],
 )
 def test_mixed_script_query_frontloads_the_latin_term(lexical_db, question, passage):
@@ -372,6 +375,19 @@ def test_unused_denied_sql_function_does_not_block_lexical_search(lexical_db):
         backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
         assert backend.search(["IL-6"], None, LexicalConfig()).chunk_ids == [12, 11, 10, 14, 15]
         assert backend.search(["RNA"], None, LexicalConfig()).chunk_ids == []
+
+
+def test_locked_lexical_db_can_retry_after_unlock(lexical_db, tmp_path, caplog):
+    reader = connect_db(tmp_path / "lex.sqlite3", busy_timeout_ms=1)
+    try:
+        lexical_db.execute("BEGIN EXCLUSIVE")
+        backend = SqliteLexicalBackend(reader, load_temp_candidates)
+        assert backend.search(["IL-6"], None, LexicalConfig()).chunk_ids == []
+        assert "database is locked" in caplog.text
+        lexical_db.rollback()
+        assert backend.search(["IL-6"], None, LexicalConfig()).chunk_ids == [12, 11, 10, 14, 15]
+    finally:
+        reader.close()
 
 
 def test_unicode_match_and_title_order_on_client_connection(tmp_path):

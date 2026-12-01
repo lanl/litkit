@@ -65,11 +65,6 @@ def _has_sql_function(conn: sqlite3.Connection, call: str) -> bool:
     try:
         conn.execute(f"EXPLAIN SELECT {call}").close()
     except sqlite3.OperationalError as exc:
-        # An authorizer may deny this function while allowing other searches.
-        # SQLite has resolved its name and arity. Let the actual query use the
-        # backend's usual error handling if it needs the denied function.
-        if str(exc).startswith("not authorized to use function:"):
-            return True
         if str(exc).startswith(("no such function:", "wrong number of arguments to function ")):
             return False
         raise
@@ -206,12 +201,6 @@ class SqliteLexicalBackend:
         self.db_conn = db_conn
         self.load_temp_candidates = load_temp_candidates
         self._warn_once = False
-        # SQLite rejects replacing a function while a caller has an active cursor.
-        # Connections supplied by a library client may still need both functions.
-        if not _has_sql_function(db_conn, "litkit_normalize(NULL)"):
-            register_search_normalizer(db_conn)
-        if not _has_sql_function(db_conn, "litkit_word_match(NULL, NULL)"):
-            db_conn.create_function("litkit_word_match", 2, _word_match, deterministic=True)
     
     def search(
         self,
@@ -239,8 +228,8 @@ class SqliteLexicalBackend:
         norm = sqlite_norm_expr("c.text")
         like_parts: list[str] = []
         params: list[object] = []
-        for t in terms:
-            nt = normalize_for_search_py(t)
+        normalized_terms = [normalize_for_search_py(t) for t in terms]
+        for nt in normalized_terms:
             if _needs_word_boundary(nt):
                 like_parts.append(f"litkit_word_match({norm}, ?)")
                 params.append(nt)
@@ -250,7 +239,7 @@ class SqliteLexicalBackend:
         like_clause = " OR ".join(like_parts)
 
         # Title hint for sorting (prefer chunks from papers with matching title)
-        title_hint = normalize_for_search_py(terms[0] if terms else "")
+        title_hint = normalized_terms[0]
         title_norm = sqlite_norm_expr("p.title")
         if title_hint and _needs_word_boundary(title_hint):
             title_expr = f"litkit_word_match({title_norm}, ?)"
@@ -263,6 +252,15 @@ class SqliteLexicalBackend:
         chunk_ids: list[int] = []
 
         try:
+            # Probe only functions this query needs. Replacing an existing one
+            # can fail while a client cursor is active, and a locked database
+            # must follow the same lexical fallback as the SELECT below.
+            if not _has_sql_function(self.db_conn, "litkit_normalize(NULL)"):
+                register_search_normalizer(self.db_conn)
+            if any(map(_needs_word_boundary, normalized_terms)) and not _has_sql_function(
+                self.db_conn, "litkit_word_match(NULL, NULL)"
+            ):
+                self.db_conn.create_function("litkit_word_match", 2, _word_match, deterministic=True)
             if scope == "global":
                 cur.execute(
                     f"""

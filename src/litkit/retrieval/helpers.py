@@ -89,6 +89,21 @@ def _non_latin_letter(ch: str) -> bool:
     return not ch.isascii() and ch.isalpha() and not unicodedata.name(ch, "").startswith("LATIN ")
 
 
+def _identifier_character(ch: str) -> bool:
+    return ch.isascii() or not ch.isalpha() or unicodedata.name(ch, "").startswith(("LATIN ", "GREEK "))
+
+
+def _identifier_spans(word: str) -> Iterator[str]:
+    # Latin and Greek letters can belong to the same scientific name, as in
+    # β-galactosidase and α2β1. Unspaced prose can occur on either side.
+    if not any(ch.isalpha() and _identifier_character(ch) for ch in word):
+        yield word
+        return
+    for _, chars in groupby(word, key=_identifier_character):
+        if span := "".join(chars).strip("-_"):
+            yield span
+
+
 def _has_digit_or_joiner(term: str) -> bool:
     return "-" in term or "_" in term or any(ch.isdigit() for ch in term)
 
@@ -110,14 +125,15 @@ def _query_words(text: str) -> Iterator[str]:
         if word.isascii():
             yield word
             continue
-        runs = ["".join(chars) for _, chars in groupby(word, key=_non_latin_letter)]
-        start = end = 0
-        for left, right in pairwise(runs):
-            end += len(left)
-            if _split_at_script_change(left, right):
-                yield word[start:end].strip("-_")
-                start = end
-        yield word[start:].strip("-_")
+        for span in _identifier_spans(word):
+            runs = ["".join(chars) for _, chars in groupby(span, key=_non_latin_letter)]
+            start = end = 0
+            for left, right in pairwise(runs):
+                end += len(left)
+                if _split_at_script_change(left, right):
+                    yield span[start:end].strip("-_")
+                    start = end
+            yield span[start:].strip("-_")
 
 
 def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
