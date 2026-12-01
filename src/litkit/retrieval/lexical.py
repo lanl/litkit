@@ -27,7 +27,6 @@ from typing import TYPE_CHECKING, Protocol
 from litkit.db.normalization import register_search_normalizer
 from litkit.retrieval.helpers import (
     _ACRONYM_MAX_LEN,
-    _AcronymAlternative,
     _MEASUREMENT_RE,
     _RAISED_ACRONYM_RE,
     _RAISED_DIGITS_RE,
@@ -43,6 +42,9 @@ from litkit.retrieval.helpers import (
 
 if TYPE_CHECKING:
     from sqlite3 import Connection
+
+
+_NUMBERED_ACRONYM_RE = re.compile(r"[0-9]+([a-z]{3,4})")
 
 
 @lru_cache(maxsize=256)
@@ -288,7 +290,8 @@ class SqliteLexicalBackend:
         2. Title matches
         3. PMID presence (indexed in PubMed)
         4. PMCID presence
-        5. Chunk ID (stable ordering)
+        5. Matching a numbered acronym when its bare form was also requested
+        6. Chunk ID (stable ordering)
         """
         if not terms or not config.enabled:
             return LexicalResult(scope="global" if candidate_papers is None else "candidates")
@@ -302,20 +305,12 @@ class SqliteLexicalBackend:
         params: dict[str, str | int] = {"limit": config.limit}
         choices = []
         specs = []
-        alternatives = {
-            label: str(term)
-            for term in terms if isinstance(term, _AcronymAlternative)
-            for label in term.labels if label in terms
-        }
-        for i, term in enumerate(terms):
-            if isinstance(term, _AcronymAlternative) and term in alternatives.values():
-                continue
-            normalized = normalize_for_search_py(term)
+        specific_matches = []
+        normalized_terms = [normalize_for_search_py(term) for term in terms]
+        for i, (term, normalized) in enumerate(zip(terms, normalized_terms, strict=True)):
             parameter = f"term{i}"
             argument = f":{parameter}"
-            marked = _RAISED_ACRONYM_RE.fullmatch(term)
-            fallback = marked[2].lower() if marked else alternatives.get(normalized)
-            if fallback is not None:
+            if marked := _RAISED_ACRONYM_RE.fullmatch(term):
                 # A mass on a short acronym may be a table note. Resolve that
                 # term once in the same scope and snapshot as the ranked hits.
                 name, value = "litkit_word_match", normalized
@@ -324,10 +319,16 @@ class SqliteLexicalBackend:
                     f"CASE WHEN EXISTS (SELECT 1 {source} WHERE {exact} {scope_clause}) "
                     f"THEN {argument} ELSE :plain{i} END AS {parameter}"
                 )
-                params[f"plain{i}"] = fallback
+                params[f"plain{i}"] = marked[2].lower()
                 argument = f"chosen.{parameter}"
             else:
                 name, value = _match_spec(normalized)
+                numbered = _NUMBERED_ACRONYM_RE.fullmatch(normalized)
+                if numbered and numbered[1] in normalized_terms:
+                    # Explicit plain-string alternatives request both. Break
+                    # otherwise equal ranks in favor of the exact numbered hit.
+                    params[f"label{i}"] = normalized
+                    specific_matches.append(_match_sql("c.text", "litkit_word_match", f":label{i}"))
             params[parameter] = value
             specs.append((name, argument))
         with_clause = ""
@@ -336,6 +337,7 @@ class SqliteLexicalBackend:
             source += " CROSS JOIN chosen"
         like_clause = " OR ".join(_match_sql("c.text", *spec) for spec in specs)
         title_expr = _match_sql("p.title", *specs[0])
+        specific_order = f"({' OR '.join(specific_matches)}) DESC," if specific_matches else ""
         cur = self.db_conn.cursor()
         chunk_ids: list[int] = []
 
@@ -360,7 +362,7 @@ class SqliteLexicalBackend:
                          ({title_expr}) DESC,
                          (p.pmid IS NOT NULL) DESC,
                          (p.pmcid IS NOT NULL) DESC,
-                         c.id ASC
+                         {specific_order} c.id ASC
                 LIMIT :limit
                 """,
                 params,

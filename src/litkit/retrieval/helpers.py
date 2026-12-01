@@ -279,17 +279,6 @@ def _extract_query_terms(normalized: str) -> Iterator[tuple[str, bool]]:
             yield term, is_acronym
 
 
-class _AcronymAlternative(str):
-    """A normalized bare acronym and the numbered forms it can stand in for."""
-
-    labels: tuple[str, ...]
-
-    def __new__(cls, acronym: str, labels: tuple[str, ...] = ()):
-        value = super().__new__(cls, acronym)
-        value.labels = labels
-        return value
-
-
 def query_terms(s: str) -> list[str]:
     """Extract meaningful query terms from a string.
 
@@ -307,26 +296,18 @@ def query_terms(s: str) -> list[str]:
         s: Input string (typically a question)
 
     Returns:
-        Unique query terms in original order, followed by alternate readings of
-        ambiguous superscripts
+        Unique normalized strings in original order, followed by alternate
+        readings of ambiguous superscripts. Searches using this list can
+        match either reading.
     """
     terms = []
-    labels_by_acronym: dict[str, list[str]] = {}
+    alternate_acronyms = []
     for spelling in _query_spellings(s):
         for term, _ in _extract_query_terms(spelling):
-            normalized = normalize_for_search_py(term)
-            terms.append(normalized)
+            terms.append(normalize_for_search_py(term))
             if marked := _RAISED_ACRONYM_RE.fullmatch(term):
-                labels_by_acronym.setdefault(marked[2].lower(), []).append(normalized)
-    unique = list(dict.fromkeys(terms))
-    # Every reader gets normalized strings for both interpretations. The SQL
-    # backend also knows which bare acronyms were added solely as alternatives.
-    unique.extend(
-        _AcronymAlternative(acronym, tuple(labels))
-        for acronym, labels in labels_by_acronym.items()
-        if acronym not in terms
-    )
-    return unique
+                alternate_acronyms.append(marked[2].lower())
+    return list(dict.fromkeys(terms + alternate_acronyms))
 
 
 def escape_like(s: str, esc: str = "\\") -> str:

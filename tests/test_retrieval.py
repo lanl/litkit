@@ -1,6 +1,7 @@
 """Tests for retrieval helpers: query terms, text normalization, LIKE escaping,
 lexical search, ANN/lexical merging, the per-paper cap and nprobe selection."""
 
+import json
 import sqlite3
 from unittest.mock import Mock, patch
 
@@ -652,9 +653,14 @@ def test_labelled_group_inside_a_molecule_wins_over_plain_acronym(lexical_db, li
     backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
     config = LexicalConfig(limit=limit)
     for spelling in ("¹³COOH", "13COOH"):
-        for terms in (find_rare_terms(spelling, config), query_terms(spelling)):
-            assert backend.search(terms, None, config).chunk_ids == [21]
-            assert backend.search(terms, {2}, config).chunk_ids == [21]
+        assert backend.search(find_rare_terms(spelling, config), None, config).chunk_ids == [21]
+        terms = query_terms(spelling)
+        # The public helper exposes both normalized readings of a marked
+        # acronym. Asking SQLite for both readings retains both hits.
+        expected = [21, 20] if spelling == "¹³COOH" else [21]
+        for tokens in (terms, json.loads(json.dumps(terms))):
+            assert backend.search(tokens, None, config).chunk_ids == expected[:limit]
+            assert backend.search(tokens, {2}, config).chunk_ids == [21]
 
 
 def test_public_query_terms_expose_normalized_acronym_readings(lexical_db):
@@ -666,11 +672,11 @@ def test_public_query_terms_expose_normalized_acronym_readings(lexical_db):
     ).chunk_ids == [20]
     lexical_db.execute("INSERT INTO chunks(id,paper_id,ord,text) VALUES (21,2,21,'The 2HSV code.')")
     backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
-    assert backend.search(terms, None, LexicalConfig()).chunk_ids == [21]
+    assert backend.search(terms, None, LexicalConfig()).chunk_ids == [21, 20]
     assert backend.search(["hsv"], None, LexicalConfig()).chunk_ids == [20]
-    assert backend.search(
-        query_terms("Compare ²HSV and HSV."), None, LexicalConfig()
-    ).chunk_ids == [20, 21]
+    for tokens in (query_terms("²HSV"), query_terms("²HSV and HSV"), ["2hsv", "hsv"]):
+        assert tokens == ["2hsv", "hsv"]
+        assert backend.search(tokens, None, LexicalConfig(limit=1)).chunk_ids == [21]
 
 
 @pytest.mark.parametrize(("formatted", "plain"), [("¹³CD₄", "13CD4"), ("¹⁸F-FDG", "18F-FDG")])
