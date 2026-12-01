@@ -3,11 +3,15 @@ lexical search, ANN/lexical merging, the per-paper cap and nprobe selection."""
 
 import sqlite3
 
+import faiss
+import numpy as np
 import pytest
 
-from litkit.db import connect_db, init_db, load_temp_candidates
+from litkit.db import chunk_ids_to_paper_ids, connect_db, init_db, load_temp_candidates
 from litkit.frontload.cap import cap_chunks_per_paper
+from litkit.index import flat_ip_index
 from litkit.index.search import pick_nprobe
+from litkit.retrieval import search_chunks_constrained
 from litkit.retrieval.helpers import (
     escape_like,
     normalize_for_search_py,
@@ -40,9 +44,30 @@ def test_query_terms_keeps_short_hyphen_and_underscore_terms():
 def test_query_terms_keeps_uppercase_acronyms():
     assert query_terms("Does HIV bind CD4 via EGFR?") == ["hiv", "cd4", "egfr"]
     # Uppercase stopwords are still filtered; title/lowercase short words are dropped;
-    # uppercase acronyms are lowercased and deduplicated.
+    # uppercase acronyms are lowercased and deduplicated regardless of order.
     assert query_terms("HOW DOES HIV AND EGFR act in the body?") == ["hiv", "egfr"]
     assert query_terms("Can hiv and HIV bind RNA or rna?") == ["hiv", "rna"]
+    assert query_terms("HIV and hiv; METHYLTRANSFERASE and methyltransferase") == [
+        "hiv",
+        "methyltransferase",
+    ]
+
+
+def test_query_terms_handles_edge_cases_and_unicode():
+    assert query_terms("") == []
+    assert query_terms("   ") == []
+    assert query_terms("HOW DOES THE") == []
+    # Mixed-case 3-4 letter terms are not treated as all-uppercase acronyms.
+    assert query_terms("Does mRNA or IgG bind Hiv?") == []
+    # Punctuation-only sequences are ignored; trailing hyphens before non-ASCII are dropped.
+    assert query_terms("--- ___ TNF-α") == ["tnf"]
+    # Unicode hyphens, subscripts, and NFKC forms normalize before tokenization.
+    assert query_terms("Is IL\u20116 and CO\u2082 raised in \ufb01brosis?") == [
+        "il-6",
+        "co2",
+        "raised",
+        "fibrosis",
+    ]
 
 
 def test_find_rare_terms_prefers_digits_and_hyphens():
@@ -53,8 +78,15 @@ def test_find_rare_terms_prefers_digits_and_hyphens():
     ]
 
 
+def test_find_rare_terms_keeps_uppercase_acronyms():
+    cfg = LexicalConfig()
+    assert find_rare_terms("Does HIV bind CD4 via EGFR?", cfg) == ["hiv", "cd4", "egfr"]
+    assert find_rare_terms("How does HIV infect cells?", cfg) == ["hiv"]
+    assert find_rare_terms("HOW DOES HIV AND EGFR act in the body?", cfg) == ["hiv", "egfr"]
+
+
 def test_find_rare_terms_falls_back_to_long_terms_and_caps():
-    # No digits or hyphens: terms of min_term_length (9) or more are used.
+    # No digits, hyphens, or acronyms: terms of min_term_length (9) or more are used.
     assert find_rare_terms("explain methyltransferase pathways", LexicalConfig()) == [
         "methyltransferase"
     ]
@@ -180,6 +212,50 @@ def test_lexical_search_respects_limit_and_disable(lexical_db):
     assert len(backend.search(["il-6"], None, LexicalConfig(limit=2)).chunk_ids) == 2
     assert backend.search(["il-6"], None, LexicalConfig(enabled=False)).chunk_ids == []
     assert backend.search([], None, LexicalConfig()).chunk_ids == []
+
+
+def test_stage2_lexical_frontloads_uppercase_acronyms(tmp_path):
+    """Acronym-only queries must trigger lexical front-loading in Stage 2."""
+    db_path = tmp_path / "stage2.sqlite3"
+    conn = init_db(db_path)
+    conn.execute(
+        "INSERT INTO papers(id, doc_id, pmid, pmcid, title) VALUES (?, ?, ?, ?, ?)",
+        (1, "d1", "1", "PMC1", "Retrovirus interactions"),
+    )
+    conn.executemany(
+        "INSERT INTO chunks(id, paper_id, ord, text) VALUES (?, ?, ?, ?)",
+        [
+            (10, 1, 0, "unrelated background text"),
+            (11, 1, 1, "HIV binds EGFR on target cells"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    index_path = tmp_path / "chunks.index"
+    index = faiss.IndexIDMap2(flat_ip_index(4))
+    # Chunk 10 aligns with the query vector; chunk 11 is orthogonal so ANN puts 10 first.
+    vecs = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float32)
+    index.add_with_ids(vecs, np.array([10, 11], dtype=np.int64))
+    faiss.write_index(index, str(index_path))
+
+    class _QueryEmbedder:
+        def encode(self, texts):
+            return np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+
+    chunk_ids, _ = search_chunks_constrained(
+        "Does HIV bind EGFR?",
+        candidate_papers=[1],
+        k=1,
+        chunk_index_path=index_path,
+        db_path=db_path,
+        embedder=_QueryEmbedder(),
+        connect_db=connect_db,
+        load_temp_candidates=load_temp_candidates,
+        chunk_ids_to_paper_ids=chunk_ids_to_paper_ids,
+        min_chunks_per_paper=1.0,
+    )
+    assert chunk_ids == [11]
 
 
 # ------------------------------------------------------------------- merging

@@ -4,6 +4,7 @@
 Lexical front-loading improves recall for queries containing:
 - Technical terms with digits (e.g., "H1N1", "SARS-CoV-2", "IL-6")
 - Hyphenated compound terms (e.g., "angiotensin-converting")
+- All-uppercase acronyms (e.g., "HIV", "EGFR")
 - Very long specific terms (e.g., "methyltransferase")
 
 These terms often have exact matches in the corpus that ANN may miss.
@@ -17,31 +18,19 @@ Design:
 from __future__ import annotations
 
 import logging
-import re
 import sqlite3
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
 from litkit.retrieval.helpers import (
-    query_terms,
-    sqlite_norm_expr,
+    _extract_query_terms,
     escape_like,
     normalize_for_search_py,
+    sqlite_norm_expr,
 )
-from litkit.progress import eprint as _eprint
 
 if TYPE_CHECKING:
     from sqlite3 import Connection
-
-
-# Stopwords for query term filtering (shared with helpers.py)
-_STOPWORDS = {
-    "the", "and", "for", "with", "that", "this", "from", "into", "your",
-    "about", "does", "what", "when", "where", "which", "who", "whom",
-    "whose", "why", "how", "are", "is", "was", "were", "be", "been",
-    "being", "of", "on", "in", "to", "a", "an", "as", "by", "at", "it",
-    "its", "their", "them", "we", "you", "i",
-}
 
 
 @dataclass
@@ -60,7 +49,7 @@ class LexicalConfig:
         allow_global: Force global scope (ignore candidate filter)
         min_term_length: Threshold for long-term fallback
         max_terms: Cap # of rare terms to use
-        require_rare_terms: If False, allow long-only matches
+        require_rare_terms: Retained for config compatibility (long-term fallback always runs)
     """
     enabled: bool = True
     cap: int | None = None
@@ -114,40 +103,39 @@ class LexicalBackend(Protocol):
 
 def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
     """Extract rare/technical terms that benefit from exact match.
-    
+
     This is a pure function - no DB dependencies, easy to test.
-    
+
     Prioritizes:
     1. Terms with digits (H1N1, IL-6, CD4)
     2. Terms with LIKE-sensitive chars (hyphens, underscores, %, \\)
-    3. Very long terms (config.min_term_length+) as fallback
-    
+    3. All-uppercase acronyms of 3+ chars (HIV, EGFR)
+    4. Very long terms (config.min_term_length+) as fallback
+
     Args:
         question: The user's question
         config: LexicalConfig with min_term_length and max_terms
-    
+
     Returns:
         List of rare terms, capped at config.max_terms
     """
-    # Use shared query_terms for base extraction
-    terms = query_terms(question)
-    
-    # Find "rare" terms: digits or LIKE-sensitive chars
+    # Use shared extraction so acronym flags are preserved before lowercasing
+    terms = _extract_query_terms(question)
+
+    # Find "rare" terms: digits, LIKE-sensitive chars, or all-uppercase acronyms
     rare = [
-        t for t in terms
-        if any(ch.isdigit() for ch in t)
+        t
+        for t, is_acronym in terms
+        if is_acronym
+        or any(ch.isdigit() for ch in t)
         or any(ch in "-_%\\" for ch in t)
     ]
-    
-    # Fallback: long terms if no rare terms and not requiring rare
+
+    # Fallback: long terms when no rare terms matched
     if not rare:
-        if config.require_rare_terms:
-            # Still try long terms as fallback
-            rare = [t for t in terms if len(t) >= config.min_term_length]
-        else:
-            rare = [t for t in terms if len(t) >= config.min_term_length]
-    
-    return rare[:config.max_terms]
+        rare = [t for t, _ in terms if len(t) >= config.min_term_length]
+
+    return rare[: config.max_terms]
 
 
 class SqliteLexicalBackend:

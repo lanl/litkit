@@ -5,11 +5,9 @@ Contains query term extraction, text normalization, and SQL helpers.
 """
 from __future__ import annotations
 
-import os
 import re
 import unicodedata
 from pathlib import Path
-
 
 # Stopwords for query term filtering
 _STOPWORDS = {
@@ -20,40 +18,72 @@ _STOPWORDS = {
     "its", "their", "them", "we", "you", "i",
 }
 
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*")
+_UNICODE_NORM_TRANS = str.maketrans(
+    {
+        "\u00ad": "",   # soft hyphen (strip)
+        "\u2010": "-",  # hyphen
+        "\u2011": "-",  # non-breaking hyphen
+        "\u2012": "-",  # figure dash
+        "\u2013": "-",  # en dash
+        "\u2014": "-",  # em dash
+        "\u2212": "-",  # minus sign
+        **dict(zip("₀₁₂₃₄₅₆₇₈₉", "0123456789", strict=True)),
+    }
+)
 
-def query_terms(s: str) -> list[str]:
-    """Extract meaningful query terms from a string.
-    
-    Extracts alphanumeric tokens, lowercases them, and filters out
-    short/common words. Keeps tokens that are:
-    - 5+ characters long
-    - All uppercase and 3+ chars
-    - Contain digits
-    - Contain underscores or hyphens
-    
-    Args:
-        s: Input string (typically a question)
-    
-    Returns:
-        List of unique query terms in original order
+
+def _normalize_unicode(s: str) -> str:
+    """Normalize NFKC forms, hyphen/dash variants, and subscript digits."""
+    return unicodedata.normalize("NFKC", s).translate(_UNICODE_NORM_TRANS)
+
+
+def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
+    """Extract normalized query terms paired with an all-uppercase flag.
+
+    Normalizes Unicode compatibility forms, hyphen variants, and subscript
+    digits before tokenizing ASCII alphanumeric/hyphen/underscore words of at
+    least 3 characters, checking uppercase status before lowercasing.
     """
-    words = re.findall(r"[A-Za-z0-9_-]{3,}", s)
-    out = []
-    seen = set()
-    for w in words:
+    out: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+    for w in _TOKEN_RE.findall(_normalize_unicode(s)):
+        if len(w) < 3:
+            continue
         lowered = w.lower()
         if lowered in _STOPWORDS or lowered in seen:
             continue
+        is_acronym = w.isupper()
         if (
             len(w) >= 5
-            or (w.isupper() and len(w) >= 3)
+            or is_acronym
             or any(ch.isdigit() for ch in w)
             or "_" in w
             or "-" in w
         ):
             seen.add(lowered)
-            out.append(lowered)
+            out.append((lowered, is_acronym))
     return out
+
+
+def query_terms(s: str) -> list[str]:
+    """Extract meaningful query terms from a string.
+
+    Normalizes Unicode variants, extracts hyphen/underscore-joined ASCII
+    alphanumeric tokens of 3+ characters, filters out stopwords, and lowercases
+    kept terms while preserving order. Keeps tokens that are:
+    - 5+ characters long
+    - All uppercase (checked before lowercasing)
+    - Contain digits
+    - Contain underscores or hyphens
+
+    Args:
+        s: Input string (typically a question)
+
+    Returns:
+        List of unique query terms in original order
+    """
+    return [term for term, _ in _extract_query_terms(s)]
 
 
 def sqlite_norm_expr(field: str = "text") -> str:
@@ -118,19 +148,7 @@ def normalize_for_search_py(s: str) -> str:
     Returns:
         Normalized string
     """
-    s = unicodedata.normalize("NFKC", s).lower()
-    for ch, repl in [
-        ("\u00ad", ""),
-        ("\u2010", "-"),
-        ("\u2011", "-"),
-        ("\u2012", "-"),
-        ("\u2013", "-"),
-        ("\u2014", "-"),
-        ("\u2212", "-"),
-    ]:
-        s = s.replace(ch, repl)
-    trans = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
-    return s.translate(trans)
+    return _normalize_unicode(s).lower()
 
 
 def avg_chunks_for_papers(
