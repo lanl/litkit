@@ -328,3 +328,63 @@ os._exit(86)
     assert unpublished_shards(tmp_path) == []
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("share_segments", [True, False])
+def test_committed_database_copy_requires_independent_staging(
+    tmp_path, archive, monkeypatch, share_segments
+):
+    first = Build(tmp_path / "original", archive)
+    copy = Build(tmp_path / "copy", archive)
+    with monkeypatch.context() as fault:
+
+        def fail_rename(*args):
+            raise InjectedFailure
+
+        fault.setattr(Path, "replace", fail_rename)
+        with pytest.raises(InjectedFailure):
+            first.run()
+    copy.root.mkdir()
+    with closing(sqlite3.connect(first.db)) as source, closing(sqlite3.connect(copy.db)) as target:
+        source.backup(target)
+    if share_segments:
+        copy.segments = first.segments
+        with pytest.raises(RuntimeError, match="matching copy"):
+            copy.run()
+    else:
+        shutil.copytree(first.segments, copy.segments)
+        assert copy.run()[2:] == (1, 2)
+        assert [len(ids) for ids, _ in copy.consume()] == [3, 6]
+    assert first.run()[2:] == (1, 2)
+    assert [len(ids) for ids, _ in first.consume()] == [3, 6]
+
+
+def test_writer_backfill_uses_the_original_body_only_paper_text(tmp_path):
+    from litkit.build.backfill import backfill_unindexed_vectors
+
+    archive = tmp_path / "body.tar"
+    text = "Keep the inlet covered and record the pressure before opening the outlet. " * 15
+    write_tar(archive, {"body.xml": jats(paragraphs=[text])})
+    build = Build(tmp_path / "writer", archive, producer=False)
+    paper_idx, chunk_idx, papers, _ = build.run()
+    assert papers == 1
+    original = paper_idx.reconstruct(1)
+    with closing(init_db(build.db)) as conn:
+        conn.execute("UPDATE papers SET in_index=0")
+        conn.commit()
+        reopened = faiss.IndexIDMap2(flat_ip_index(32))
+        embedder = FakeEmbedder()
+        backfill_unindexed_vectors(
+            conn,
+            embedder,
+            FakeEmbedder(),
+            reopened,
+            chunk_idx,
+            paper_index_path=build.paper_path,
+            chunk_index_path=build.chunk_path,
+            faiss_lock_path=build.index_lock,
+            db_lock_path=build.db_lock,
+            FileLock=build.lock,
+        )
+        assert conn.execute("SELECT in_index FROM papers").fetchone() == (1,)
+    np.testing.assert_array_equal(reopened.reconstruct(1), original)

@@ -667,6 +667,7 @@ runpy.run_path(runner, run_name="__main__")
         for table, expected in [("papers", 4), ("chunks", 7)]:
             ids = [r[0] for r in conn.execute(f"SELECT id FROM {table} ORDER BY id")]
             assert len(ids) == expected
+            assert conn.execute(f"SELECT SUM(in_index) FROM {table}").fetchone() == (expected,)
             index = faiss_load(ws / "indices" / f"{table}.faiss")
             assert sorted(faiss.vector_to_array(index.id_map)) == ids
 

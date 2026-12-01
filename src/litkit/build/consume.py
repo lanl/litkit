@@ -24,6 +24,7 @@ from litkit.segments import (
     ingest_paper_segments,
     ingest_chunk_segments,
 )
+from litkit.segments.ingest import mark_saved_segments
 from litkit.progress import eprint
 
 if TYPE_CHECKING:
@@ -122,13 +123,14 @@ def run_consume_only_mode(
     
     # NOW ingest segments - main DB has all data for doc_id resolution
     eprint("[consumer] Ingesting embedding segments...")
+    pending_papers, pending_chunks = [], []
     paper_index, p_added = ingest_paper_segments(
         conn, paper_index, seg_dir, faiss_lock_path, paper_index_path, db_lock_path,
-        FileLock=FileLock
+        FileLock=FileLock, unsaved_ids=pending_papers,
     )
     chunk_index, c_added = ingest_chunk_segments(
         conn, chunk_index, seg_dir, faiss_lock_path, chunk_index_path, db_lock_path,
-        FileLock=FileLock
+        FileLock=FileLock, unsaved_ids=pending_chunks,
     )
     eprint(f"[consumer] Ingested {p_added} paper vectors and {c_added} chunk vectors")
     
@@ -139,7 +141,8 @@ def run_consume_only_mode(
     
     with FileLock(db_lock_path):
         flush_pending_marks(conn.cursor())
-        conn.commit()
+        mark_saved_segments(conn, "papers", pending_papers)
+        mark_saved_segments(conn, "chunks", pending_chunks)
     
     eprint("[consumer] Consume-only mode completed")
     return True

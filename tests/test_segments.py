@@ -168,6 +168,28 @@ def test_retry_after_disk_error_keeps_buffered_vectors_once(seg_dir, unit_vector
         np.testing.assert_array_equal(segment["vecs"], vectors.astype("float16"))
 
 
+@pytest.mark.parametrize("kind", ["papers", "chunks"])
+def test_retry_finishes_other_segments_after_successful_rename_raises(seg_dir, unit_vectors, monkeypatch, kind):
+    from pathlib import Path
+
+    vec = unit_vectors(1, 4)
+    w = _write_one(kind, seg_dir, vec)
+    if kind == "papers":
+        w.write(doc_ids=["second"], vecs=vec)
+    else:
+        w.write(paper_doc_ids=["second"], ords=[0], vecs=vec)
+    replace = Path.replace
+    with monkeypatch.context() as fault:
+        def exit_after_rename(path, target):
+            replace(path, target)
+            raise KeyboardInterrupt
+        fault.setattr(Path, "replace", exit_after_rename)
+        with pytest.raises(KeyboardInterrupt):
+            w.finalize()
+    assert w.finalize() == 1
+    assert len(_glob_segment_files(seg_dir, kind)) == 2
+
+
 def test_cluster_segment_commands_use_consumer_discovery(seg_dir):
     import subprocess
     import sys

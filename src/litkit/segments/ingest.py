@@ -14,6 +14,7 @@ import os
 import sqlite3
 import sys
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,6 +22,7 @@ from typing import TYPE_CHECKING
 import faiss
 import numpy as np
 
+from litkit.db.indexing import flush_pending_marks, mark_in_index
 from litkit.db.queries import preload_paper_id_map, preload_chunk_id_map
 from litkit.segments.discovery import iter_segment_files
 from litkit.index.dedup import add_with_ids_dedup
@@ -63,6 +65,15 @@ def _glob_segment_files(outdir: Path, kind: str) -> list[Path]:
     return sorted(iter_segment_files(outdir, kind))
 
 
+def mark_saved_segments(conn: sqlite3.Connection, table: str, batches: list[np.ndarray]) -> None:
+    """Mark IDs from this index's throttled batches once a save covers them."""
+    with conn:
+        cur = conn.cursor()
+        for ids in batches:
+            mark_in_index(cur, table, ids.tolist())
+    batches.clear()
+
+
 def ingest_paper_segments(
     conn: sqlite3.Connection,
     paper_index: faiss.Index,
@@ -73,6 +84,7 @@ def ingest_paper_segments(
     *,
     save_every: int = 2,
     paper_id_map: dict[str, int] | None = None,
+    unsaved_ids: list[np.ndarray] | None = None,
     FileLock: type | None = None,
 ) -> tuple[faiss.Index, int]:
     """Ingest paper embedding segments from producer nodes.
@@ -93,6 +105,7 @@ def ingest_paper_segments(
         save_every: Save index every N segment files
         paper_id_map: Optional preloaded doc_id → paper_id mapping for O(1) lookups.
                       If None, will be loaded once at start.
+        unsaved_ids: Receives ID batches still awaiting the caller's final forced save.
         FileLock: File lock class to use (pass from caller to avoid circular import)
     
     Returns:
@@ -126,6 +139,8 @@ def ingest_paper_segments(
                 "or ensure producers have completed and DB merge has run.")
         return paper_index, 0  # Safe exit, no data loss
     
+    if unsaved_ids is None:
+        unsaved_ids = []
     cur = conn.cursor()
     added_total = 0
     batch_counter = 0
@@ -217,19 +232,11 @@ def ingest_paper_segments(
                             else faiss_save(paper_index, paper_index_path)
             
             if added:
+                unsaved_ids.append(ids_added)
                 if saved:
-                    from litkit.db.indexing import mark_in_index
-                    if db_lock_path:
-                        with FileLock(db_lock_path):
-                            if len(ids_added) > 0:
-                                mark_in_index(cur, "papers", [int(i) for i in ids_added])
-                            conn.commit()
-                    else:
-                        if len(ids_added) > 0:
-                            mark_in_index(cur, "papers", [int(i) for i in ids_added])
-                        conn.commit()
-                # else: save failed, reconcile+backfill will repair
-            
+                    with FileLock(db_lock_path) if db_lock_path else nullcontext():
+                        mark_saved_segments(conn, "papers", unsaved_ids)
+
             added_total += int(added or 0)
             batch_counter += 1
             os.remove(tmp)
@@ -239,15 +246,10 @@ def ingest_paper_segments(
                 with FileLock(faiss_lock_path):
                     saved_now = faiss_save(paper_index, paper_index_path)
                 if saved_now:
-                    from litkit.db.indexing import flush_pending_marks
-                    if db_lock_path:
-                        with FileLock(db_lock_path):
-                            flush_pending_marks(cur)
-                            conn.commit()
-                    else:
+                    with FileLock(db_lock_path) if db_lock_path else nullcontext():
                         flush_pending_marks(cur)
-                        conn.commit()
-        
+                        mark_saved_segments(conn, "papers", unsaved_ids)
+
         except Exception as e:
             # On error, rename file back so it can be retried next run
             if not is_ingesting:
@@ -271,6 +273,7 @@ def ingest_chunk_segments(
     save_every: int = 2,
     paper_id_map: dict[str, int] | None = None,
     chunk_id_map: dict[tuple[int, int], int] | None = None,
+    unsaved_ids: list[np.ndarray] | None = None,
     FileLock: type | None = None,
 ) -> tuple[faiss.Index, int]:
     """Ingest chunk embedding segments from producer nodes.
@@ -298,6 +301,7 @@ def ingest_chunk_segments(
                       If None, will be loaded once at start.
         chunk_id_map: Optional preloaded (paper_id, ord) → chunk_id mapping for O(1) lookups.
                       If None, will be loaded once at start.
+        unsaved_ids: Receives ID batches still awaiting the caller's final forced save.
         FileLock: File lock class to use (pass from caller to avoid circular import)
 
     Returns:
@@ -338,6 +342,8 @@ def ingest_chunk_segments(
                 "or ensure producers have completed and DB merge has run.")
         return chunk_index, 0  # Safe exit, no data loss
     
+    if unsaved_ids is None:
+        unsaved_ids = []
     cur = conn.cursor()
     added_total = 0
     batch_counter = 0
@@ -438,19 +444,11 @@ def ingest_chunk_segments(
                             else faiss_save(chunk_index, chunk_index_path)
             
             if added:
+                unsaved_ids.append(ids_added)
                 if saved:
-                    from litkit.db.indexing import mark_in_index
-                    if db_lock_path:
-                        with FileLock(db_lock_path):
-                            if len(ids_added) > 0:
-                                mark_in_index(cur, "chunks", [int(i) for i in ids_added])
-                            conn.commit()
-                    else:
-                        if len(ids_added) > 0:
-                            mark_in_index(cur, "chunks", [int(i) for i in ids_added])
-                        conn.commit()
-                # else: save failed, reconcile+backfill will repair
-            
+                    with FileLock(db_lock_path) if db_lock_path else nullcontext():
+                        mark_saved_segments(conn, "chunks", unsaved_ids)
+
             added_total += int(added)
             batch_counter += 1
             os.remove(tmp)
@@ -460,15 +458,10 @@ def ingest_chunk_segments(
                 with FileLock(faiss_lock_path):
                     saved_now = faiss_save(chunk_index, chunk_index_path)
                 if saved_now:
-                    from litkit.db.indexing import flush_pending_marks
-                    if db_lock_path:
-                        with FileLock(db_lock_path):
-                            flush_pending_marks(cur)
-                            conn.commit()
-                    else:
+                    with FileLock(db_lock_path) if db_lock_path else nullcontext():
                         flush_pending_marks(cur)
-                        conn.commit()
-        
+                        mark_saved_segments(conn, "chunks", unsaved_ids)
+
         except Exception as e:
             # If we claimed it, put it back so another run can retry.
             if not is_ingesting:

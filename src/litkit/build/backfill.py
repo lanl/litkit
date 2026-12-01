@@ -70,8 +70,10 @@ def backfill_unindexed_vectors(
     # Papers
     while True:
         rows = cur.execute(
-            "SELECT id, (COALESCE(title,'') || ' ' || COALESCE(abstract,'')) "
-            "AS txt FROM papers WHERE in_index=0 LIMIT ?",
+            "SELECT p.id, COALESCE(("
+            " SELECT c.text FROM chunks c WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id LIMIT 1"
+            "), TRIM(COALESCE(p.title,'') || ' ' || COALESCE(p.abstract,''))) "
+            "FROM papers p WHERE p.in_index=0 LIMIT ?",
             (batch,),
         ).fetchall()
         if not rows:

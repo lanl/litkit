@@ -62,8 +62,19 @@ def _finalize_paths(paths: list[Path]) -> int:
     count = len(paths)
     while paths:
         path = paths[-1]
-        path.replace(path.with_name(finalized_name(path)))
-        paths.pop()
+        target = path.with_name(finalized_name(path))
+        if not path.exists():
+            if target.is_file() or target.with_suffix(".npz.ingesting").is_file():
+                paths.pop()
+                continue
+            raise FileNotFoundError(path)
+        try:
+            path.replace(target)
+        finally:
+            # A signal or filesystem error can arrive after a successful rename.
+            # The consumer may already have claimed and removed the final file.
+            if not path.exists():
+                paths.pop()
     return count
 
 
