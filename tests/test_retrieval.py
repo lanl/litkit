@@ -605,6 +605,44 @@ def test_literal_numbered_acronym_keeps_its_priority():
     assert find_rare_terms("How was 1HIV diagnosed in HIV cases with marker²?", config) == ["1hiv"]
 
 
+@pytest.mark.parametrize(
+    ("marked", "plain"), [("²HSV", "HSV"), ("³HSP", "HSP"), ("¹⁰CNS", "CNS"), ("⁷CKD", "CKD")]
+)
+def test_ambiguous_mass_uses_acronym_only_if_the_scope_lacks_a_label(lexical_db, marked, plain):
+    lexical_db.execute(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (20,1,20,?)", (f"{plain} testing.",)
+    )
+    config = LexicalConfig(max_terms=1, limit=1)
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    terms = find_rare_terms(f"How was {marked} measured?", config)
+    assert backend.search(terms, None, config).chunk_ids == [20]
+    literal = normalize_for_search_py(marked)
+    assert backend.search([literal], None, config).chunk_ids == []
+    lexical_db.execute(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (22,1,22,?)",
+        (f"A longer specimen identifier 1{literal}code.",),
+    )
+    assert backend.search(terms, None, config).chunk_ids == [20]
+    lexical_db.execute(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (21,2,21,?)", (f"Measured {literal}.",)
+    )
+    assert backend.search(terms, None, config).chunk_ids == [21]
+    assert backend.search(terms, {1}, config).chunk_ids == [20]
+    assert backend.search(terms, {2}, config).chunk_ids == [21]
+
+
+def test_ambiguous_acronyms_resolve_independently_in_one_question(lexical_db):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, "The 2HSV code."), (21, 21, "CNS function."), (22, 22, "HSV testing.")],
+    )
+    config = LexicalConfig(max_terms=2)
+    terms = find_rare_terms("How were ²HSV and ¹⁰CNS measured?", config)
+    assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
+        terms, None, config
+    ).chunk_ids == [20, 21]
+
+
 @pytest.mark.parametrize(("formatted", "plain"), [("¹³CD₄", "13CD4"), ("¹⁸F-FDG", "18F-FDG")])
 def test_isotope_specificity_for_a_formula_or_named_tracer(lexical_db, formatted, plain):
     unlabelled = plain.lstrip("0123456789")
@@ -643,7 +681,7 @@ def test_labelled_compounds_distinguish_the_first_isotope(lexical_db, formatted,
     backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
     for spelling in (formatted, plain):
         terms = find_rare_terms(f"How was {spelling} detected?", config)
-        assert terms == [plain.lower()]
+        assert [normalize_for_search_py(term) for term in terms] == [plain.lower()]
         assert backend.search(terms, None, config).chunk_ids == [21]
 
 

@@ -28,6 +28,7 @@ from litkit.db.normalization import register_search_normalizer
 from litkit.retrieval.helpers import (
     _ACRONYM_MAX_LEN,
     _MEASUREMENT_RE,
+    _RAISED_ACRONYM_RE,
     _cited_reading,
     _extract_query_terms,
     _has_digit_or_joiner,
@@ -48,9 +49,8 @@ def _word_boundary_re(term: str) -> re.Pattern[str]:
     # 'TNFα' while excluding substrings in 'journal' or 'internal'. An
     # optional plural "s", inhibitor "i", or number (plus one letter) suffix keeps
     # forms such as 'RNAs', 'RNAi', 'ACEi', 'TLR4', 'JAK2/STAT3' and 'STAT5a'.
-    return re.compile(
-        rf"(?<![A-Za-z0-9]){re.escape(term)}(?:s|i|[0-9]+[A-Za-z]?)?(?![A-Za-z0-9])",
-    )
+    suffix = r"(?:s|i|[0-9]+[A-Za-z]?)?" if term.isalpha() else "s?"
+    return re.compile(rf"(?<![A-Za-z0-9]){re.escape(term)}{suffix}(?![A-Za-z0-9])")
 
 
 def _word_match(text: object, term: object) -> int:
@@ -81,7 +81,7 @@ def _number_match(text: object, term: object) -> int:
         return 1
     if text.isascii() or term not in normalize_for_search_py(text):
         return 0
-    return int(term in _query_spellings(text)[0])
+    return int(term in normalize_for_search_py(_query_spellings(text)[0]))
 
 
 def _match_spec(term: str) -> tuple[str | None, str]:
@@ -92,10 +92,10 @@ def _match_spec(term: str) -> tuple[str | None, str]:
     return None, f"%{escape_like(term)}%"
 
 
-def _match_sql(field: str, function: str | None) -> str:
+def _match_sql(field: str, function: str | None, argument: str) -> str:
     if function is not None:
-        return f"{function}({field}, ?)"
-    return f"{sqlite_norm_expr(field)} LIKE ? ESCAPE '\\'"
+        return f"{function}({field}, {argument})"
+    return f"{sqlite_norm_expr(field)} LIKE {argument} ESCAPE '\\'"
 
 
 def _has_sql_function(conn: sqlite3.Connection, call: str) -> bool:
@@ -194,7 +194,8 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
         config: LexicalConfig with min_term_length and max_terms
 
     Returns:
-        List of rare terms, capped at config.max_terms
+        List of rare terms, capped at config.max_terms. An ambiguous leading
+        superscript stays attached so a backend can resolve it within the search scope.
     """
     primary = []
     long_terms = []
@@ -286,13 +287,38 @@ class SqliteLexicalBackend:
         
         scope = "global" if candidate_papers is None else "candidates"
         
-        # Apply the same matching rule to the body and the first term's title hint.
-        specs = [_match_spec(normalize_for_search_py(t)) for t in terms]
-        like_clause = " OR ".join(_match_sql("c.text", name) for name, _ in specs)
-        title_expr = _match_sql("p.title", specs[0][0])
-        params = [value for _, value in specs] + [specs[0][1], config.limit]
-        required = {name for name, _ in specs}
-
+        source = "FROM chunks c JOIN papers p ON p.id = c.paper_id"
+        scope_clause = (
+            "" if candidate_papers is None else "AND c.paper_id IN (SELECT id FROM cand_papers)"
+        )
+        params: dict[str, str | int] = {"limit": config.limit}
+        choices = []
+        specs = []
+        for i, term in enumerate(terms):
+            normalized = normalize_for_search_py(term)
+            parameter = f"term{i}"
+            argument = f":{parameter}"
+            if marked := _RAISED_ACRONYM_RE.fullmatch(term):
+                # A mass on a short acronym may be a table note. Resolve that
+                # term once in the same scope and snapshot as the ranked hits.
+                name, value = "litkit_word_match", normalized
+                exact = _match_sql("c.text", name, argument)
+                choices.append(
+                    f"CASE WHEN EXISTS (SELECT 1 {source} WHERE {exact} {scope_clause}) "
+                    f"THEN {argument} ELSE :plain{i} END AS {parameter}"
+                )
+                params[f"plain{i}"] = marked[2].lower()
+                argument = f"chosen.{parameter}"
+            else:
+                name, value = _match_spec(normalized)
+            params[parameter] = value
+            specs.append((name, argument))
+        with_clause = ""
+        if choices:
+            with_clause = f"WITH chosen AS (SELECT {', '.join(choices)})"
+            source += " CROSS JOIN chosen"
+        like_clause = " OR ".join(_match_sql("c.text", *spec) for spec in specs)
+        title_expr = _match_sql("p.title", *specs[0])
         cur = self.db_conn.cursor()
         chunk_ids: list[int] = []
 
@@ -300,46 +326,28 @@ class SqliteLexicalBackend:
             # Probe only functions this query needs. Replacing an existing one
             # can fail while a client cursor is active, and a locked database
             # must follow the same lexical fallback as the SELECT below.
+            required = {name for name, _ in specs}
             if None in required and not _has_sql_function(self.db_conn, "litkit_normalize(NULL)"):
                 register_search_normalizer(self.db_conn)
             for name, matcher in (("litkit_word_match", _word_match), ("litkit_number_match", _number_match)):
                 if name in required and not _has_sql_function(self.db_conn, f"{name}(NULL, NULL)"):
                     self.db_conn.create_function(name, 2, matcher, deterministic=True)
-            if scope == "global":
-                cur.execute(
-                    f"""
-                    SELECT c.id
-                    FROM chunks c
-                    JOIN papers p ON p.id = c.paper_id
-                    WHERE ({like_clause})
-                    ORDER BY (c.ord = -1) DESC,
-                            ({title_expr}) DESC,
-                            (p.pmid IS NOT NULL) DESC,
-                            (p.pmcid IS NOT NULL) DESC,
-                            c.id ASC
-                    LIMIT ?
-                    """,
-                    params,
-                )
-            else:
-                # Scope to candidate papers
+            if candidate_papers is not None:
                 self.load_temp_candidates(self.db_conn, list(candidate_papers))
-                cur.execute(
-                    f"""
-                    SELECT c.id
-                    FROM chunks c
-                    JOIN papers p ON p.id = c.paper_id
-                    WHERE ({like_clause})
-                    AND c.paper_id IN (SELECT id FROM cand_papers)
-                    ORDER BY (c.ord = -1) DESC,
-                            ({title_expr}) DESC,
-                            (p.pmid IS NOT NULL) DESC,
-                            (p.pmcid IS NOT NULL) DESC,
-                            c.id ASC
-                    LIMIT ?
-                    """,
-                    params,
-                )
+
+            cur.execute(
+                f"""
+                {with_clause} SELECT c.id {source}
+                WHERE ({like_clause}) {scope_clause}
+                ORDER BY (c.ord = -1) DESC,
+                         ({title_expr}) DESC,
+                         (p.pmid IS NOT NULL) DESC,
+                         (p.pmcid IS NOT NULL) DESC,
+                         c.id ASC
+                LIMIT :limit
+                """,
+                params,
+            )
             chunk_ids = [row[0] for row in cur.fetchall()]
             
         except sqlite3.OperationalError as e:

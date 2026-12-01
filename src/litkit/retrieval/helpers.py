@@ -43,8 +43,9 @@ _NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
 _ELEMENT_RE = re.compile(r"[A-Z][a-z]?")
 _FORMULA_RE = re.compile(r"(?:[A-Z][a-z]?\d*)+")
 _ISOTOPE_MASS_RE = re.compile(r"([0-9]{1,3})(?:m[0-9]*)?")
-# These biomedical acronyms can each be read entirely as element symbols.
-_AMBIGUOUS_BIOMEDICAL_ACRONYMS = {"COPD", "HBV", "HCV", "HIV", "HPV"}
+_RAISED_ACRONYM_RE = re.compile(
+    rf"([{_SUPERSCRIPT_DIGITS}]+)([A-Z]{{3,4}})", re.ASCII | re.IGNORECASE
+)
 _ATOMIC_NUMBERS = {
     symbol: number
     for number, symbol in enumerate(
@@ -83,33 +84,33 @@ def _superscript_pattern(s: str) -> str | None:
     return f"[{re.escape(''.join(sorted(marks)))}]+" if marks else None
 
 
-def _keep_leading_number(match: re.Match[str], *, numbered_acronyms: bool) -> bool:
-    """Preserve isotope labels, and optionally the numbered reading of a bare acronym."""
+def _leading_number(match: re.Match[str], *, cited: bool) -> str:
+    """Interpret a leading note or mass, preserving typography for ambiguous acronyms."""
     following = _TOKEN_RE.match(match.string, match.end())
     if not following:
-        return False
+        return " "
     word = unicodedata.normalize("NFKC", following[0])
     acronym = word.isalpha() and word.lower() not in _STOPWORDS and bool(_acronym_stem(word))
-    if acronym and word.removesuffix("s") in _AMBIGUOUS_BIOMEDICAL_ACRONYMS:
-        return numbered_acronyms
-    mass = _ISOTOPE_MASS_RE.fullmatch(unicodedata.normalize("NFKC", match[0]))
+    normalized = unicodedata.normalize("NFKC", match[0])
+    mass = _ISOTOPE_MASS_RE.fullmatch(normalized)
     if not mass:
-        return False
+        return " "
     # A mass can prefix a formula or a named tracer such as ¹⁸F-FDG. For
     # ¹CD4 the mass is below carbon's atomic number, so it is a table note.
     formula, _, suffix = word.partition("-")
     if _FORMULA_RE.fullmatch(formula) and (not suffix.isdecimal() or formula in _ATOMIC_NUMBERS):
         elements = _ELEMENT_RE.findall(formula)
         number = int(mass[1])
-        # In bare acronyms ¹ is commonly a note (¹HIV). Keep explicit
-        # isotope masses in formulas such as ¹³COOH.
-        if (
-            all(symbol in _ATOMIC_NUMBERS for symbol in elements)
-            and number >= _ATOMIC_NUMBERS[elements[0]]
-            and (not acronym or number > 1)
+        if all(symbol in _ATOMIC_NUMBERS for symbol in elements) and (
+            number >= _ATOMIC_NUMBERS[elements[0]]
         ):
-            return True
-    return acronym and numbered_acronyms
+            # Keep the distinction between ²HSV and literal 2HSV until the
+            # lexical backend can check for the labelled form inside the scope.
+            if acronym and number > 1 and match[0].isdigit():
+                return match[0]
+            if not acronym or number > 1:
+                return normalized
+    return normalized if acronym and not cited else " "
 
 
 def _query_superscript(match: re.Match[str]) -> str:
@@ -121,12 +122,8 @@ def _query_superscript(match: re.Match[str]) -> str:
     after = match.string[match.end() : match.end() + 1]
     if not after.isalnum() and (before.isdecimal() or not before.isalnum()):
         return " "
-    if (
-        not before.isalnum()
-        and match[0][0].isdigit()
-        and not _keep_leading_number(match, numbered_acronyms=True)
-    ):
-        return " "
+    if not before.isalnum() and match[0][0].isdigit():
+        return _leading_number(match, cited=False)
     return unicodedata.normalize("NFKC", match[0])
 
 
@@ -137,8 +134,7 @@ def _cited_reading(s: str, pattern: str, *, keep_isotope_labels: bool = False) -
         if before.isalnum() and after.isalnum():
             return _query_superscript(match)
         if keep_isotope_labels and not before.isalnum() and match[0][0].isdigit():
-            if _keep_leading_number(match, numbered_acronyms=False):
-                return unicodedata.normalize("NFKC", match[0])
+            return _leading_number(match, cited=True)
         return " "
 
     return re.sub(pattern, replace, s)
@@ -271,6 +267,8 @@ def _extract_query_terms(normalized: str) -> Iterator[tuple[str, bool]]:
     for w in _query_words(normalized):
         if len(w) < 3:
             continue
+        if w.endswith("s") and not w.isascii() and _RAISED_ACRONYM_RE.fullmatch(w[:-1]):
+            w = w[:-1]
         stem = _acronym_stem(w) if allow_acronyms else None
         term = stem or w
         if term.lower() in _STOPWORDS:
@@ -301,7 +299,7 @@ def query_terms(s: str) -> list[str]:
         ambiguous superscripts
     """
     terms = (
-        term.lower()
+        normalize_for_search_py(term)
         for spelling in _query_spellings(s)
         for term, _ in _extract_query_terms(spelling)
     )
