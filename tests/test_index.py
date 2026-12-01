@@ -1,12 +1,17 @@
 """Tests for litkit.index: exact search, ID replacement, approximate recall,
 index-type detection, and saving and loading."""
 
+import json
 import os
+from functools import partial
 
 import faiss
 import numpy as np
 import pytest
 
+from conftest import jats, write_tar
+from litkit.build import training
+from litkit.build.indices import load_or_create_chunk_index
 from litkit.concurrent.locking import FileLock
 from litkit.index import io as index_io
 from litkit.index.dedup import add_with_ids_dedup
@@ -185,6 +190,129 @@ def fresh_throttle(monkeypatch):
 def test_faiss_save_requires_lock(tmp_path, fresh_throttle):
     with pytest.raises(AssertionError, match="FAISS_LOCK"):
         index_io.faiss_save(flat_ip_index(DIM), tmp_path / "papers.faiss")
+
+
+@pytest.fixture
+def chunk_index_paths(tmp_path):
+    db_lock = tmp_path / "db.lock"
+    faiss_lock = tmp_path / "faiss.lock"
+    return dict(
+        chunk_index_path=tmp_path / "chunks.faiss",
+        chunk_trained_flag=tmp_path / "chunks.trained.json",
+        db_lock_path=db_lock,
+        faiss_lock_path=faiss_lock,
+        FileLock=partial(FileLock, db_lock_path=db_lock, faiss_lock_path=faiss_lock),
+    )
+
+
+@pytest.mark.parametrize("writer", [True, False], ids=["writer", "nonwriter"])
+def test_creating_missing_flat_index_with_stale_marker(
+    tmp_path, fresh_throttle, chunk_index_paths, writer
+):
+    paths = chunk_index_paths
+    path = paths["chunk_index_path"]
+    flag = paths["chunk_trained_flag"]
+    flag.write_text("stale")
+    with paths["FileLock"](paths["faiss_lock_path"]):
+        index_io.faiss_save_force(flat_ip_index(DIM), tmp_path / "previous.faiss")
+
+    def open_index():
+        return load_or_create_chunk_index(
+            **paths, chunk_dim=DIM, chunks_index="flat", ivf_nlist=4, pq_m=8, is_faiss_writer=writer
+        )
+
+    if writer:
+        _, needs_training = open_index()
+        assert not needs_training
+        assert kind_and_core(index_io.faiss_load(path))[0] == "flat"
+        assert not flag.exists()
+    else:
+        with pytest.raises(RuntimeError, match="CHUNK index does not exist"):
+            open_index()
+        assert not path.exists()
+        assert flag.read_text() == "stale"
+
+
+@pytest.mark.parametrize("writer", [True, False], ids=["writer", "nonwriter"])
+@pytest.mark.parametrize("body", [(), ("Some training text.",)], ids=["empty", "undersized"])
+def test_flat_training_fallback_persists_only_for_writer(
+    tmp_path, fake_embedder, fresh_throttle, chunk_index_paths, writer, body
+):
+    archive = tmp_path / "sample.tar"
+    write_tar(archive, {"paper.xml": jats(title="Title only", paragraphs=body)})
+    paths = chunk_index_paths
+    path = paths["chunk_index_path"]
+    flag = paths["chunk_trained_flag"]
+    flag.write_text("previous training")
+    with paths["FileLock"](paths["faiss_lock_path"]):
+        index_io.faiss_save_force(ivfpq_index(DIM, nlist=4, m=8), path)
+
+    index = training.train_ivfpq_index(
+        chunk_dim=DIM,
+        chunk_embedder=fake_embedder,
+        tar_dir=tmp_path,
+        tar_manifest=None,
+        ivf_nlist=4,
+        pq_m=8,
+        nprobe=None,
+        is_faiss_writer=writer,
+        **paths,
+    )
+    assert kind_and_core(index)[0] == "flat"
+    assert kind_and_core(index_io.faiss_load(path))[0] == ("flat" if writer else "ivf")
+    if writer:
+        assert not flag.exists()
+    else:
+        assert flag.read_text() == "previous training"
+
+
+@pytest.mark.parametrize("write_error", [False, True], ids=["saved", "disk-full"])
+def test_ivfpq_training_publishes_flag_only_after_index_is_saved(
+    tmp_path, fake_embedder, fresh_throttle, chunk_index_paths, monkeypatch, write_error
+):
+    # A two-bit codebook keeps real FAISS training small enough for the default suite.
+    monkeypatch.setattr(training, "PQ_BITS", 2)
+    monkeypatch.setenv("LITKIT_TRAIN_PER_PAPER", "800")
+    paragraphs = [f"sample {i}" for i in range(800)]
+    write_tar(tmp_path / "sample.tar", {"paper.xml": jats(title="Samples", paragraphs=paragraphs)})
+    paths = chunk_index_paths
+    path = paths["chunk_index_path"]
+    flag = paths["chunk_trained_flag"]
+    with paths["FileLock"](paths["faiss_lock_path"]):
+        index_io.faiss_save_force(flat_ip_index(DIM), path)
+
+    def train():
+        return training.train_ivfpq_index(
+            chunk_dim=DIM,
+            chunk_embedder=fake_embedder,
+            tar_dir=tmp_path,
+            tar_manifest=None,
+            ivf_nlist=16,
+            pq_m=1,
+            nprobe=1,
+            train_samples=800,
+            chunk_target_chars=1,
+            chunk_min_chars=0,
+            chunk_overlap=0,
+            **paths,
+        )
+
+    if write_error:
+
+        def disk_full(index, path):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(index_io, "_write_index_atomically", disk_full)
+        with pytest.raises(OSError, match="disk full"):
+            train()
+        assert kind_and_core(index_io.faiss_load(path))[0] == "flat"
+        assert not flag.exists()
+    else:
+        train()
+        saved = index_io.faiss_load(path)
+        assert kind_and_core(saved)[0] == "ivf"
+        assert saved.is_trained
+        assert json.loads(flag.read_text())["n"] == 800
 
 
 def test_faiss_save_is_throttled_per_label(tmp_path, faiss_lock, fresh_throttle, unit_vectors):

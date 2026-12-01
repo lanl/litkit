@@ -1,7 +1,11 @@
 """Tests for litkit.ingest: JATS/PubMed parsing, chunk packing, tar and manifest handling."""
 
+import errno
 import io
 import tarfile
+from contextlib import closing
+from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -91,8 +95,7 @@ def test_parse_returns_none_for_unusable_input(data):
     assert parse_xml_fileobj(io.BytesIO(data)) is None
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#24: raises instead of None")
-@pytest.mark.parametrize("data", [b"   \n", b"not xml at all"])
+@pytest.mark.parametrize("data", [b"   \n", b"not xml at all", b'<?xml version="1.0"?><!--end-->'])
 def test_parse_returns_none_for_text_without_a_root(data):
     assert parse_xml_fileobj(io.BytesIO(data)) is None
 
@@ -175,6 +178,21 @@ def test_count_and_stream_only_xml_members(tiny_corpus):
     assert count_tar_xml_members(tar) == 6
 
 
+def test_tar_prescan_releases_headers_as_it_goes(tmp_path, monkeypatch):
+    tar = write_tar(tmp_path / "many.tar", {f"{i}.xml": "" for i in range(64)})
+    cached = []
+    next_header = tarfile.TarFile.next
+
+    def track_headers(tf):
+        member = next_header(tf)
+        cached.append(len(tf.members))
+        return member
+
+    monkeypatch.setattr(tarfile.TarFile, "next", track_headers)
+    assert count_tar_xml_members(tar) == 64
+    assert max(cached) <= 1
+
+
 def test_extension_match_is_case_insensitive(tmp_path):
     tar = write_tar(tmp_path / "x.tar", {"A.NXML": jats(pmcid="PMC1", title="T")})
     assert count_tar_xml_members(tar) == 1
@@ -185,6 +203,14 @@ def test_unreadable_tar_yields_nothing(tmp_path):
     bad.write_bytes(b"not a tar" * 100)
     assert count_tar_xml_members(bad) == 0
     assert list(iter_tar_xml_streams(bad)) == []
+
+
+def test_truncated_gzip_header_is_skipped(tmp_path, caplog):
+    archive = write_tar(tmp_path / "incomplete.tar.gz", {"a.xml": jats(title="A")})
+    archive.write_bytes(archive.read_bytes()[:10])
+    assert count_tar_xml_members(archive) == 0
+    assert list(iter_tar_xml_streams(archive)) == []
+    assert archive.name in caplog.text
 
 
 def test_parallel_parse_matches_sequential_parse(tiny_corpus):
@@ -208,6 +234,54 @@ def test_parallel_member_meta_has_size_and_mtime(tiny_corpus):
     for m, _ in parallel_iter_tar_articles(tar, workers=2):
         assert m.size == sizes[m.name]
         assert m.mtime == 1_700_000_000
+
+
+def test_ordered_parser_resumes_streaming_after_empty_member(tmp_path, monkeypatch):
+    good = {f"{i}.xml": jats(title=f"Article {i}") for i in range(30)}
+    tar = write_tar(tmp_path / "mixed.tar", {"empty.xml": "<article/>", **good})
+    reads = []
+    extractfile = tarfile.TarFile.extractfile
+
+    def track_read(tf, member):
+        reads.append(member.name)
+        return extractfile(tf, member)
+
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", track_read)
+    with closing(parallel_iter_tar_articles(tar, workers=2)) as articles:
+        for consumed, expected in enumerate(good, start=2):
+            member, article = next(articles)
+            assert member.name == expected
+            assert article["title"] == f"Article {consumed - 2}"
+            assert len(reads) - consumed < 2 * 4
+        assert next(articles, None) is None
+
+
+def test_unordered_parser_can_yield_while_first_parse_is_blocked(tmp_path, monkeypatch):
+    from litkit.ingest import ingest
+
+    tar = write_tar(
+        tmp_path / "mixed.tar",
+        {
+            "slow.xml": jats(title="Slow"),
+            "empty.xml": "<article/>",
+            "ready.xml": jats(title="Ready"),
+        },
+    )
+    release = Event()
+    parse = ingest._parse_xml_bytes
+
+    def parse_member(data, name):
+        if name == "slow.xml" and not release.wait(timeout=10):
+            raise RuntimeError("first parse was never released")
+        return parse(data, name)
+
+    monkeypatch.setattr(ingest, "_parse_xml_bytes", parse_member)
+    with closing(parallel_iter_tar_articles(tar, workers=2, yield_in_order=False)) as articles:
+        try:
+            assert next(articles)[0].name == "ready.xml"
+        finally:
+            release.set()
+        assert [m.name for m, _ in articles] == ["slow.xml"]
 
 
 @pytest.mark.parametrize(
@@ -272,12 +346,59 @@ def test_manifest_relative_entries_use_tar_dir_when_given(tar_dir, tmp_path):
     assert list(iter_tar_paths(None, manifest)) == []  # resolved next to the manifest
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#19: dotted name, no extension")
-def test_manifest_dotted_name_without_extension(tmp_path):
-    (tmp_path / "oa_comm_xml.PMC000xxxxxx.baseline.2025-06-26.tar.gz").write_bytes(b"")
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
+def test_manifest_dotted_name_without_extension(tmp_path, absolute):
+    stem = "oa_comm_xml.PMC000xxxxxx.baseline.2025-06-26"
+    archive = tmp_path / f"{stem}.tar.gz"
+    archive.touch()
     manifest = tmp_path / "m.manifest"
-    manifest.write_text("oa_comm_xml.PMC000xxxxxx.baseline.2025-06-26\n")
-    assert len(list(iter_tar_paths(None, manifest))) == 1
+    manifest.write_text(f"{tmp_path / stem if absolute else stem}\n")
+    assert list(iter_tar_paths(None, manifest)) == [archive.resolve()]
+
+
+def test_manifest_requires_a_file_and_respects_explicit_tar_suffix(tmp_path):
+    (tmp_path / "dir.tar").mkdir()
+    (tmp_path / "missing.tgz.tar").touch()
+    manifest = tmp_path / "m.manifest"
+    manifest.write_text("dir\ndir.tar\nmissing.tgz\n")
+    assert list(iter_tar_paths(None, manifest)) == []
+
+
+def test_manifest_tries_shorter_suffix_after_overlong_candidate(tmp_path, monkeypatch, caplog):
+    stem = "baseline.2025"
+    archive = tmp_path / f"{stem}.tgz"
+    archive.touch()
+    manifest = tmp_path / "m.manifest"
+    manifest.write_text(f"missing.tar\n{stem}\n")
+    is_file = Path.is_file
+
+    def check_path(path):
+        # Filesystem name limits vary. Model a stem for which .tgz fits but .tar.gz does not.
+        if path.name in {"missing.tar", f"{stem}.tar.gz"}:
+            raise OSError(errno.ENAMETOOLONG, "File name too long")
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", check_path)
+    assert list(iter_tar_paths(None, manifest)) == [archive.resolve()]
+    assert "missing.tar" in caplog.text
+
+
+def test_manifest_continues_after_inaccessible_entries_and_suffixes(tmp_path, monkeypatch, caplog):
+    archive = tmp_path / "baseline.2025.tgz"
+    archive.touch()
+    manifest = tmp_path / "m.manifest"
+    manifest.write_text("locked/shard.tar\nbaseline.2025\n")
+    is_file = Path.is_file
+
+    def check_path(path):
+        if path.name in {"shard.tar", "baseline.2025.tar"}:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", check_path)
+    assert list(iter_tar_paths(None, manifest)) == [archive.resolve()]
+    assert "locked/shard.tar" in caplog.text
+    assert "Permission denied" in caplog.text
 
 
 def test_no_dir_and_no_manifest_is_an_error():
