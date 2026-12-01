@@ -40,12 +40,22 @@ _TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*")
 _EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[^\W_])[‒–](?=[^\W_])")
 _SUPERSCRIPT_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
 _NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
-# One-letter element symbols include D and T in isotope notation. A two-letter
-# symbol uses a lowercase second letter, distinguishing a formula from EGFR.
-_FORMULA_RE = re.compile(r"(?:(?:[A-Z][a-z]|[BCDFHIKNOPSTUVWY])\d*)+(?!\w)")
-# These element symbols also spell stopwords. A preceding table note such as
-# “¹In this study” cannot label indium with a mass below its atomic number.
-_STOPWORD_ELEMENTS = {"Be": 4, "As": 33, "In": 49, "I": 53, "At": 85}
+_ELEMENT_RE = re.compile(r"[A-Z][a-z]?")
+_FORMULA_RE = re.compile(r"(?:[A-Z][a-z]?\d*)+")
+_ATOMIC_NUMBERS = {
+    symbol: number
+    for number, symbol in enumerate(
+        (
+            "H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn "
+            "Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce "
+            "Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At "
+            "Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr Rf Db Sg Bh Hs Mt Ds Rg Cn "
+            "Nh Fl Mc Lv Ts Og"
+        ).split(),
+        start=1,
+    )
+}
+_ATOMIC_NUMBERS.update(D=1, T=1)
 # Separate numerical powers from identifiers before NFKC flattens their
 # typography. A numeric exponent is not an ordinary integer (10⁶ ≠ 106).
 _DECIMAL = r"\d+(?:[.,]\d+)?"
@@ -70,6 +80,28 @@ def _superscript_pattern(s: str) -> str | None:
     return f"[{re.escape(''.join(sorted(marks)))}]+" if marks else None
 
 
+def _keep_leading_number(match: re.Match[str], *, numbered_acronyms: bool) -> bool:
+    """Preserve isotope labels, and optionally the numbered reading of a bare acronym."""
+    following = _TOKEN_RE.match(match.string, match.end())
+    if not following:
+        return False
+    word = following[0]
+    if word.isalpha() and word.lower() not in _STOPWORDS and _acronym_stem(word):
+        return numbered_acronyms
+    # A mass can prefix a formula or a named tracer such as ¹⁸F-FDG. For
+    # ¹CD4 the mass is below carbon's atomic number, so it is a table note.
+    formula, _, suffix = word.partition("-")
+    if suffix[:1].isdigit() or not _FORMULA_RE.fullmatch(formula):
+        return False
+    elements = _ELEMENT_RE.findall(formula)
+    mass = unicodedata.normalize("NFKC", match[0])
+    return (
+        len(mass) <= 3
+        and all(symbol in _ATOMIC_NUMBERS for symbol in elements)
+        and int(mass) >= _ATOMIC_NUMBERS[elements[0]]
+    )
+
+
 def _query_superscript(match: re.Match[str]) -> str:
     if "⁺" in match[0] or "⁻" in match[0]:
         return " "
@@ -79,19 +111,12 @@ def _query_superscript(match: re.Match[str]) -> str:
     after = match.string[match.end() : match.end() + 1]
     if not after.isalnum() and (before.isdecimal() or not before.isalnum()):
         return " "
-    if not before.isalnum() and match[0].isdigit():
-        following = _TOKEN_RE.match(match.string, match.end())
-        if following and following[0].isalpha():
-            word = following[0]
-            if word.lower() in _STOPWORDS:
-                atomic_number = _STOPWORD_ELEMENTS.get(word)
-                mass = unicodedata.normalize("NFKC", match[0])
-                if atomic_number is None or len(mass) > 3 or int(mass) < atomic_number:
-                    return " "
-            elif not _acronym_stem(word) and not _FORMULA_RE.fullmatch(word):
-                # A note before prose ("¹Methods") must not turn the first
-                # word into a numbered identifier and suppress the subject.
-                return " "
+    if (
+        not before.isalnum()
+        and match[0].isdigit()
+        and not _keep_leading_number(match, numbered_acronyms=True)
+    ):
+        return " "
     return unicodedata.normalize("NFKC", match[0])
 
 
@@ -102,20 +127,15 @@ def _cited_reading(s: str, pattern: str, *, keep_isotope_labels: bool = False) -
         if before.isalnum() and after.isalnum():
             return _query_superscript(match)
         if keep_isotope_labels and not before.isalnum() and match[0].isdigit():
-            formula = _FORMULA_RE.match(s, match.end())
-            if formula:
-                # A bare acronym such as COPD can also be parsed as a string
-                # of element symbols. Keep the table-note reading as well.
-                word = formula[0]
-                if not word.isalpha() or not _acronym_stem(word):
-                    return _query_superscript(match)
+            if _keep_leading_number(match, numbered_acronyms=False):
+                return unicodedata.normalize("NFKC", match[0])
         return " "
 
     return re.sub(pattern, replace, s)
 
 
 def _query_spellings(s: str) -> tuple[str, ...]:
-    """Normalize a query, retaining both readings of an ambiguous superscript suffix."""
+    """Normalize a query, retaining both readings of an ambiguous superscript."""
     if s.isascii():
         return (s,)
     # Normalize the context first so e.g. IL‑6 and CD₄ are recognizable while

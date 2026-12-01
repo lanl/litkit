@@ -568,6 +568,8 @@ def test_leading_footnote_preserves_query_and_stored_acronym_boundaries(lexical_
     [
         ("How was ¹HIV diagnosed?", 20),
         ("How was ¹COPD diagnosed?", 21),
+        ("How were ¹CD4 counts measured?", 25),
+        ("What were ¹COVID-19 outcomes?", 26),
         ("¹We studied methyltransferase activity.", 22),
         ("¹In methyltransferase assays, what changed?", 22),
         ("¹Methods to quantify methyltransferase activity.", 22),
@@ -584,6 +586,8 @@ def test_leading_notes_keep_acronyms_and_prose_subjects(lexical_db, question, ex
             (22, 22, "Methyltransferase activity."),
             (23, 23, "A rare 115In isotope."),
             (24, 24, "Unrelated specimen codes 1we, 1methods and 1in."),
+            (25, 25, "We measured CD4 counts."),
+            (26, 26, "Long-term outcomes after COVID-19."),
         ],
     )
     config = LexicalConfig(max_terms=max_terms)
@@ -595,6 +599,21 @@ def test_leading_notes_keep_acronyms_and_prose_subjects(lexical_db, question, ex
 def test_literal_numbered_acronym_keeps_its_priority():
     config = LexicalConfig(max_terms=1)
     assert find_rare_terms("How was 1HIV diagnosed in HIV cases with marker²?", config) == ["1hiv"]
+
+
+@pytest.mark.parametrize(("formatted", "plain"), [("¹³CD₄", "13CD4"), ("¹⁸F-FDG", "18F-FDG")])
+def test_isotope_specificity_for_a_formula_or_named_tracer(lexical_db, formatted, plain):
+    unlabelled = plain.lstrip("0123456789")
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, f"Measured {plain} uptake."), (21, 21, f"Measured {unlabelled} uptake.")],
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms(f"How was {formatted} detected?", config)
+    assert terms == [plain.lower()]
+    assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
+        terms, None, config
+    ).chunk_ids == [20]
 
 
 @pytest.mark.parametrize("spelling", ["EGFRᵃ", "EGFR™", "ＥＧＦＲᵇ"])
