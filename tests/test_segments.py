@@ -139,6 +139,60 @@ def test_segment_writer_rejects_incomplete_embedding_batch(seg_dir, unit_vectors
     assert list(seg_dir.iterdir()) == []
 
 
+@pytest.mark.parametrize("kind", ["papers", "chunks"])
+def test_retry_after_disk_error_keeps_buffered_vectors_once(seg_dir, unit_vectors, monkeypatch, kind):
+    vectors = unit_vectors(2, 4)
+    if kind == "papers":
+        writer = SegmentWriter(seg_dir, segment_size=2)
+        writer.add("first", vectors[0])
+        args = ("second", vectors[1])
+        key = "doc_ids"
+    else:
+        writer = ChunkSegmentWriter(seg_dir, segment_size=2)
+        writer.add("first", 0, vectors[0])
+        args = ("second", 1, vectors[1])
+        key = "paper_doc_ids"
+
+    def full_disk(*args, **kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(np, "savez_compressed", full_disk)
+        with pytest.raises(OSError, match="disk full"):
+            writer.add(*args)
+    assert list(seg_dir.iterdir()) == []
+    writer.add(*args)
+    assert writer.finalize() == 1
+    with np.load(next(seg_dir.iterdir()), allow_pickle=True) as segment:
+        assert segment[key].tolist() == ["first", "second"]
+        np.testing.assert_array_equal(segment["vecs"], vectors.astype("float16"))
+
+
+def test_cluster_segment_commands_use_consumer_discovery(seg_dir):
+    import subprocess
+    import sys
+    from litkit.segments import discovery
+
+    def run(command):
+        return subprocess.check_output(
+            [sys.executable, "-I", discovery.__file__, command, str(seg_dir)], text=True
+        ).strip()
+
+    stage = seg_dir / ".litkit-batch-hidden"
+    stage.mkdir()
+    (stage / "paper_seg_0_0_x.npz").touch()
+    (seg_dir / "paper_seg_0_0_x_pending.npz").touch()
+    (seg_dir / "unrelated.npz").touch()
+    assert run("count") == "0"
+    claim = seg_dir / "chunk_seg_3_0_x.npz.ingesting"
+    claim.touch()
+    assert run("count") == "1"
+    assert run("sample") == str(claim)
+    assert run("shards") == "4"
+    (seg_dir / "build_meta.json").write_text('{"num_shards": 8}')
+    assert run("shards") == "8"
+
+
 def _write_one(kind, seg_dir, vec):
     if kind == "papers":
         w = SegmentWriter(seg_dir, dtype="fp32")

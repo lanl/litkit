@@ -96,6 +96,19 @@ def run_consume_only_mode(
     
     eprint("[consumer] All producers have completed")
     
+    # An old completion marker can outlive an interrupted producer. Merging
+    # and deleting that shard would discard its record of unpublished files.
+    from litkit.build.publication import unpublished_shards
+
+    sqlite_dir = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
+    pending = unpublished_shards(sqlite_dir)
+    if pending:
+        names = ", ".join(shard.name for shard in pending)
+        raise RuntimeError(
+            f"Cannot consume: {names} has a committed batch awaiting publication. "
+            "Resume the interrupted producer in its original workspace and segment directory."
+        )
+
     # Merge shard databases FIRST (before segment ingestion)
     # This populates the main DB so doc_id → paper_id resolution works
     eprint("[consumer] Merging shard databases...")

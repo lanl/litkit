@@ -22,7 +22,7 @@ import faiss
 import numpy as np
 
 from litkit.db.queries import preload_paper_id_map, preload_chunk_id_map
-from litkit.segments.metadata import iter_segment_files
+from litkit.segments.discovery import iter_segment_files
 from litkit.index.dedup import add_with_ids_dedup
 from litkit.index.io import faiss_save, faiss_save_force
 from litkit.index.ids import make_id_selector, safe_remove_ids

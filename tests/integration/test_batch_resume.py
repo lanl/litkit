@@ -1,11 +1,14 @@
 """Interrupted tar batches, from SQLite savepoints to the consumer's FAISS IDs."""
 
+import shutil
 import sqlite3
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
 from contextlib import closing
 from functools import partial
 from pathlib import Path
+from threading import Event
 
 import faiss
 import numpy as np
@@ -227,11 +230,14 @@ def test_two_starts_of_the_same_shard_serialize_publication(tmp_path, archive, m
     assert [len(ids) for ids, _ in build.consume()] == [3, 6]
 
 
-def test_new_workspace_cannot_discard_another_producers_committed_segments(
+def test_workspace_copy_cannot_discard_another_producers_committed_segments(
     tmp_path, archive, monkeypatch
 ):
     first = Build(tmp_path / "first", archive)
     second = Build(tmp_path / "second", archive)
+    first.run(tar_paths=[])
+    second.root.mkdir()
+    shutil.copy(first.db, second.db)
     second.segments = first.segments
     with monkeypatch.context() as fault:
 
@@ -302,3 +308,23 @@ def test_failed_writer_save_rolls_back_both_indexes_and_rows(tmp_path, archive, 
     assert not build.paper_path.exists()
     assert not build.chunk_path.exists()
     assert build.run()[2:] == (3, 6)
+
+
+def test_rebuild_can_inspect_a_shard_with_a_hot_rollback_journal(tmp_path):
+    from litkit.build.publication import unpublished_shards
+
+    db = shard_db_path(tmp_path, 0)
+    init_shard_db(db, 0).close()
+    script = """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("PRAGMA cache_size=4")
+conn.executemany("INSERT INTO papers(title) VALUES (?)", [("x" * 12288,)] * 200)
+os._exit(86)
+"""
+    proc = subprocess.run([sys.executable, "-c", script, str(db)], timeout=30)
+    assert proc.returncode == 86
+    assert db.with_name(db.name + "-journal").stat().st_size > 0
+    assert unpublished_shards(tmp_path) == []
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)

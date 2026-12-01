@@ -230,6 +230,8 @@ def process_tar_files(
     def flush_batch(tar: str, members: int) -> None:
         nonlocal paper_index, chunk_index, papers_added_total, chunks_added_total
         if not (paper_ids_buf or chunk_ids_buf):
+            if publication.token is not None:
+                publication.discard_uncommitted()
             conn.commit()
             publication.checkpoint_tar(tar, members)
             return
@@ -453,6 +455,8 @@ def process_tar_files(
                     len(chunk_ords_buf),
                 )
 
+                if embed_producer or faiss_writer:
+                    publication.reserve()
                 if not conn.in_transaction:
                     conn.execute("BEGIN")
                 conn.execute("SAVEPOINT member_sp")
@@ -614,7 +618,7 @@ def process_tar_files(
         )
         if embed_producer or faiss_writer:
             with FileLock(faiss_lock) if faiss_writer else nullcontext():
-                if publication.recover(initialize=True) and faiss_writer:
+                if publication.recover() and faiss_writer:
                     paper_index = faiss_load(paper_index_path)
                     chunk_index = faiss_load(chunk_index_path)
         ckpt_stream = publication.checkpoint.setdefault("build_stream", {})

@@ -181,16 +181,15 @@ class SegmentWriter:
             doc_id: Unique document identifier
             embedding: Embedding vector
         """
-        self._doc_ids.append(doc_id)
-        self._embeddings.append(embedding)
-        
-        if len(self._doc_ids) >= self.segment_size:
-            self.flush()
-    
+        if len(self._doc_ids) + 1 >= self.segment_size:
+            self.write(doc_ids=[doc_id], vecs=embedding.reshape(1, -1))
+        else:
+            self._doc_ids.append(doc_id)
+            self._embeddings.append(embedding)
+
     def write(self, *, doc_ids: list[str], vecs: np.ndarray) -> Path | None:
         """Batch write: add multiple embeddings and flush.
         
-        This is the primary interface for cli.py batch flushes.
         Writes to .pending file (call finalize() after commit to make visible).
         
         Args:
@@ -205,13 +204,12 @@ class SegmentWriter:
         if len(doc_ids) == 0:
             return None
         
-        # Add all to buffer and flush
-        for doc_id, vec in zip(doc_ids, vecs, strict=True):
-            self._doc_ids.append(doc_id)
-            self._embeddings.append(vec.reshape(1, -1))
-        
-        return self.flush()
-    
+        vecs = np.asarray(vecs).reshape(len(doc_ids), -1)
+        if self._doc_ids:
+            doc_ids = [*self._doc_ids, *doc_ids]
+            vecs = np.vstack([*self._embeddings, vecs])
+        return self._write_batch(doc_ids, vecs)
+
     def flush(self) -> Path | None:
         """Flush buffered embeddings to a .pending file.
         
@@ -223,7 +221,10 @@ class SegmentWriter:
         if not self._doc_ids:
             return None
         
-        path = self.stage(self.outdir, doc_ids=self._doc_ids, vecs=np.vstack(self._embeddings))
+        return self._write_batch(self._doc_ids, np.vstack(self._embeddings))
+
+    def _write_batch(self, doc_ids, vecs) -> Path:
+        path = self.stage(self.outdir, doc_ids=doc_ids, vecs=vecs)
         self._pending_paths.append(path)
 
         # Clear buffers
@@ -364,19 +365,18 @@ class ChunkSegmentWriter:
             ord_: Chunk ordinal within the document
             embedding: Embedding vector
         """
-        self._doc_ids.append(doc_id)
-        self._ords.append(ord_)
-        self._embeddings.append(embedding)
-        
-        if len(self._doc_ids) >= self.segment_size:
-            self.flush()
-    
+        if len(self._doc_ids) + 1 >= self.segment_size:
+            self.write(paper_doc_ids=[doc_id], ords=[ord_], vecs=embedding.reshape(1, -1))
+        else:
+            self._doc_ids.append(doc_id)
+            self._ords.append(ord_)
+            self._embeddings.append(embedding)
+
     def write(
         self, *, paper_doc_ids: list[str], ords: list[int], vecs: np.ndarray
     ) -> Path | None:
         """Batch write: add multiple chunk embeddings and flush.
         
-        This is the primary interface for cli.py batch flushes.
         Writes to .pending file (call finalize() after commit to make visible).
         
         Args:
@@ -392,14 +392,13 @@ class ChunkSegmentWriter:
         if len(paper_doc_ids) == 0:
             return None
         
-        # Add all to buffer and flush
-        for doc_id, ord_, vec in zip(paper_doc_ids, ords, vecs, strict=True):
-            self._doc_ids.append(doc_id)
-            self._ords.append(ord_)
-            self._embeddings.append(vec.reshape(1, -1))
-        
-        return self.flush()
-    
+        vecs = np.asarray(vecs).reshape(len(paper_doc_ids), -1)
+        if self._doc_ids:
+            paper_doc_ids = [*self._doc_ids, *paper_doc_ids]
+            ords = [*self._ords, *ords]
+            vecs = np.vstack([*self._embeddings, vecs])
+        return self._write_batch(paper_doc_ids, ords, vecs)
+
     def flush(self) -> Path | None:
         """Flush buffered embeddings to a .pending file.
         
@@ -411,7 +410,10 @@ class ChunkSegmentWriter:
         if not self._doc_ids:
             return None
         
-        path = self.stage(self.outdir, paper_doc_ids=self._doc_ids, ords=self._ords, vecs=np.vstack(self._embeddings))
+        return self._write_batch(self._doc_ids, self._ords, np.vstack(self._embeddings))
+
+    def _write_batch(self, paper_doc_ids, ords, vecs) -> Path:
+        path = self.stage(self.outdir, paper_doc_ids=paper_doc_ids, ords=ords, vecs=vecs)
         self._pending_paths.append(path)
 
         # Clear buffers

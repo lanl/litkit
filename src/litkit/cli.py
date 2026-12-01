@@ -1230,8 +1230,14 @@ def build_or_update_indices(args):
             
             from litkit.build.publication import unpublished_shards
 
-            for shard in unpublished_shards(SQLITE_DIR):
-                conflict_reasons.append(f"Producer shard {shard.name} has a committed batch awaiting publication")
+            pending = unpublished_shards(SQLITE_DIR)
+            if pending:
+                names = ", ".join(shard.name for shard in pending)
+                raise SystemExit(
+                    f"[rebuild] BLOCKED: {names} has a committed batch awaiting publication. "
+                    "Rerun the interrupted producer with its original workspace and segment directory, "
+                    "then consume the completed shards before rebuilding."
+                )
 
             # Check for producer completion markers (indicates multi-node run)
             # Use shard count from build_meta.json (if exists) to correctly interpret markers.
@@ -1274,12 +1280,13 @@ def build_or_update_indices(args):
             CKPT_PATH.unlink()
 
         # wipe tables (DELETE in transaction, VACUUM outside)
+        from litkit.build.publication import reset_publication
+
         with conn:
             conn.execute("BEGIN")
             for table in ("chunks", "papers", "files"):
                 cur.execute(f"DELETE FROM {table}")
-            from litkit.build.publication import clear_publication
-            clear_publication(conn)
+            reset_publication(conn)
 
         # VACUUM must run outside any transaction (autocommit mode)
         # Without this, sqlite3.OperationalError: cannot VACUUM from within a transaction

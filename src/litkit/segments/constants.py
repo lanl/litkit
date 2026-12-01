@@ -5,6 +5,13 @@ from __future__ import annotations
 
 import os
 
+from litkit.segments.discovery import (
+    CHUNK_SEGMENT_PREFIX as CHUNK_SEGMENT_PREFIX,
+    PAPER_SEGMENT_PREFIX as PAPER_SEGMENT_PREFIX,
+    PENDING_SUFFIX as PENDING_SUFFIX,
+    SEGMENT_EXTENSION as SEGMENT_EXTENSION,
+)
+
 # ---------------------------------------------------------------------------
 # Segment File Configuration
 # ---------------------------------------------------------------------------
@@ -24,12 +31,6 @@ DEFAULT_EMBED_SEGMENT_DTYPE: str = os.environ.get(
 # ---------------------------------------------------------------------------
 # Segment File Naming
 # ---------------------------------------------------------------------------
-
-# Segment file patterns
-PAPER_SEGMENT_PREFIX = "paper_seg"
-CHUNK_SEGMENT_PREFIX = "chunk_seg"
-SEGMENT_EXTENSION = ".npz"
-PENDING_SUFFIX = "_pending"
 
 # Build metadata file
 BUILD_META_FILENAME = "build_meta.json"

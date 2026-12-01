@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
+from typing import NamedTuple
 from uuid import UUID, uuid4
 
 from litkit.build.helpers import maybe_fsync_dir
@@ -15,44 +16,53 @@ from litkit.segments.checkpoint import load_checkpoint, save_checkpoint
 from litkit.segments.writer import finalized_name
 
 
-def _has_journal(conn: sqlite3.Connection) -> bool:
-    return (
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingest_publication'"
-        ).fetchone()
-        is not None
-    )
+class _Publication(NamedTuple):
+    token: str
+    source_db: str
+    tar: str | None
+    members: int | None
+    paper: str | None
+    chunk: str | None
 
 
-def has_unpublished_batch(conn: sqlite3.Connection) -> bool:
-    return (
-        _has_journal(conn)
-        and conn.execute("SELECT 1 FROM ingest_publication WHERE tar IS NOT NULL").fetchone()
-        is not None
-    )
+def _record(conn: sqlite3.Connection) -> _Publication | None:
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingest_publication'"
+    ).fetchone():
+        return None
+    row = conn.execute(
+        "SELECT token, source_db, tar, members, paper, chunk FROM ingest_publication"
+    ).fetchone()
+    return _Publication(*row) if row else None
 
 
 def unpublished_shards(sqlite_dir: Path) -> list[Path]:
-    """Find committed producer work whose segment publication has not finished."""
+    """Find producers that committed rows and still have files to publish."""
     pending = []
     for shard in list_shard_dbs(sqlite_dir):
-        uri = shard.resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as conn:
-            if has_unpublished_batch(conn):
-                pending.append(shard)
+        uri = shard.resolve().as_uri()
+        try:
+            with closing(sqlite3.connect(uri + "?mode=ro", uri=True)) as conn:
+                row = _record(conn)
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode & 0xFF != sqlite3.SQLITE_READONLY:
+                raise
+            # Inspecting a hot rollback journal requires SQLite to undo uncommitted pages.
+            with closing(sqlite3.connect(uri + "?mode=rw", uri=True)) as conn:
+                row = _record(conn)
+        if row and row.tar is not None:
+            pending.append(shard)
     return pending
 
 
-def clear_publication(conn: sqlite3.Connection) -> None:
-    """Retain the workspace identity so a reset can reclaim its staging files."""
-    if _has_journal(conn):
-        conn.execute(
-            "UPDATE ingest_publication SET tar=NULL, members=NULL, token=NULL, paper=NULL, chunk=NULL"
-        )
+def reset_publication(conn: sqlite3.Connection) -> None:
+    """Invalidate the active batch in the same transaction as an explicit rebuild."""
+    if _record(conn):
+        conn.execute("UPDATE ingest_publication SET tar=NULL WHERE singleton=1")
 
 
 class BatchPublication:
-    """A single writer owns each database and its private staging directories."""
+    """One reserved directory per active batch. Only its owning database cleans it."""
 
     def __init__(self, conn, ckpt_path, ckpt_lock, shard_id, paper_dir, chunk_dir):
         self.conn: sqlite3.Connection = conn
@@ -60,23 +70,62 @@ class BatchPublication:
         self.ckpt_lock = ckpt_lock
         self.shard_id = shard_id
         self.outputs = (Path(paper_dir), Path(chunk_dir))
-        self.owner: str | None = None
         self.checkpoint = load_checkpoint(ckpt_path, shard_id=shard_id)
+        self.token: str | None = None
 
     def checkpoint_tar(self, tar: str, members: int) -> None:
         self.checkpoint.setdefault("build_stream", {})[tar] = members
         save_checkpoint(self.checkpoint, self.ckpt_path, self.ckpt_lock, shard_id=self.shard_id)
 
-    @property
-    def prefix(self) -> str:
-        if self.owner is None or UUID(hex=self.owner).hex != self.owner:
-            raise ValueError("Invalid publication owner in SQLite")
-        return f".litkit-batch-{self.owner}-"
+    def _database(self) -> str:
+        return self.conn.execute("PRAGMA database_list").fetchone()[2]
 
-    def _stage_name(self, token: str) -> str:
+    def _directories(self, token: str) -> tuple[Path, Path]:
         if UUID(hex=token).hex != token:
             raise ValueError("Invalid batch directory in SQLite")
-        return self.prefix + token
+        name = ".litkit-batch-" + token
+        return self.outputs[0] / name, self.outputs[1] / name
+
+    def reserve(self) -> None:
+        """Record exactly which files recovery may reclaim before starting the article transaction."""
+        if self.token is not None:
+            return
+        in_transaction = self.conn.in_transaction
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS ingest_publication (singleton INTEGER PRIMARY KEY "
+            "CHECK(singleton=1), token TEXT NOT NULL, source_db TEXT NOT NULL, "
+            "tar TEXT, members INTEGER, paper TEXT, chunk TEXT)"
+        )
+        token = uuid4().hex
+        self.conn.execute(
+            "INSERT INTO ingest_publication(singleton, token, source_db) VALUES (1, ?, ?)",
+            (token, self._database()),
+        )
+        if not in_transaction:
+            self.conn.commit()
+        self.token = token
+
+    def _retire(self):
+        self.conn.execute("DELETE FROM ingest_publication WHERE singleton=1")
+        self.conn.commit()
+        self.token = None
+
+    def discard_uncommitted(self) -> None:
+        """Drop a reservation after an empty batch or after SQLite rolled back the articles."""
+        record = _record(self.conn)
+        if record is None:
+            self.token = None
+            return
+        token, source_db, tar, *_ = record
+        if tar is not None:
+            raise RuntimeError("Cannot discard a committed batch awaiting publication")
+        # A database backup taken during ingest can contain the reservation. Its
+        # files may still belong to the live database in a shared --embed-outdir.
+        if source_db == self._database():
+            for directory in set(self._directories(token)):
+                if directory.exists():
+                    shutil.rmtree(directory)
+        self._retire()
 
     def publish(
         self,
@@ -84,46 +133,35 @@ class BatchPublication:
         members: int,
         write: Callable[[Path, Path], tuple[Path | None, Path | None]],
     ) -> None:
-        """Keep staged files on a post-commit error so recovery can finish publishing."""
-        token = uuid4().hex
-        stage = self._stage_name(token)
-        directories = [root / stage for root in dict.fromkeys(self.outputs)]
+        """Commit the rows and staged filenames together, then publish and checkpoint."""
+        if self.token is None:
+            raise RuntimeError("Missing batch reservation")
+        directories = self._directories(self.token)
         try:
-            for directory in directories:
+            for directory in set(directories):
                 directory.mkdir(parents=True)
                 maybe_fsync_dir(directory)
-            paper, chunk = write(*(root / stage for root in self.outputs))
+            paper, chunk = write(*directories)
             for staged in (paper, chunk):
                 if staged is not None:
                     maybe_fsync_dir(staged)
-            record = (
-                tar,
-                members,
-                token,
-                paper.name if paper else None,
-                chunk.name if chunk else None,
+            record = (tar, members, paper.name if paper else None, chunk.name if chunk else None)
+            self.conn.execute(
+                "UPDATE ingest_publication SET tar=?, members=?, paper=?, chunk=? WHERE token=?",
+                (*record, self.token),
             )
-            updated = self.conn.execute(
-                "UPDATE ingest_publication SET tar=?, members=?, token=?, paper=?, chunk=? "
-                "WHERE owner=? AND tar IS NULL",
-                (*record, self.owner),
-            )
-            if updated.rowcount != 1:
-                raise RuntimeError("Another batch is awaiting publication")
             self.conn.commit()
         except BaseException:
             self.conn.rollback()
-            # A signal can arrive just after SQLite made the commit durable.
-            if not has_unpublished_batch(self.conn):
-                for directory in directories:
-                    shutil.rmtree(directory, ignore_errors=True)
+            # A signal can arrive after SQLite made the commit durable.
+            row = _record(self.conn)
+            if row is None or row.tar is None:
+                self.discard_uncommitted()
             raise
-        self._finish(*record)
+        self._finish(directories, *record)
 
-    def _finish(self, tar, members, token, paper, chunk):
-        stage = self._stage_name(token)
-        for root, name in zip(self.outputs, (paper, chunk), strict=True):
-            directory = root / stage
+    def _finish(self, directories, tar, members, paper, chunk):
+        for directory, name in zip(directories, (paper, chunk), strict=True):
             if not directory.is_dir():
                 raise FileNotFoundError(
                     f"Cannot resume batch: missing staging directory {directory}"
@@ -133,49 +171,28 @@ class BatchPublication:
             if name != Path(name).name or name in (".", ".."):
                 raise ValueError("Invalid staged filename in SQLite")
             pending = directory / name
-            target = root / (finalized_name(pending) if name.endswith("_pending.npz") else name)
-            # In this committed, private directory, only the atomic rename removes
-            # a staged file. A consumer may already have claimed or deleted its target.
+            target = directory.parent / (
+                finalized_name(pending) if name.endswith("_pending.npz") else name
+            )
+            # Only the atomic rename removes a committed file from this private
+            # directory. Its final name may already have been claimed by a consumer.
             if pending.exists():
                 pending.replace(target)
             maybe_fsync_dir(target)
             maybe_fsync_dir(pending)
         self.checkpoint_tar(tar, members)
-        clear_publication(self.conn)
-        self.conn.commit()
-        for root in dict.fromkeys(self.outputs):
-            (root / stage).rmdir()
+        self._retire()
+        for directory in set(directories):
+            directory.rmdir()
 
-    def recover(self, *, initialize: bool = False) -> bool:
-        """Finish any committed batch and reclaim only this database's private staging."""
-        if initialize and not _has_journal(self.conn):
-            self.conn.execute(
-                "CREATE TABLE ingest_publication (singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
-                "owner TEXT NOT NULL, tar TEXT, members INTEGER, token TEXT, paper TEXT, chunk TEXT)"
-            )
-        if not _has_journal(self.conn):
+    def recover(self) -> bool:
+        """Finish a committed batch or discard its rolled-back staging files."""
+        record = _record(self.conn)
+        if record is None:
             return False
-        row = self.conn.execute(
-            "SELECT owner, tar, members, token, paper, chunk FROM ingest_publication WHERE singleton=1"
-        ).fetchone()
-        if row is None:
-            if not initialize:
-                return False
-            self.owner = uuid4().hex
-            self.conn.execute(
-                "INSERT INTO ingest_publication(singleton, owner) VALUES (1, ?)", (self.owner,)
-            )
-            self.conn.commit()
+        token, _, tar, members, paper, chunk = record
+        if tar is None:
+            self.discard_uncommitted()
             return False
-        self.owner, tar, members, token, paper, chunk = row
-        if tar is not None:
-            self._finish(tar, members, token, paper, chunk)
-        # Another workspace can use the same --embed-outdir and shard number.
-        # The SQLite identity survives relocation and never names that workspace's files.
-        prefix = self.prefix
-        for root in dict.fromkeys(self.outputs):
-            for directory in root.glob(prefix + "?" * 32):
-                token = directory.name.removeprefix(prefix)
-                if all(ch in "0123456789abcdef" for ch in token) and directory.is_dir():
-                    shutil.rmtree(directory)
-        return tar is not None
+        self._finish(self._directories(token), tar, members, paper, chunk)
+        return True

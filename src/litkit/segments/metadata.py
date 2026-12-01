@@ -5,16 +5,10 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Iterator
 from pathlib import Path
 
-from litkit.segments.constants import (
-    BUILD_META_FILENAME,
-    PENDING_SUFFIX,
-    PAPER_SEGMENT_PREFIX,
-    CHUNK_SEGMENT_PREFIX,
-    SEGMENT_EXTENSION,
-)
+from litkit.segments.constants import BUILD_META_FILENAME
+from litkit.segments.discovery import iter_segment_files
 
 
 def _eprint(msg: str = "", *, end: str = "\n") -> None:
@@ -24,17 +18,6 @@ def _eprint(msg: str = "", *, end: str = "\n") -> None:
         sys.stderr.flush()
     except Exception:
         pass
-
-
-def iter_segment_files(seg_dir: Path, kind: str) -> Iterator[Path]:
-    """Yield finalized segments and interrupted consumer claims, including legacy names."""
-    prefix = PAPER_SEGMENT_PREFIX if kind == "papers" else CHUNK_SEGMENT_PREFIX
-    for pattern in (f"{prefix}_*", f"{kind}_*", f"{kind}.seg.*"):
-        for claim in ("", ".ingesting"):
-            suffix = SEGMENT_EXTENSION + claim
-            for path in seg_dir.glob(pattern + suffix):
-                if not path.name.endswith(PENDING_SUFFIX + suffix):
-                    yield path
 
 
 def has_segment_files(seg_dir: Path) -> bool:

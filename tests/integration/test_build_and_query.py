@@ -645,6 +645,18 @@ runpy.run_path(runner, run_name="__main__")
         )
         assert blocked.returncode != 0
         assert "committed batch awaiting publication" in blocked.stderr
+        assert "Rerun the interrupted producer" in blocked.stderr
+        # Stale completion markers must not let the consumer delete the journal.
+        markers = [seg_dir / f"producer_{shard}.done" for shard in (0, 1)]
+        for marker in markers:
+            marker.touch()
+        consume = litkit(
+            ws, "--build-only", "--consume-only", "--faiss-writer", "--num-shards", "2"
+        )
+        assert consume.returncode != 0
+        assert "committed batch awaiting publication" in consume.stderr
+        for marker in markers:
+            marker.unlink()
 
     _ok(litkit(ws, *args, "--shard-id", "1"))
     _ok(litkit(ws, *args, "--shard-id", "0"))
