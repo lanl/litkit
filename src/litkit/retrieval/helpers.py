@@ -39,11 +39,7 @@ _VOWELS = frozenset("AEIOU")
 _TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*")
 _EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[^\W_])[‒–](?=[^\W_])")
 _SUPERSCRIPT_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
-_SUPERSCRIPTS_RE = re.compile(f"[{_SUPERSCRIPT_DIGITS}⁺⁻]+")
-_NON_SUPERSCRIPT_RE = re.compile(f"[^{_SUPERSCRIPT_DIGITS}⁺⁻]+")
-_CITATION_LIST_RE = re.compile(
-    rf"[{_SUPERSCRIPT_DIGITS}]+(?:\s*[,;‐‒–—−⁻-]\s*[{_SUPERSCRIPT_DIGITS}]+)+"
-)
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
 # Separate numerical powers from identifiers before NFKC flattens their
 # typography. A numeric exponent is not an ordinary integer (10⁶ ≠ 106).
 _DECIMAL = r"\d+(?:[.,]\d+)?"
@@ -59,6 +55,14 @@ _MEASUREMENT_RE = re.compile(
 )
 
 
+def _superscript_pattern(s: str) -> str | None:
+    """Match runs of characters present in this text with Unicode's <super> decomposition."""
+    marks = {
+        ch for ch in _NON_ASCII_RE.findall(s) if unicodedata.decomposition(ch).startswith("<super>")
+    }
+    return f"[{re.escape(''.join(sorted(marks)))}]+" if marks else None
+
+
 def _query_superscript(match: re.Match[str], *, as_citation: bool = False) -> str:
     if "⁺" in match[0] or "⁻" in match[0]:
         return " "
@@ -68,9 +72,13 @@ def _query_superscript(match: re.Match[str], *, as_citation: bool = False) -> st
     after = match.string[match.end() : match.end() + 1]
     if before.isdecimal() or (not before.isalnum() and not after.isalnum()):
         return " "
-    if as_citation and before.isalpha() and not after.isalnum():
+    if as_citation and (not before.isalnum() or not after.isalnum()):
         return " "
     return unicodedata.normalize("NFKC", match[0])
+
+
+def _cited_reading(s: str, pattern: str) -> str:
+    return re.sub(pattern, lambda m: _query_superscript(m, as_citation=True), s)
 
 
 def _query_spellings(s: str) -> tuple[str, ...]:
@@ -79,16 +87,22 @@ def _query_spellings(s: str) -> tuple[str, ...]:
         return (s,)
     # Normalize the context first so e.g. IL‑6 and CD₄ are recognizable while
     # the superscript itself still carries its typographic information.
-    s = _NON_SUPERSCRIPT_RE.sub(lambda m: unicodedata.normalize("NFKC", m[0]), s)
+    raised = _superscript_pattern(s)
+    if raised:
+        parts = re.split(f"({raised})", s)
+        parts[::2] = [unicodedata.normalize("NFKC", part) for part in parts[::2]]
+        s = "".join(parts)
+        s = re.sub(rf"{raised}(?:\s*[,;‐‒–—−⁻-]\s*{raised})+", " ", s)
+    else:
+        s = unicodedata.normalize("NFKC", s)
     s = s.replace("\u00ad", "")
-    s = _CITATION_LIST_RE.sub(" ", s)
     s = _EN_FIGURE_DASH_BETWEEN_ALNUM_RE.sub("-", s)
     s = fold_search_dashes(s.replace("‒", " ").replace("–", " ").replace("—", " "))
     s = _QUANTITY_POWER_RE.sub(" ", s)
-    if not _SUPERSCRIPTS_RE.search(s):
+    if not raised:
         return (s,)
-    numbered = _SUPERSCRIPTS_RE.sub(_query_superscript, s)
-    cited = _SUPERSCRIPTS_RE.sub(lambda m: _query_superscript(m, as_citation=True), s)
+    numbered = re.sub(raised, _query_superscript, s)
+    cited = _cited_reading(s, raised)
     return (numbered,) if numbered == cited else (numbered, cited)
 
 

@@ -28,9 +28,11 @@ from litkit.db.normalization import register_search_normalizer
 from litkit.retrieval.helpers import (
     _ACRONYM_MAX_LEN,
     _MEASUREMENT_RE,
+    _cited_reading,
     _extract_query_terms,
     _has_digit_or_joiner,
     _query_spellings,
+    _superscript_pattern,
     escape_like,
     normalize_for_search_py,
     sqlite_norm_expr,
@@ -52,10 +54,19 @@ def _word_boundary_re(term: str) -> re.Pattern[str]:
 
 
 def _word_match(text: object, term: object) -> int:
-    """Match an acronym and its accepted suffixes in normalized SQLite text."""
-    if not isinstance(text, str) or not isinstance(term, str) or term not in text:
+    """Match a normalized acronym, including a word ending at a pasted footnote."""
+    if not isinstance(text, str) or not isinstance(term, str):
         return 0
-    return int(_word_boundary_re(term).search(text) is not None)
+    normalized = normalize_for_search_py(text)
+    if term not in normalized:
+        return 0
+    boundary = _word_boundary_re(term)
+    if boundary.search(normalized):
+        return 1
+    if not text.isascii() and (raised := _superscript_pattern(text)):
+        cited = normalize_for_search_py(_cited_reading(text, raised))
+        return int(boundary.search(cited) is not None)
+    return 0
 
 
 def _needs_word_boundary(norm_term: str) -> bool:
@@ -160,43 +171,35 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
     Returns:
         List of rare terms, capped at config.max_terms
     """
-    # A pasted superscript can label an identifier or cite the preceding word.
-    # Rank each reading separately so a possible citation on “patients¹” cannot
-    # displace “methyltransferase” from the long-term fallback. Search once.
-    ranked = dict.fromkeys(
-        term
-        for spelling in reversed(_query_spellings(question))
-        for term in _rank_rare_terms(spelling, config)
-    )
-    return list(ranked)[: config.max_terms]
-
-
-def _rank_rare_terms(spelling: str, config: LexicalConfig) -> list[str]:
-    terms: dict[str, bool] = {}
-    measurements: dict[str, None] = {}
-    for term, acronym in _extract_query_terms(spelling):
-        lowered = term.lower()
-        if _MEASUREMENT_RE.fullmatch(term):
-            measurements[lowered] = None
+    primary = []
+    long_terms = []
+    acronyms = []
+    measurements = []
+    for spelling in _query_spellings(question):
+        # A possible citation on “patients¹” must leave the long-term fallback
+        # available in the citation reading of “methyltransferase in patients¹”.
+        technical = []
+        descriptive = []
+        for term, acronym in _extract_query_terms(spelling):
+            lowered = term.lower()
+            if _MEASUREMENT_RE.fullmatch(term):
+                measurements.append(lowered)
+            elif _has_digit_or_joiner(term):
+                technical.append(lowered)
+            else:
+                if len(lowered) >= config.min_term_length:
+                    descriptive.append(lowered)
+                if acronym:
+                    acronyms.append(lowered)
+        if technical:
+            primary.extend(technical)
         else:
-            terms[lowered] = acronym or terms.get(lowered, False)
+            long_terms.extend(descriptive)
 
-    # Priority 1: digits or hyphens/underscores
-    primary = [t for t in terms if _has_digit_or_joiner(t)]
-    primary_set = set(primary)
-
-    # Priority 3: 3-4 char all-uppercase acronyms not already in priority 1
-    acronyms = [t for t, is_acronym in terms.items() if is_acronym and t not in primary_set]
-
-    if primary:
-        rare = primary + acronyms
-    else:
-        # Priority 2 fallback: long terms still run even when acronyms are present
-        long_terms = [t for t in terms if len(t) >= config.min_term_length]
-        long_set = set(long_terms)
-        rare = long_terms + [t for t in acronyms if t not in long_set]
-
-    return rare or list(measurements)
+    # Apply priority and the term budget once, across all readings. A numbered
+    # identifier such as marker² keeps its place ahead of short acronyms.
+    ranked = primary + long_terms + acronyms or measurements
+    return list(dict.fromkeys(ranked))[: config.max_terms]
 
 
 class SqliteLexicalBackend:
@@ -249,12 +252,15 @@ class SqliteLexicalBackend:
         norm = sqlite_norm_expr("c.text")
         like_parts: list[str] = []
         params: list[object] = []
+        uses_normalizer = uses_word_match = False
         normalized_terms = [normalize_for_search_py(t) for t in terms]
         for nt in normalized_terms:
             if _needs_word_boundary(nt):
-                like_parts.append(f"litkit_word_match({norm}, ?)")
+                uses_word_match = True
+                like_parts.append("litkit_word_match(c.text, ?)")
                 params.append(nt)
             else:
+                uses_normalizer = True
                 like_parts.append(f"{norm} LIKE ? ESCAPE '\\'")
                 params.append(f"%{escape_like(nt)}%")
         like_clause = " OR ".join(like_parts)
@@ -263,7 +269,7 @@ class SqliteLexicalBackend:
         title_hint = normalized_terms[0]
         title_norm = sqlite_norm_expr("p.title")
         if title_hint and _needs_word_boundary(title_hint):
-            title_expr = f"litkit_word_match({title_norm}, ?)"
+            title_expr = "litkit_word_match(p.title, ?)"
             title_params: list[object] = [title_hint]
         else:
             title_expr = f"{title_norm} LIKE ? ESCAPE '\\'"
@@ -276,11 +282,9 @@ class SqliteLexicalBackend:
             # Probe only functions this query needs. Replacing an existing one
             # can fail while a client cursor is active, and a locked database
             # must follow the same lexical fallback as the SELECT below.
-            if not _has_sql_function(self.db_conn, "litkit_normalize(NULL)"):
+            if uses_normalizer and not _has_sql_function(self.db_conn, "litkit_normalize(NULL)"):
                 register_search_normalizer(self.db_conn)
-            if any(map(_needs_word_boundary, normalized_terms)) and not _has_sql_function(
-                self.db_conn, "litkit_word_match(NULL, NULL)"
-            ):
+            if uses_word_match and not _has_sql_function(self.db_conn, "litkit_word_match(NULL, NULL)"):
                 self.db_conn.create_function("litkit_word_match", 2, _word_match, deterministic=True)
             if scope == "global":
                 cur.execute(

@@ -488,6 +488,53 @@ def test_single_superscripts_preserve_query_subject_and_identifier(lexical_db, q
     )
 
 
+@pytest.mark.parametrize("spelling", ["EGFRᵃ", "EGFR™", "ＥＧＦＲᵇ"])
+def test_alphabetic_superscripts_are_searchable_in_questions_bodies_and_titles(
+    lexical_db, spelling
+):
+    lexical_db.executemany(
+        "INSERT INTO papers(id,title) VALUES (?,?)", [(4, "Control"), (5, spelling)]
+    )
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,?,0,?)",
+        [
+            (20, 4, "EGFR signaling."),
+            (21, 5, f"We measured {spelling}."),
+            (22, 4, "EGFRactive is a longer word."),
+        ],
+    )
+    config = LexicalConfig()
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    for query in ("Does EGFR affect tumors?", f"Does {spelling} affect tumors?"):
+        terms = find_rare_terms(query, config)
+        assert backend.search(terms, None, config).chunk_ids == [21, 20]
+    assert "methyltransferase" in find_rare_terms("How is methyltransferaseᵇ measured?", config)
+
+
+@pytest.mark.parametrize(
+    ("question", "limit"),
+    [
+        ("marker² and EGFR", 1),
+        ("marker² and EGFR", 8),
+        ("marker² in TNF IFN VEGF EGFR KRAS BRAF PTEN MYC", 8),
+    ],
+)
+def test_ambiguous_superscript_respects_term_priority_across_readings(lexical_db, question, limit):
+    lexical_db.executemany(
+        "INSERT INTO papers(id,title) VALUES (?,?)", [(4, "marker2"), (5, "EGFR")]
+    )
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,?,0,?)",
+        [(20, 4, "marker2 was expressed."), (21, 5, "EGFR was expressed.")],
+    )
+    config = LexicalConfig(max_terms=limit)
+    terms = find_rare_terms(question, config)
+    assert terms == find_rare_terms(question.replace("²", "2"), config)
+    assert terms[0] == "marker2"
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    assert backend.search(terms, None, config).chunk_ids[0] == 20
+
+
 def test_unused_denied_sql_function_does_not_block_lexical_search(lexical_db):
     def authorize(action, arg1, arg2, database, trigger):
         if action == sqlite3.SQLITE_FUNCTION and arg2 == "litkit_word_match":

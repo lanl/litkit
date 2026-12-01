@@ -7,7 +7,7 @@ internal versions are summarized under 0.3.33.
 ## [Unreleased]
 
 ### Fixed
-- Keyword search now matches Unicode forms such as `ﬁbrosis`, `CD４`, and `marker²` in existing indexes. Applications executing `sqlite_norm_expr()` on their own SQLite connections can call `litkit.retrieval.register_search_normalizer(conn)` once. LitKit connections and the lexical backend register it automatically. (#20)
+- Keyword search now matches Unicode forms such as `ﬁbrosis`, `CD４`, and `marker²` in existing indexes. Applications executing `sqlite_norm_expr()` on their own SQLite connections can call `litkit.retrieval.register_search_normalizer(conn)` once. LitKit handles registration for its own searches. (#20)
 - Capped Stage-2 searches keep newly fetched chunks inside the paper shortlist. Sparse-shortlist fallback and explicit global lexical searches can still return other papers. (#25)
 - Corpus manifests accept dotted shard names without a tar extension. The CLI reports entries it cannot resolve. (#19)
 - Archive scans release processed headers. Parallel parsing keeps a bounded window and continues in order after empty articles. Compressed archives can contain rootless XML members without stopping the build. (#12, #24)
