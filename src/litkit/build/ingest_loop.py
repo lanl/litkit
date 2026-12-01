@@ -167,6 +167,7 @@ def process_tar_files(
     ckpt_shard_id: int | None,
     # Parse workers
     parse_workers: int,
+    _producer_locked: bool = False,
 ) -> tuple[faiss.Index, faiss.Index, int, int]:
     """Process tar files and ingest articles into DB and indices.
 
@@ -237,7 +238,7 @@ def process_tar_files(
             return
 
         pids, texts, doc_ids = dedupe_papers_with_doc_ids(
-            paper_ids_buf, paper_texts_buf, paper_doc_ids_buf
+            paper_ids_buf, paper_texts_buf, paper_doc_ids_buf, keep_last=True
         )
         cids, passages, parents, ords = dedupe_chunks_with_doc_ids(
             chunk_ids_buf, chunk_texts_buf, chunk_paper_doc_ids_buf, chunk_ords_buf
@@ -470,15 +471,15 @@ def process_tar_files(
                     existing_row = None
                     if pmcid:
                         existing_row = cur.execute(
-                            "SELECT id, doc_id FROM papers WHERE pmcid=?", (pmcid,)
+                            "SELECT id, doc_id, embedding_text FROM papers WHERE pmcid=?", (pmcid,)
                         ).fetchone()
                     if (existing_row is None) and pmid:
                         existing_row = cur.execute(
-                            "SELECT id, doc_id FROM papers WHERE pmid=?", (pmid,)
+                            "SELECT id, doc_id, embedding_text FROM papers WHERE pmid=?", (pmid,)
                         ).fetchone()
 
                     if existing_row:
-                        pid, existing_doc_id = existing_row
+                        pid, existing_doc_id, previous_text = existing_row
                         if existing_doc_id:
                             canon_doc_id = existing_doc_id
                         else:
@@ -519,11 +520,19 @@ def process_tar_files(
                     # when an alias arrives after its original batch was published.
                     # Updates still embed revised text received under a new path.
                     reuse_embedding = False
-                    if existing_row and not seen_this_path:
-                        reuse_embedding = rebuild or cur.execute(
-                            "SELECT text FROM chunks WHERE paper_id=? AND ord=-1 ORDER BY id LIMIT 1",
-                            (pid,),
-                        ).fetchone() == (ta_ab,)
+                    if existing_row:
+                        if previous_text is None and not seen_this_path:
+                            prior = cur.execute(
+                                "SELECT text FROM chunks WHERE paper_id=? AND ord=-1 ORDER BY id DESC LIMIT 1",
+                                (pid,),
+                            ).fetchone()
+                            previous_text = prior[0] if prior else None
+                        reuse_embedding = (not seen_this_path and previous_text is not None
+                                           and (rebuild or previous_text == ta_ab))
+                        cur.execute(
+                            "UPDATE papers SET embedding_text=? WHERE id=?",
+                            (previous_text if reuse_embedding else ta_ab, pid),
+                        )
                     if not reuse_embedding:
                         paper_ids_buf.append(pid)
                         paper_texts_buf.append(ta_ab)
@@ -605,7 +614,8 @@ def process_tar_files(
     # Different shards can run in parallel. Two starts of the same shard must
     # serialize recovery, scanning, and publication against the same checkpoint.
     owner_lock = (
-        FileLock(sqlite_dir / f"producer_{ckpt_shard_id}.lock") if embed_producer else nullcontext()
+        FileLock(sqlite_dir / f"producer_{ckpt_shard_id}.lock")
+        if embed_producer and not _producer_locked else nullcontext()
     )
     with owner_lock:
         publication = BatchPublication(

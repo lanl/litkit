@@ -1063,6 +1063,16 @@ def build_or_update_indices(args):
     save indices. Other processes (possibly using --shard-id/--num-shards) only
     populate SQLite rows and commit; they do not mutate FAISS indices.
     """
+    if args.embed_producer:
+        get_runtime()
+        # Acquire ownership before opening the shard. A consumer holding this
+        # lock may commit the merge and unlink the previous database.
+        with FileLock(SQLITE_DIR / f"producer_{args.shard_id}.lock"):
+            return _build_or_update_indices(args)
+    return _build_or_update_indices(args)
+
+
+def _build_or_update_indices(args):
     # ═══════════════════════════════════════════════════════════════════════════
     # FAST EARLY EXIT: explicit build-mode enumeration (maintainability fix)
     # ═══════════════════════════════════════════════════════════════════════════
@@ -1229,8 +1239,9 @@ def build_or_update_indices(args):
                 conflict_reasons.append(f"Segment directory {seg_dir} contains unconsumed segment files")
             
             from litkit.build.publication import unpublished_shards
+            from litkit.db.sharding import list_shard_dbs
 
-            pending = unpublished_shards(SQLITE_DIR)
+            pending = unpublished_shards(list_shard_dbs(SQLITE_DIR))
             if pending:
                 names = ", ".join(shard.name for shard in pending)
                 raise SystemExit(
@@ -1431,6 +1442,7 @@ def build_or_update_indices(args):
         chunk_min_chars=int(getattr(args, "chunk_min_chars", BODY_MIN_CHARS)),
         chunk_overlap=int(getattr(args, "chunk_overlap", CHUNK_OVERLAP_CHARS)),
         ckpt_shard_id=ckpt_shard_id,
+        _producer_locked=args.embed_producer,
         parse_workers=args.parse_workers,
     )
 

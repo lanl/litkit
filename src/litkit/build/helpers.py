@@ -87,9 +87,9 @@ def pack_body(meta: ArticleMeta, max_chars: int, min_chars: int, overlap_chars: 
 
 
 def dedupe_papers_with_doc_ids(
-    ids: list[int], texts: list[str], doc_ids: list[str]
+    ids: list[int], texts: list[str], doc_ids: list[str], *, keep_last: bool = False
 ) -> tuple[list[int], list[str], list[str]]:
-    """Keep the first occurrence of each id; return aligned id/text/doc_id lists.
+    """Return aligned values in first-ID order, optionally retaining later revisions.
     
     Args:
         ids: Paper database IDs
@@ -99,18 +99,11 @@ def dedupe_papers_with_doc_ids(
     Returns:
         Tuple of (unique_ids, unique_texts, unique_doc_ids)
     """
-    out_ids: list[int] = []
-    out_texts: list[str] = []
-    out_doc_ids: list[str] = []
-    seen: set[int] = set()
-    for i, t, d in zip(ids, texts, doc_ids, strict=False):
-        if i in seen:
-            continue
-        seen.add(i)
-        out_ids.append(i)
-        out_texts.append(t)
-        out_doc_ids.append(d)
-    return out_ids, out_texts, out_doc_ids
+    entries = {}
+    for pid, text, doc_id in zip(ids, texts, doc_ids, strict=False):
+        if keep_last or pid not in entries:
+            entries[pid] = (text, doc_id)
+    return list(entries), [v[0] for v in entries.values()], [v[1] for v in entries.values()]
 
 
 def dedupe_chunks_with_doc_ids(

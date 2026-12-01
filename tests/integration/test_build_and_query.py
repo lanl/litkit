@@ -691,3 +691,80 @@ def test_rebuild_keeps_one_vector_for_a_paper_alias_across_tars(
         ids = [row[0] for row in conn.execute("SELECT id FROM papers ORDER BY id")]
     index = faiss_load(isolated_env / "indices" / "papers.faiss")
     assert sorted(faiss.vector_to_array(index.id_map)) == ids
+
+
+def test_consumer_finishes_merge_before_next_producer_opens_shard(isolated_env, tmp_path, monkeypatch):
+    import time
+
+    ws = isolated_env
+    tars = tmp_path / "tars"
+    tars.mkdir()
+    write_tar(tars / "a.tar", {"a.xml": jats(title="First paper")})
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(ws, "--init-indices-only", "--faiss-writer", *FLAT))
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(tars)]
+    consume = ["--build-only", "--consume-only", "--faiss-writer"]
+    _ok(litkit(ws, *produce))
+    write_tar(tars / "b.tar", {"b.xml": jats(title="Second paper")})
+
+    # Rendezvous at the preflight/merge boundary and at the next producer's
+    # first lock attempt. Both processes use the ordinary CLI and real SQLite.
+    hook = """
+import os, runpy, sys, time
+from pathlib import Path
+from litkit import cli
+from litkit.build import publication
+runner, root, role = sys.argv[1:4]
+root = Path(root)
+sys.argv = [runner, *sys.argv[4:]]
+if role == "consumer":
+    inspect = publication.unpublished_shards
+    def pause_after_check(shards):
+        result = inspect(shards)
+        (root / "checked").touch()
+        deadline = time.monotonic() + 20
+        while not (root / "contending").exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("producer did not reach the lock")
+            time.sleep(0.02)
+        return result
+    publication.unpublished_shards = pause_after_check
+else:
+    class ContendingLock(cli.FileLock):
+        def __enter__(self):
+            if self.path.name == "producer_0.lock":
+                (root / "contending").touch()
+            return super().__enter__()
+    cli.FileLock = ContendingLock
+runpy.run_path(runner, run_name="__main__")
+"""
+    args = [sys.executable, "-c", hook, str(RUNNER), str(tmp_path)]
+    env = dict(os.environ, LITKIT_WORKSPACE=str(ws))
+    with subprocess.Popen(
+        args + ["consumer", *consume],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as consumer:
+        deadline = time.monotonic() + 20
+        while not (tmp_path / "checked").exists():
+            if consumer.poll() is not None or time.monotonic() >= deadline:
+                consumer.kill()
+                pytest.fail(f"consumer preflight failed: {consumer.communicate()[1]}")
+            time.sleep(0.02)
+        next_producer = subprocess.run(
+            args + ["producer", *produce], env=env, capture_output=True, text=True, timeout=40
+        )
+        _, errors = consumer.communicate(timeout=30)
+        assert consumer.returncode == 0, errors
+        _ok(next_producer)
+
+    assert _ntotal(ws, "papers.faiss") == 1
+    _ok(litkit(ws, *consume))
+    with _db(ws) as conn:
+        rows = conn.execute("SELECT id, title FROM papers ORDER BY id").fetchall()
+    assert [title for _, title in rows] == ["First paper", "Second paper"]
+    assert sorted(faiss.vector_to_array(faiss_load(ws / "indices" / "papers.faiss").id_map)) == [
+        pid for pid, _ in rows
+    ]

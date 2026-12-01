@@ -325,7 +325,7 @@ os._exit(86)
     proc = subprocess.run([sys.executable, "-c", script, str(db)], timeout=30)
     assert proc.returncode == 86
     assert db.with_name(db.name + "-journal").stat().st_size > 0
-    assert unpublished_shards(tmp_path) == []
+    assert unpublished_shards([db]) == []
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
 
@@ -388,3 +388,53 @@ def test_writer_backfill_uses_the_original_body_only_paper_text(tmp_path):
         )
         assert conn.execute("SELECT in_index FROM papers").fetchone() == (1,)
     np.testing.assert_array_equal(reopened.reconstruct(1), original)
+
+
+def test_update_aliases_follow_the_last_embedded_text(tmp_path, monkeypatch):
+    monkeypatch.setattr("litkit.index.io._SAVE_MIN_SEC", 0)
+    embedder = FakeEmbedder()
+    build = Build(tmp_path / "writer", tmp_path / "a.tar", producer=False)
+    for i, title in enumerate(["First revision", "Second revision", "First revision"]):
+        archive = tmp_path / f"{i}.tar"
+        write_tar(archive, {"paper.xml": jats(pmcid="PMC1001", title=title)})
+        paper, _, papers_added, _ = build.run(tar_paths=[archive])
+        assert papers_added == 1
+        assert paper.ntotal == 1
+        np.testing.assert_allclose(paper.reconstruct(1), embedder.encode([title])[0], atol=1e-7)
+        if i == 1:
+            # A writer restart after throttling must reproduce the second version.
+            from litkit.build.backfill import backfill_unindexed_vectors
+
+            with closing(init_db(build.db)) as conn:
+                conn.execute("UPDATE papers SET in_index=0")
+                conn.commit()
+                reopened = faiss.IndexIDMap2(flat_ip_index(32))
+                backfill_unindexed_vectors(
+                    conn,
+                    embedder,
+                    FakeEmbedder(),
+                    reopened,
+                    faiss_load(build.chunk_path),
+                    paper_index_path=build.paper_path,
+                    chunk_index_path=build.chunk_path,
+                    faiss_lock_path=build.index_lock,
+                    db_lock_path=build.db_lock,
+                    FileLock=build.lock,
+                )
+                np.testing.assert_array_equal(reopened.reconstruct(1), paper.reconstruct(1))
+
+
+def test_resume_retries_interrupted_staging_cleanup(tmp_path, archive, monkeypatch):
+    build = Build(tmp_path / "producer", archive)
+    with monkeypatch.context() as fault:
+
+        def fail_cleanup(path):
+            raise OSError("cleanup interrupted")
+
+        fault.setattr(Path, "rmdir", fail_cleanup)
+        with pytest.raises(OSError, match="cleanup interrupted"):
+            build.run()
+    assert build.progress() == 2
+    assert build.run()[2:] == (1, 2)
+    assert not list(build.segments.glob(".litkit-batch-*"))
+    assert [len(ids) for ids, _ in build.consume()] == [3, 6]

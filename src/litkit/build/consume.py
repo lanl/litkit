@@ -10,6 +10,7 @@ This module handles the consumer role in producer/consumer multi-node builds:
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from pathlib import Path
 from sqlite3 import Connection
 from typing import TYPE_CHECKING, Callable
@@ -18,6 +19,7 @@ from litkit.db import (
     merge_shard_databases,
     flush_pending_marks,
 )
+from litkit.db.sharding import list_shard_dbs, shard_db_path
 from litkit.index import faiss_load, faiss_save_force
 from litkit.segments import (
     ConsumerCoordinator,
@@ -102,47 +104,55 @@ def run_consume_only_mode(
     from litkit.build.publication import unpublished_shards
 
     sqlite_dir = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
-    pending = unpublished_shards(sqlite_dir)
-    if pending:
-        names = ", ".join(shard.name for shard in pending)
-        raise RuntimeError(
-            f"Cannot consume: {names} has a committed batch awaiting publication. "
-            "Resume the interrupted producer in its original workspace and segment directory."
-        )
+    candidates = sorted(set(list_shard_dbs(sqlite_dir)) |
+                        {shard_db_path(sqlite_dir, i) for i in range(num_shards)})
+    with ExitStack() as locks:
+        for shard in candidates:
+            suffix = shard.stem.removeprefix("litkit_shard_")
+            shard_id = int(suffix) if suffix.isdecimal() else suffix
+            locks.enter_context(FileLock(sqlite_dir / f"producer_{shard_id}.lock"))
+        shards = [shard for shard in candidates if shard.is_file()]
+        pending = unpublished_shards(shards)
+        if pending:
+            names = ", ".join(shard.name for shard in pending)
+            raise RuntimeError(
+                f"Cannot consume: {names} has a committed batch awaiting publication. "
+                "Resume the interrupted producer in its original workspace and segment directory."
+            )
 
-    # Merge shard databases FIRST (before segment ingestion)
-    # This populates the main DB so doc_id → paper_id resolution works
-    eprint("[consumer] Merging shard databases...")
-    merge_stats = merge_shard_databases(conn, delete_after_merge=True)
-    if merge_stats["shards"] > 0:
-        eprint(
-            f"[consumer] Merged {merge_stats['shards']} shard DB(s): "
-            f"{merge_stats['papers']} papers, {merge_stats['chunks']} chunks, "
-            f"{merge_stats['files']} files"
+        # Merge shard databases FIRST (before segment ingestion)
+        # This populates the main DB so doc_id → paper_id resolution works
+        eprint("[consumer] Merging shard databases...")
+        merge_stats = merge_shard_databases(conn, delete_after_merge=True, shard_dbs=shards)
+        if merge_stats["shards"] > 0:
+            eprint(
+                f"[consumer] Merged {merge_stats['shards']} shard DB(s): "
+                f"{merge_stats['papers']} papers, {merge_stats['chunks']} chunks, "
+                f"{merge_stats['files']} files"
+            )
+
+        # NOW ingest segments - main DB has all data for doc_id resolution
+        eprint("[consumer] Ingesting embedding segments...")
+        pending_papers, pending_chunks = [], []
+        paper_index, p_added = ingest_paper_segments(
+            conn, paper_index, seg_dir, faiss_lock_path, paper_index_path, db_lock_path,
+            FileLock=FileLock, unsaved_ids=pending_papers,
         )
-    
-    # NOW ingest segments - main DB has all data for doc_id resolution
-    eprint("[consumer] Ingesting embedding segments...")
-    pending_papers, pending_chunks = [], []
-    paper_index, p_added = ingest_paper_segments(
-        conn, paper_index, seg_dir, faiss_lock_path, paper_index_path, db_lock_path,
-        FileLock=FileLock, unsaved_ids=pending_papers,
-    )
-    chunk_index, c_added = ingest_chunk_segments(
-        conn, chunk_index, seg_dir, faiss_lock_path, chunk_index_path, db_lock_path,
-        FileLock=FileLock, unsaved_ids=pending_chunks,
-    )
-    eprint(f"[consumer] Ingested {p_added} paper vectors and {c_added} chunk vectors")
-    
-    # Force save indices after ingestion
-    with FileLock(faiss_lock_path):
-        faiss_save_force(paper_index, paper_index_path)
-        faiss_save_force(chunk_index, chunk_index_path)
-    
-    with FileLock(db_lock_path):
-        flush_pending_marks(conn.cursor())
-        mark_saved_segments(conn, "papers", pending_papers)
-        mark_saved_segments(conn, "chunks", pending_chunks)
-    
-    eprint("[consumer] Consume-only mode completed")
-    return True
+        chunk_index, c_added = ingest_chunk_segments(
+            conn, chunk_index, seg_dir, faiss_lock_path, chunk_index_path, db_lock_path,
+            FileLock=FileLock, unsaved_ids=pending_chunks,
+        )
+        eprint(f"[consumer] Ingested {p_added} paper vectors and {c_added} chunk vectors")
+
+        # Force save indices after ingestion
+        with FileLock(faiss_lock_path):
+            faiss_save_force(paper_index, paper_index_path)
+            faiss_save_force(chunk_index, chunk_index_path)
+
+        with FileLock(db_lock_path):
+            flush_pending_marks(conn.cursor())
+            mark_saved_segments(conn, "papers", pending_papers)
+            mark_saved_segments(conn, "chunks", pending_chunks)
+
+        eprint("[consumer] Consume-only mode completed")
+        return True

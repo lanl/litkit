@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from litkit.db.schema import citation_columns
+from litkit.db.schema import citation_columns, paper_embedding_column
 
 
 # ---------------------------------------------------------------------------
@@ -63,6 +63,8 @@ def _eprint(msg: str = "", *, end: str = "\n") -> None:
 def merge_shard_databases(
     main_conn: sqlite3.Connection,
     delete_after_merge: bool = True,
+    *,
+    shard_dbs: list[Path] | None = None,
 ) -> dict[str, int]:
     """Merge all per-shard SQLite databases into the main database.
     
@@ -76,6 +78,7 @@ def merge_shard_databases(
     Args:
         main_conn: Connection to the main litkit.sqlite3 database
         delete_after_merge: If True, delete shard DBs after successful merge
+        shard_dbs: Optional snapshot of databases already locked by the consumer
     
     Returns:
         Dict with merge statistics: {"papers": N, "chunks": M, "files": F, 
@@ -86,7 +89,8 @@ def merge_shard_databases(
     db_path = main_conn.execute("PRAGMA database_list").fetchone()[2]
     sqlite_dir = Path(db_path).parent if db_path else Path(".")
     
-    shard_dbs = list_shard_dbs(sqlite_dir)
+    if shard_dbs is None:
+        shard_dbs = list_shard_dbs(sqlite_dir)
     if not shard_dbs:
         return {"papers": 0, "chunks": 0, "files": 0, "shards": 0}
     
@@ -114,6 +118,8 @@ def merge_shard_databases(
             )
             
             try:
+                if not main_conn.in_transaction:
+                    main_conn.execute("BEGIN")
                 # Count rows before merge for statistics
                 papers_before = main_cur.execute(
                     "SELECT COUNT(*) FROM papers"
@@ -127,13 +133,15 @@ def merge_shard_databases(
                 
                 source_path, page = citation_columns(main_conn, shard_alias)
 
+                embedding_text = paper_embedding_column(main_conn, shard_alias)
+
                 # 1) BULK MERGE PAPERS
                 # Insert papers that don't already exist (by doc_id)
                 main_cur.execute(f"""
                     INSERT OR IGNORE INTO papers(
-                        doc_id, pmid, pmcid, title, abstract, source_path, in_index
+                        doc_id, pmid, pmcid, title, abstract, source_path, embedding_text, in_index
                     )
-                    SELECT p.doc_id, p.pmid, p.pmcid, p.title, p.abstract, {source_path}, 0
+                    SELECT p.doc_id, p.pmid, p.pmcid, p.title, p.abstract, {source_path}, {embedding_text}, 0
                     FROM {shard_alias}.papers p
                     WHERE p.doc_id IS NOT NULL
                       AND p.doc_id != ''
@@ -204,13 +212,14 @@ def merge_shard_databases(
                     f"({elapsed:.1f}s)"
                 )
                 
+                # Commit this shard before detaching or deleting its only copy.
+                main_conn.commit()
+            except BaseException:
+                main_conn.rollback()
+                raise
             finally:
-                # Always detach the shard database
-                try:
-                    main_cur.execute(f"DETACH DATABASE {shard_alias}")
-                except Exception:
-                    pass
-            
+                main_cur.execute(f"DETACH DATABASE {shard_alias}")
+
             # Delete shard DB after successful merge
             if delete_after_merge:
                 try:
@@ -226,13 +235,8 @@ def merge_shard_databases(
                 f"[merge] ERROR processing {shard_db.name}: "
                 f"{e.__class__.__name__}: {e}"
             )
-            import traceback
-            traceback.print_exc()
-            # Continue with next shard
-    
-    # Commit all changes
-    main_conn.commit()
-    
+            raise
+
     _eprint(
         f"[merge] Complete: {stats['papers']} papers, {stats['chunks']} chunks, "
         f"{stats['files']} files from {stats['shards']} shard(s)"

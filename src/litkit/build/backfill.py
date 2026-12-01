@@ -25,6 +25,7 @@ from litkit.index import (
     safe_remove_ids,
 )
 from litkit.db import mark_in_index, flush_pending_marks
+from litkit.db.schema import paper_embedding_column
 from litkit.progress import eprint
 
 if TYPE_CHECKING:
@@ -68,10 +69,11 @@ def backfill_unindexed_vectors(
     cur = conn.cursor()
 
     # Papers
+    recorded_text = paper_embedding_column(conn)
     while True:
         rows = cur.execute(
-            "SELECT p.id, COALESCE(("
-            " SELECT c.text FROM chunks c WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id LIMIT 1"
+            f"SELECT p.id, COALESCE({recorded_text}, ("
+            " SELECT c.text FROM chunks c WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id DESC LIMIT 1"
             "), TRIM(COALESCE(p.title,'') || ' ' || COALESCE(p.abstract,''))) "
             "FROM papers p WHERE p.in_index=0 LIMIT ?",
             (batch,),

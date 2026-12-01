@@ -199,3 +199,40 @@ def test_merge_and_retrieve_chunk_citation(tmp_path, legacy):
         migrated.execute("UPDATE papers SET source_path='new.pdf'")
     finally:
         migrated.close()
+
+
+def test_merge_commits_and_detaches_each_shard_before_removal(tmp_path):
+    from contextlib import closing
+    from litkit.db import init_shard_db, merge_shard_databases, shard_db_path
+
+    for i in range(12):
+        with closing(init_shard_db(shard_db_path(tmp_path, i), i)) as shard, shard:
+            pid = shard.execute(
+                "INSERT INTO papers(doc_id, embedding_text) VALUES (?, ?)",
+                (f"doc-{i}", f"version {i}"),
+            ).lastrowid
+            shard.execute("INSERT INTO chunks(paper_id, ord, text) VALUES (?, -1, 'text')", (pid,))
+    with closing(init_db(tmp_path / "main.sqlite3")) as main:
+        stats = merge_shard_databases(main)
+        assert (stats["shards"], stats["papers"], stats["chunks"]) == (12, 12, 12)
+        assert main.execute(
+            "SELECT COUNT(*) FROM papers WHERE embedding_text IS NOT NULL"
+        ).fetchone() == (12,)
+        assert {r[1] for r in main.execute("PRAGMA database_list")} <= {"main", "temp"}
+    assert not list(tmp_path.glob("litkit_shard_*.sqlite3"))
+
+
+def test_merge_failure_preserves_source_shard_and_rolls_back_its_rows(tmp_path):
+    from contextlib import closing
+    from litkit.db import init_shard_db, merge_shard_databases, shard_db_path
+
+    path = shard_db_path(tmp_path, 0)
+    with closing(init_shard_db(path, 0)) as shard, shard:
+        shard.execute("INSERT INTO papers(doc_id) VALUES ('doc')")
+        shard.execute("DROP TABLE files")
+    with closing(init_db(tmp_path / "main.sqlite3")) as main:
+        with pytest.raises(sqlite3.OperationalError, match="files"):
+            merge_shard_databases(main)
+        assert main.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
+        assert {r[1] for r in main.execute("PRAGMA database_list")} <= {"main", "temp"}
+    assert path.is_file()

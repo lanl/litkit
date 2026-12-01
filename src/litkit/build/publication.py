@@ -12,7 +12,6 @@ from typing import NamedTuple
 from uuid import UUID, uuid4
 
 from litkit.build.helpers import maybe_fsync_dir
-from litkit.db.sharding import list_shard_dbs
 from litkit.segments.checkpoint import load_checkpoint, save_checkpoint
 from litkit.segments.writer import finalized_name
 
@@ -39,10 +38,10 @@ def _record(conn: sqlite3.Connection) -> _Publication | None:
     return _Publication(*row) if row else None
 
 
-def unpublished_shards(sqlite_dir: Path) -> list[Path]:
+def unpublished_shards(shards: list[Path]) -> list[Path]:
     """Find producers that committed rows and still have files to publish."""
     pending = []
-    for shard in list_shard_dbs(sqlite_dir):
+    for shard in shards:
         uri = shard.resolve().as_uri()
         try:
             with closing(sqlite3.connect(uri + "?mode=ro", uri=True)) as conn:
@@ -199,9 +198,13 @@ class BatchPublication:
             maybe_fsync_dir(target)
             maybe_fsync_dir(pending)
         self.checkpoint_tar(tar, members)
-        self._retire()
+        # Keep the token across cleanup. An interrupted rmdir can then be
+        # retried without re-publishing or requiring both directories to exist.
+        with self.conn:
+            self.conn.execute("UPDATE ingest_publication SET tar=NULL WHERE singleton=1")
         for directory in set(directories):
             directory.rmdir()
+        self._retire()
 
     def recover(self) -> bool:
         """Finish a committed batch or discard its rolled-back staging files."""
