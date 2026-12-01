@@ -1228,6 +1228,11 @@ def build_or_update_indices(args):
             if d.seg_has_segment_files(seg_dir):
                 conflict_reasons.append(f"Segment directory {seg_dir} contains unconsumed segment files")
             
+            from litkit.build.publication import unpublished_shards
+
+            for shard in unpublished_shards(SQLITE_DIR):
+                conflict_reasons.append(f"Producer shard {shard.name} has a committed batch awaiting publication")
+
             # Check for producer completion markers (indicates multi-node run)
             # Use shard count from build_meta.json (if exists) to correctly interpret markers.
             meta = d.seg_read_build_meta(seg_dir)
@@ -1273,7 +1278,8 @@ def build_or_update_indices(args):
             conn.execute("BEGIN")
             for table in ("chunks", "papers", "files"):
                 cur.execute(f"DELETE FROM {table}")
-            cur.execute("DROP TABLE IF EXISTS ingest_publication")
+            from litkit.build.publication import clear_publication
+            clear_publication(conn)
 
         # VACUUM must run outside any transaction (autocommit mode)
         # Without this, sqlite3.OperationalError: cannot VACUUM from within a transaction

@@ -110,6 +110,8 @@ def iter_tar_articles(
 
 def _stage_index(cur, table, index, path, ids, vectors, removed, *, rebuild):
     """Stage the FAISS snapshot selected by its save throttle before committing the rows."""
+    if not ids:
+        return index, None, 0
     if not isinstance(index, faiss.IndexIDMap2):
         index = faiss.IndexIDMap2(index)
     force = not index.ntotal or bool(removed)
@@ -210,21 +212,6 @@ def process_tar_files(
 
     if embed_producer and (paper_seg_writer is None or chunk_seg_writer is None):
         raise ValueError("Producer mode requires paper and chunk segment writers")
-    publication = BatchPublication(
-        conn,
-        ckpt_path,
-        ckpt_lock,
-        ckpt_shard_id,
-        paper_seg_writer.outdir if embed_producer else paper_index_path.parent,
-        chunk_seg_writer.outdir if embed_producer else chunk_index_path.parent,
-    )
-    if embed_producer or faiss_writer:
-        with FileLock(faiss_lock) if faiss_writer else nullcontext():
-            if publication.recover() and faiss_writer:
-                paper_index = faiss_load(paper_index_path)
-                chunk_index = faiss_load(chunk_index_path)
-    ckpt_stream = publication.checkpoint.setdefault("build_stream", {})
-
     # Buffers for batch processing
     paper_ids_buf: list[int] = []
     paper_texts_buf: list[str] = []
@@ -242,7 +229,7 @@ def process_tar_files(
 
     def flush_batch(tar: str, members: int) -> None:
         nonlocal paper_index, chunk_index, papers_added_total, chunks_added_total
-        if not paper_ids_buf:
+        if not (paper_ids_buf or chunk_ids_buf):
             conn.commit()
             publication.checkpoint_tar(tar, members)
             return
@@ -269,7 +256,7 @@ def process_tar_files(
                 progress_label=f"Embedding papers (batch of {len(texts)})",
                 batch_size=paper_embed_bs,
                 progress_done_summary=False,
-            )
+            ) if pids else None
             xc = chunk_embedder.encode(
                 passages,
                 progress_label=f"Embedding chunks (batch of {len(passages)})",
@@ -282,7 +269,7 @@ def process_tar_files(
 
             def stage_segments(paper_dir, chunk_dir):
                 return (
-                    paper_seg_writer.stage(paper_dir, doc_ids=doc_ids, vecs=xp),
+                    paper_seg_writer.stage(paper_dir, doc_ids=doc_ids, vecs=xp) if pids else None,
                     chunk_seg_writer.stage(chunk_dir, paper_doc_ids=parents, ords=ords, vecs=xc),
                 )
 
@@ -337,7 +324,7 @@ def process_tar_files(
         replaced_papers.clear()
         replaced_chunks.clear()
 
-    for tpath in tar_paths:
+    def process_tar(tpath: Path) -> None:
         # Number of *persisted* members previously processed for this tar shard
         start_persisted = int(ckpt_stream.get(str(tpath), 0))
         processed_count = start_persisted  # increments after each successfully handled member
@@ -524,9 +511,19 @@ def process_tar_files(
                     ta_ab = (ta + " " + ab).strip() or (
                         meta["paragraphs"][0][:800] if meta["paragraphs"] else "untitled"
                     )
-                    paper_ids_buf.append(pid)
-                    paper_texts_buf.append(ta_ab)
-                    paper_doc_ids_buf.append(canon_doc_id)
+                    # Rebuilds keep the first canonical paper embedding, including
+                    # when an alias arrives after its original batch was published.
+                    # Updates still embed revised text received under a new path.
+                    reuse_embedding = False
+                    if existing_row and not seen_this_path:
+                        reuse_embedding = rebuild or cur.execute(
+                            "SELECT text FROM chunks WHERE paper_id=? AND ord=-1 ORDER BY id LIMIT 1",
+                            (pid,),
+                        ).fetchone() == (ta_ab,)
+                    if not reuse_embedding:
+                        paper_ids_buf.append(pid)
+                        paper_texts_buf.append(ta_ab)
+                        paper_doc_ids_buf.append(canon_doc_id)
 
                     body = pack_body(meta, chunk_target_chars, chunk_min_chars, chunk_overlap)
                     proposed_chunks = [(-1, ta_ab, None)] if ta_ab else []
@@ -600,6 +597,30 @@ def process_tar_files(
                 flush_batch(str(tpath), processed_count)
         _render(force=True)
         _progress_newline(sys.stderr)
+
+    # Different shards can run in parallel. Two starts of the same shard must
+    # serialize recovery, scanning, and publication against the same checkpoint.
+    owner_lock = (
+        FileLock(sqlite_dir / f"producer_{ckpt_shard_id}.lock") if embed_producer else nullcontext()
+    )
+    with owner_lock:
+        publication = BatchPublication(
+            conn,
+            ckpt_path,
+            ckpt_lock,
+            ckpt_shard_id,
+            paper_seg_writer.outdir if embed_producer else paper_index_path.parent,
+            chunk_seg_writer.outdir if embed_producer else chunk_index_path.parent,
+        )
+        if embed_producer or faiss_writer:
+            with FileLock(faiss_lock) if faiss_writer else nullcontext():
+                if publication.recover(initialize=True) and faiss_writer:
+                    paper_index = faiss_load(paper_index_path)
+                    chunk_index = faiss_load(chunk_index_path)
+        ckpt_stream = publication.checkpoint.setdefault("build_stream", {})
+
+        for tpath in tar_paths:
+            process_tar(tpath)
 
     # Return indices and counts (indices may have been wrapped)
     return paper_index, chunk_index, papers_added_total, chunks_added_total

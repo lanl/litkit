@@ -570,7 +570,7 @@ def test_rebuild_without_yes_refuses_noninteractively(isolated_env, corpus_dir):
     assert "Refusing to proceed non-interactively" in proc.stderr
 
 
-@pytest.mark.parametrize("interruption", ["before-commit", "after-commit"])
+@pytest.mark.parametrize("interruption", ["before-commit", "before-publish", "after-commit"])
 def test_two_producers_resume_after_process_exit(
     isolated_env, corpus_dir, monkeypatch, interruption
 ):
@@ -608,6 +608,8 @@ if point == "before-commit":
 else:
     replace = Path.replace
     def stop_after_rename(self, target):
+        if point == "before-publish" and self.name.startswith("paper_seg_"):
+            os._exit(86)
         result = replace(self, target)
         if self.name.startswith("paper_seg_"):
             os._exit(86)
@@ -629,6 +631,21 @@ runpy.run_path(runner, run_name="__main__")
     assert load_checkpoint(checkpoint, 0) == {}
     assert not (seg_dir / "producer_0.done").exists()
 
+    if interruption == "before-publish":
+        blocked = litkit(
+            ws,
+            "--build-only",
+            "--faiss-writer",
+            "--rebuild",
+            "--num-shards",
+            "2",
+            "--tar-dir",
+            str(corpus_dir),
+            *FLAT,
+        )
+        assert blocked.returncode != 0
+        assert "committed batch awaiting publication" in blocked.stderr
+
     _ok(litkit(ws, *args, "--shard-id", "1"))
     _ok(litkit(ws, *args, "--shard-id", "0"))
     assert not list(seg_dir.glob(".litkit-batch-*"))
@@ -640,3 +657,24 @@ runpy.run_path(runner, run_name="__main__")
             assert len(ids) == expected
             index = faiss_load(ws / "indices" / f"{table}.faiss")
             assert sorted(faiss.vector_to_array(index.id_map)) == ids
+
+
+@pytest.mark.parametrize("paper_index", ["flat", "hnsw"])
+def test_rebuild_keeps_one_vector_for_a_paper_alias_across_tars(
+    isolated_env, tiny_corpus, paper_index
+):
+    _ok(
+        litkit(
+            isolated_env,
+            "--build-only",
+            "--faiss-writer",
+            "--rebuild",
+            "--tar-dir",
+            str(tiny_corpus),
+            *_index_args(paper_index),
+        )
+    )
+    with _db(isolated_env) as conn:
+        ids = [row[0] for row in conn.execute("SELECT id FROM papers ORDER BY id")]
+    index = faiss_load(isolated_env / "indices" / "papers.faiss")
+    assert sorted(faiss.vector_to_array(index.id_map)) == ids

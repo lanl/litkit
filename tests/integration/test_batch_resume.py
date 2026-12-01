@@ -1,6 +1,8 @@
 """Interrupted tar batches, from SQLite savepoints to the consumer's FAISS IDs."""
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from contextlib import closing
 from functools import partial
 from pathlib import Path
@@ -195,6 +197,55 @@ def test_resume_finishes_committed_publication(tmp_path, archive, monkeypatch, p
     else:
         for path, n in [(build.paper_path, 3), (build.chunk_path, 6)]:
             assert sorted(faiss.vector_to_array(faiss_load(path).id_map)) == list(range(1, n + 1))
+
+
+def test_two_starts_of_the_same_shard_serialize_publication(tmp_path, archive, monkeypatch):
+    build = Build(tmp_path / "producer", archive)
+    staged = Event()
+    second_attempt = Event()
+    write = SegmentWriter.stage
+
+    def wait_for_second_start(writer, *args, **kwargs):
+        path = write(writer, *args, **kwargs)
+        staged.set()
+        assert second_attempt.wait(10), "second producer did not reach the shard lock"
+        return path
+
+    class SecondLock(FileLock):
+        def __enter__(self):
+            if self.path.name == "producer_0.lock":
+                second_attempt.set()
+            return super().__enter__()
+
+    monkeypatch.setattr(SegmentWriter, "stage", wait_for_second_start)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(build.run)
+        assert staged.wait(10), "first producer did not stage its batch"
+        second = workers.submit(build.run, FileLock=SecondLock)
+        assert first.result(timeout=15)[2:] == (3, 6)
+        assert second.result(timeout=15)[2:] == (0, 0)
+    assert [len(ids) for ids, _ in build.consume()] == [3, 6]
+
+
+def test_new_workspace_cannot_discard_another_producers_committed_segments(
+    tmp_path, archive, monkeypatch
+):
+    first = Build(tmp_path / "first", archive)
+    second = Build(tmp_path / "second", archive)
+    second.segments = first.segments
+    with monkeypatch.context() as fault:
+
+        def fail_rename(*args):
+            raise InjectedFailure
+
+        fault.setattr(Path, "replace", fail_rename)
+        with pytest.raises(InjectedFailure):
+            first.run()
+
+    # A fresh database for the same shard can share --embed-outdir.
+    second.run(tar_paths=[])
+    assert first.run()[2:] == (1, 2)
+    assert [len(ids) for ids, _ in first.consume()] == [3, 6]
 
 
 @pytest.mark.parametrize("strict", [True, False])
