@@ -39,6 +39,7 @@ _VOWELS = frozenset("AEIOU")
 _TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*")
 _EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[^\W_])[‒–](?=[^\W_])")
 _SUPERSCRIPT_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
+_RAISED_DIGITS_RE = re.compile(rf"[{_SUPERSCRIPT_DIGITS}]+")
 _NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
 _ELEMENT_RE = re.compile(r"[A-Z][a-z]?")
 _FORMULA_RE = re.compile(r"(?:[A-Z][a-z]?\d*)+")
@@ -278,6 +279,17 @@ def _extract_query_terms(normalized: str) -> Iterator[tuple[str, bool]]:
             yield term, is_acronym
 
 
+class _AcronymAlternative(str):
+    """A normalized bare acronym and the numbered forms it can stand in for."""
+
+    labels: tuple[str, ...]
+
+    def __new__(cls, acronym: str, labels: tuple[str, ...] = ()):
+        value = super().__new__(cls, acronym)
+        value.labels = labels
+        return value
+
+
 def query_terms(s: str) -> list[str]:
     """Extract meaningful query terms from a string.
 
@@ -298,12 +310,23 @@ def query_terms(s: str) -> list[str]:
         Unique query terms in original order, followed by alternate readings of
         ambiguous superscripts
     """
-    terms = (
-        normalize_for_search_py(term)
-        for spelling in _query_spellings(s)
-        for term, _ in _extract_query_terms(spelling)
+    terms = []
+    labels_by_acronym: dict[str, list[str]] = {}
+    for spelling in _query_spellings(s):
+        for term, _ in _extract_query_terms(spelling):
+            normalized = normalize_for_search_py(term)
+            terms.append(normalized)
+            if marked := _RAISED_ACRONYM_RE.fullmatch(term):
+                labels_by_acronym.setdefault(marked[2].lower(), []).append(normalized)
+    unique = list(dict.fromkeys(terms))
+    # Every reader gets normalized strings for both interpretations. The SQL
+    # backend also knows which bare acronyms were added solely as alternatives.
+    unique.extend(
+        _AcronymAlternative(acronym, tuple(labels))
+        for acronym, labels in labels_by_acronym.items()
+        if acronym not in terms
     )
-    return list(dict.fromkeys(terms))
+    return unique
 
 
 def escape_like(s: str, esc: str = "\\") -> str:

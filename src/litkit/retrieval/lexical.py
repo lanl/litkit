@@ -27,8 +27,10 @@ from typing import TYPE_CHECKING, Protocol
 from litkit.db.normalization import register_search_normalizer
 from litkit.retrieval.helpers import (
     _ACRONYM_MAX_LEN,
+    _AcronymAlternative,
     _MEASUREMENT_RE,
     _RAISED_ACRONYM_RE,
+    _RAISED_DIGITS_RE,
     _cited_reading,
     _extract_query_terms,
     _has_digit_or_joiner,
@@ -63,6 +65,12 @@ def _word_match(text: object, term: object) -> int:
     boundary = _word_boundary_re(term)
     if boundary.search(normalized):
         return 1
+    if term[0:1].isdecimal() and not text.isascii():
+        # A raised mass starts a labelled group even inside another formula,
+        # as in CH₃¹³COOH. A longer ASCII specimen ID has no such boundary.
+        labelled = _RAISED_DIGITS_RE.sub(r" \g<0>", text)
+        if labelled != text and boundary.search(normalize_for_search_py(labelled)):
+            return 1
     if not text.isascii() and (raised := _superscript_pattern(text)):
         cited = normalize_for_search_py(_cited_reading(text, raised))
         return int(boundary.search(cited) is not None)
@@ -294,11 +302,20 @@ class SqliteLexicalBackend:
         params: dict[str, str | int] = {"limit": config.limit}
         choices = []
         specs = []
+        alternatives = {
+            label: str(term)
+            for term in terms if isinstance(term, _AcronymAlternative)
+            for label in term.labels if label in terms
+        }
         for i, term in enumerate(terms):
+            if isinstance(term, _AcronymAlternative) and term in alternatives.values():
+                continue
             normalized = normalize_for_search_py(term)
             parameter = f"term{i}"
             argument = f":{parameter}"
-            if marked := _RAISED_ACRONYM_RE.fullmatch(term):
+            marked = _RAISED_ACRONYM_RE.fullmatch(term)
+            fallback = marked[2].lower() if marked else alternatives.get(normalized)
+            if fallback is not None:
                 # A mass on a short acronym may be a table note. Resolve that
                 # term once in the same scope and snapshot as the ranked hits.
                 name, value = "litkit_word_match", normalized
@@ -307,7 +324,7 @@ class SqliteLexicalBackend:
                     f"CASE WHEN EXISTS (SELECT 1 {source} WHERE {exact} {scope_clause}) "
                     f"THEN {argument} ELSE :plain{i} END AS {parameter}"
                 )
-                params[f"plain{i}"] = marked[2].lower()
+                params[f"plain{i}"] = fallback
                 argument = f"chosen.{parameter}"
             else:
                 name, value = _match_spec(normalized)

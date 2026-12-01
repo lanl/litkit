@@ -643,6 +643,36 @@ def test_ambiguous_acronyms_resolve_independently_in_one_question(lexical_db):
     ).chunk_ids == [20, 21]
 
 
+@pytest.mark.parametrize("limit", [1, 8])
+def test_labelled_group_inside_a_molecule_wins_over_plain_acronym(lexical_db, limit):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,?,0,?)",
+        [(20, 1, "A COOH molecule."), (21, 2, "We measured CH₃¹³COOH.")],
+    )
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    config = LexicalConfig(limit=limit)
+    for spelling in ("¹³COOH", "13COOH"):
+        for terms in (find_rare_terms(spelling, config), query_terms(spelling)):
+            assert backend.search(terms, None, config).chunk_ids == [21]
+            assert backend.search(terms, {2}, config).chunk_ids == [21]
+
+
+def test_public_query_terms_expose_normalized_acronym_readings(lexical_db):
+    lexical_db.execute("INSERT INTO chunks(id,paper_id,ord,text) VALUES (20,1,20,'HSV testing.')")
+    terms = query_terms("How was ²HSV detected?")
+    assert "2hsv" in terms and "hsv" in terms
+    assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
+        list(terms), None, LexicalConfig()
+    ).chunk_ids == [20]
+    lexical_db.execute("INSERT INTO chunks(id,paper_id,ord,text) VALUES (21,2,21,'The 2HSV code.')")
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    assert backend.search(terms, None, LexicalConfig()).chunk_ids == [21]
+    assert backend.search(["hsv"], None, LexicalConfig()).chunk_ids == [20]
+    assert backend.search(
+        query_terms("Compare ²HSV and HSV."), None, LexicalConfig()
+    ).chunk_ids == [20, 21]
+
+
 @pytest.mark.parametrize(("formatted", "plain"), [("¹³CD₄", "13CD4"), ("¹⁸F-FDG", "18F-FDG")])
 def test_isotope_specificity_for_a_formula_or_named_tracer(lexical_db, formatted, plain):
     unlabelled = plain.lstrip("0123456789")
