@@ -1065,9 +1065,11 @@ def build_or_update_indices(args):
     """
     if args.embed_producer:
         get_runtime()
+        from litkit.db.sharding import producer_shard_lock
+
         # Acquire ownership before opening the shard. A consumer holding this
         # lock may commit the merge and unlink the previous database.
-        with FileLock(SQLITE_DIR / f"producer_{args.shard_id}.lock"):
+        with producer_shard_lock(SQLITE_DIR, args.shard_id, FileLock):
             return _build_or_update_indices(args)
     return _build_or_update_indices(args)
 

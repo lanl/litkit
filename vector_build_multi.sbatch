@@ -305,11 +305,13 @@ EOF
                     # Publish into the shared workspace under the same shard lock as the
                     # consumer. The local lock inode stays local. The done marker travels last.
                     (
+                        flock -x 8
                         flock -x 9
-                        /usr/bin/rsync -a --delay-updates --exclude="producer_*.lock" "${PRODUCER_LOCAL_STAGE_HOST}/sqlite/" "${LITKIT_WORKSPACE}/sqlite/"
+                        flock -u 8
+                        /usr/bin/rsync -a --delay-updates --exclude="producer-admission.lock" --exclude="producer_*.lock" "${PRODUCER_LOCAL_STAGE_HOST}/sqlite/" "${LITKIT_WORKSPACE}/sqlite/"
                         /usr/bin/rsync -a --delay-updates --exclude="producer_*.done" "${PRODUCER_LOCAL_STAGE_HOST}/emb_segments/" "${LITKIT_WORKSPACE}/emb_segments/"
                         /usr/bin/rsync -a "${PRODUCER_LOCAL_STAGE_HOST}/emb_segments/producer_${PRODUCER_NODE_ID}.done" "${LITKIT_WORKSPACE}/emb_segments/"
-                    ) 9>>"${LITKIT_WORKSPACE}/sqlite/producer_${PRODUCER_NODE_ID}.lock"
+                    ) 8>>"${LITKIT_WORKSPACE}/sqlite/producer-admission.lock" 9>>"${LITKIT_WORKSPACE}/sqlite/producer_${PRODUCER_NODE_ID}.lock"
                     echo "[Producer ${PRODUCER_NODE_ID}] [staging] Cleanup local staging dir"
                     rm -rf "${PRODUCER_LOCAL_STAGE_HOST}"
                 else

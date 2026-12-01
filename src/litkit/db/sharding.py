@@ -10,6 +10,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from litkit.concurrent.locking import FileLock
+from litkit.db.connection import commit_transaction, rollback_transaction
 from litkit.db.publication import unpublished_shards
 from litkit.db.schema import citation_columns, ensure_paper_embedding_column, paper_embedding_column
 
@@ -88,27 +89,31 @@ def merge_shard_databases(
 
 
 @contextmanager
+def producer_shard_lock(sqlite_dir, shard_id, lock_factory=FileLock):
+    """Register the shard under the admission lock before opening its database."""
+    with ExitStack() as owner:
+        with lock_factory(sqlite_dir / "producer-admission.lock"):
+            owner.enter_context(lock_factory(sqlite_dir / f"producer_{shard_id}.lock"))
+        yield
+
+
+@contextmanager
 def merged_shard_databases(
     main_conn: sqlite3.Connection,
     delete_after_merge: bool = True,
     *,
-    expected_shards: int = 0,
     lock_factory=FileLock,
 ):
     """Hold producer ownership through the merge and the caller's segment ingestion."""
     db_path = main_conn.execute("PRAGMA database_list").fetchone()[2]
     sqlite_dir = Path(db_path).parent if db_path else Path(".")
-    candidates = set(list_shard_dbs(sqlite_dir))
-    candidates.update(shard_db_path(sqlite_dir, i) for i in range(expected_shards))
-    lock_paths = set()
-    for shard in candidates:
-        suffix = shard.stem.removeprefix("litkit_shard_")
-        shard_id = int(suffix) if suffix.isdecimal() else suffix
-        lock_paths.add(sqlite_dir / f"producer_{shard_id}.lock")
-    with ExitStack() as locks:
-        for path in sorted(lock_paths):
-            locks.enter_context(lock_factory(path))
-        shards = sorted(shard for shard in candidates if shard.is_file())
+    with lock_factory(sqlite_dir / "producer-admission.lock"):
+        # New producers cannot enter. Wait for each previously admitted
+        # producer before discovering the databases, one descriptor at a time.
+        for path in sqlite_dir.glob("producer_*.lock"):
+            with lock_factory(path):
+                pass
+        shards = list_shard_dbs(sqlite_dir)
         pending = unpublished_shards(shards)
         if pending:
             names = ", ".join(shard.name for shard in pending)
@@ -243,9 +248,9 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge):
                 )
                 
                 # Commit this shard before detaching or deleting its only copy.
-                main_conn.commit()
+                commit_transaction(main_conn)
             except BaseException:
-                main_conn.rollback()
+                rollback_transaction(main_conn)
                 raise
             finally:
                 main_cur.execute(f"DETACH DATABASE {shard_alias}")

@@ -238,24 +238,32 @@ def test_merge_failure_preserves_source_shard_and_rolls_back_its_rows(tmp_path):
     assert path.is_file()
 
 
-def test_merge_accepts_padded_and_unpadded_paths_for_the_same_producer(tmp_path):
+def test_merge_drains_producers_one_at_a_time_and_accepts_unpadded_shards(tmp_path):
     from contextlib import closing, contextmanager
     from litkit.concurrent.locking import FileLock
-    from litkit.db.sharding import merged_shard_databases
+    from litkit.db.sharding import merged_shard_databases, producer_shard_lock
 
-    for name in ("litkit_shard_0.sqlite3", "litkit_shard_00.sqlite3"):
-        with closing(init_db(tmp_path / name)) as shard, shard:
-            shard.execute("INSERT INTO papers(doc_id) VALUES (?)", (name,))
-    acquired = []
+    names = ["litkit_shard_0.sqlite3", *(f"litkit_shard_{i:02}.sqlite3" for i in range(12))]
+    for name in names:
+        shard_id = int(name.removeprefix("litkit_shard_").split(".")[0])
+        with producer_shard_lock(tmp_path, shard_id):
+            with closing(init_db(tmp_path / name)) as shard, shard:
+                shard.execute("INSERT INTO papers(doc_id) VALUES (?)", (name,))
+    acquired = set()
+    held = set()
 
     @contextmanager
-    def lock_once(path):
-        assert path not in acquired, "a second flock on the same path would deadlock"
-        acquired.append(path)
+    def track_descriptors(path):
+        assert path not in held, "a second flock on the same path would deadlock"
+        held.add(path)
+        acquired.add(path.name)
+        assert len(held) <= 2
         with FileLock(path):
             yield
+        held.remove(path)
 
     with closing(init_db(tmp_path / "main.sqlite3")) as main:
-        with merged_shard_databases(main, expected_shards=1, lock_factory=lock_once) as stats:
-            assert stats["papers"] == stats["shards"] == 2
-    assert acquired == [tmp_path / "producer_0.lock"]
+        with merged_shard_databases(main, lock_factory=track_descriptors) as stats:
+            assert stats["papers"] == stats["shards"] == len(names)
+            assert held == {tmp_path / "producer-admission.lock"}
+    assert acquired == {"producer-admission.lock", *(f"producer_{i}.lock" for i in range(12))}

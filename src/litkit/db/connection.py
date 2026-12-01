@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -31,6 +32,31 @@ def _get_busy_timeout() -> int:
     assignment in main() is honored.
     """
     return int(os.environ.get("LITKIT_SQLITE_BUSY_TIMEOUT_MS", str(DEFAULT_BUSY_TIMEOUT_MS)))
+
+
+def commit_transaction(conn: sqlite3.Connection) -> None:
+    """Finish an explicit BEGIN even if Python's commit() is disabled by autocommit."""
+    if conn.autocommit is True and conn.in_transaction:
+        conn.execute("COMMIT")
+    else:
+        conn.commit()
+
+
+def rollback_transaction(conn: sqlite3.Connection) -> None:
+    if conn.autocommit is True and conn.in_transaction:
+        conn.execute("ROLLBACK")
+    else:
+        conn.rollback()
+
+
+@contextmanager
+def batch_transaction(conn: sqlite3.Connection):
+    try:
+        yield
+        commit_transaction(conn)
+    except BaseException:
+        rollback_transaction(conn)
+        raise
 
 
 # ---------------------------------------------------------------------------

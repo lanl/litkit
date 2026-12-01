@@ -1,5 +1,6 @@
 """Interrupted tar batches, from SQLite savepoints to the consumer's FAISS IDs."""
 
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -134,7 +135,8 @@ class InjectedFailure(Exception):
     pass
 
 
-def test_ingest_and_merge_through_existing_pre_embedding_text_connections(tmp_path):
+@pytest.mark.parametrize("autocommit", [sqlite3.LEGACY_TRANSACTION_CONTROL, False, True])
+def test_ingest_and_merge_through_existing_pre_embedding_text_connections(tmp_path, autocommit):
     archive = tmp_path / "revisions.tar"
     write_tar(archive, {
         "original.xml": jats(pmcid="PMC42", title="Original"),
@@ -146,12 +148,59 @@ def test_ingest_and_merge_through_existing_pre_embedding_text_connections(tmp_pa
         with closing(init_db(path)) as conn:
             conn.execute("ALTER TABLE papers DROP COLUMN embedding_text")
     with closing(connect_db(build.db)) as producer:
+        producer.autocommit = autocommit
         assert build.run(conn=producer)[2:] == (1, 2)
         assert producer.execute("SELECT embedding_text FROM papers").fetchall() == [("Revised",)]
     with closing(connect_db(main_db)) as main:
+        main.autocommit = autocommit
         stats = merge_shard_databases(main)
         assert stats["papers"] == 1
         assert main.execute("SELECT embedding_text FROM papers").fetchall() == [("Revised",)]
+    with closing(connect_db(main_db)) as reopened:
+        assert reopened.execute("SELECT embedding_text FROM papers").fetchall() == [("Revised",)]
+
+
+@pytest.mark.parametrize("process_exit", [False, True])
+def test_caller_transaction_rollback_reclaims_staged_files(tmp_path, archive, process_exit):
+    build = Build(tmp_path / "producer", archive)
+    # Exit after writing the paper segment while SQLite still holds the
+    # caller's transaction. On restart the reservation row itself is gone.
+    script = """
+import os, sys
+from pathlib import Path
+from unittest.mock import patch
+from test_batch_resume import Build
+from litkit.db import init_db
+from litkit.segments import ChunkSegmentWriter
+root, tar, failure = sys.argv[1:]
+build = Build(Path(root), Path(tar))
+conn = init_db(build.db)
+conn.execute("INSERT INTO papers(title) VALUES ('caller')")
+def interrupt(*args, **kwargs):
+    if failure == "exit":
+        os._exit(86)
+    raise OSError("disk full")
+with patch.object(ChunkSegmentWriter, "stage", interrupt):
+    try:
+        build.run(conn=conn)
+    except OSError as error:
+        assert str(error) == "disk full"
+        sys.exit(87)
+"""
+    test_paths = [Path(__file__).parent, Path(__file__).parents[1]]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, test_paths)))
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(build.root), str(archive), "exit" if process_exit else "raise"],
+        env=env, timeout=30,
+    )
+    assert proc.returncode == (86 if process_exit else 87)
+    assert build.rows() == (0, 0, 0)
+    assert build.progress() == 0
+    assert bool(list(build.segments.glob(".litkit-batch-*"))) == process_exit
+    assert build.run()[2:] == (3, 6)
+    assert not list(build.segments.glob(".litkit-batch-*"))
+    assert "batch_reservation" not in load_checkpoint(build.checkpoint, build.shard)
+    assert [len(ids) for ids, _ in build.consume()] == [3, 6]
 
 
 @pytest.mark.parametrize("paper_batch,chunk_batch", [(2, 100), (100, 4)])

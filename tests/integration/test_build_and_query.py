@@ -732,7 +732,7 @@ if role == "consumer":
 else:
     class ContendingLock(cli.FileLock):
         def __enter__(self):
-            if self.path.name == "producer_0.lock":
+            if self.path.name == "producer-admission.lock":
                 (root / "contending").touch()
             return super().__enter__()
     cli.FileLock = ContendingLock

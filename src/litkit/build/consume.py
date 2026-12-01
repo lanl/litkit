@@ -96,7 +96,7 @@ def run_consume_only_mode(
     eprint("[consumer] All producers have completed")
     
     eprint("[consumer] Merging shard databases...")
-    with merged_shard_databases(conn, expected_shards=num_shards, lock_factory=FileLock) as merge_stats:
+    with merged_shard_databases(conn, lock_factory=FileLock) as merge_stats:
         if merge_stats["shards"] > 0:
             eprint(
                 f"[consumer] Merged {merge_stats['shards']} shard DB(s): "

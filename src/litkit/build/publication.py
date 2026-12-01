@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from litkit.build.helpers import maybe_fsync_dir
+from litkit.db.connection import batch_transaction, commit_transaction, rollback_transaction
 from litkit.db.publication import PublicationRecord, read_publication
 from litkit.segments.checkpoint import load_checkpoint, save_checkpoint
 from litkit.segments.writer import finalized_name
@@ -35,6 +36,10 @@ class BatchPublication:
 
     def checkpoint_tar(self, tar: str, members: int) -> None:
         self.checkpoint.setdefault("build_stream", {})[tar] = members
+        self.checkpoint.pop("batch_reservation", None)
+        self._save_checkpoint()
+
+    def _save_checkpoint(self) -> None:
         save_checkpoint(self.checkpoint, self.ckpt_path, self.ckpt_lock, shard_id=self.shard_id)
 
     def _database(self) -> str:
@@ -72,23 +77,32 @@ class BatchPublication:
             "tar TEXT, members INTEGER, paper TEXT, chunk TEXT)"
         )
         token = uuid4().hex
+        owner = (token, self._database(), *(str(root.resolve()) for root in self.outputs))
+        if in_transaction:
+            # A rollback also erases the reservation inside a caller's existing
+            # transaction. Record ownership without advancing the member count.
+            self.checkpoint["batch_reservation"] = owner
+            self._save_checkpoint()
         self.conn.execute(
             "INSERT INTO ingest_publication(singleton, token, source_db, paper_root, chunk_root) "
             "VALUES (1, ?, ?, ?, ?)",
-            (token, self._database(), *(str(root.resolve()) for root in self.outputs)),
+            owner,
         )
         if not in_transaction:
-            self.conn.commit()
+            commit_transaction(self.conn)
         self.token = token
 
     def _retire(self):
         self.conn.execute("DELETE FROM ingest_publication WHERE singleton=1")
-        self.conn.commit()
+        commit_transaction(self.conn)
         self.token = None
 
     def discard_uncommitted(self) -> None:
         """Drop a reservation after an empty batch or after SQLite rolled back the articles."""
-        record = read_publication(self.conn)
+        journal = read_publication(self.conn)
+        record = journal
+        if record is None and "batch_reservation" in self.checkpoint:
+            record = PublicationRecord(*self.checkpoint["batch_reservation"], None, None, None, None)
         if record is None:
             self.token = None
             return
@@ -100,7 +114,13 @@ class BatchPublication:
             for directory in set(self._directories(record.token)):
                 if directory.exists():
                     shutil.rmtree(directory)
-        self._retire()
+        if "batch_reservation" in self.checkpoint:
+            del self.checkpoint["batch_reservation"]
+            self._save_checkpoint()
+        if journal is not None:
+            self._retire()
+        else:
+            self.token = None
 
     def publish(
         self,
@@ -125,9 +145,9 @@ class BatchPublication:
                 "UPDATE ingest_publication SET tar=?, members=?, paper=?, chunk=? WHERE token=?",
                 (*record, self.token),
             )
-            self.conn.commit()
+            commit_transaction(self.conn)
         except BaseException:
-            self.conn.rollback()
+            rollback_transaction(self.conn)
             # A signal can arrive after SQLite made the commit durable.
             row = read_publication(self.conn)
             if row is None or row.tar is None:
@@ -158,7 +178,7 @@ class BatchPublication:
         self.checkpoint_tar(tar, members)
         # Keep the token across cleanup. An interrupted rmdir can then be
         # retried without re-publishing or requiring both directories to exist.
-        with self.conn:
+        with batch_transaction(self.conn):
             self.conn.execute("UPDATE ingest_publication SET tar=NULL WHERE singleton=1")
         for directory in set(directories):
             directory.rmdir()
@@ -168,6 +188,8 @@ class BatchPublication:
         """Finish a committed batch or discard its rolled-back staging files."""
         record = read_publication(self.conn)
         if record is None:
+            if "batch_reservation" in self.checkpoint:
+                self.discard_uncommitted()
             return False
         if record.tar is None:
             self.discard_uncommitted()

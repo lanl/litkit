@@ -46,7 +46,9 @@ from litkit.db import (
     flush_pending_marks as db_flush_pending_marks,
 )
 from litkit.build.publication import BatchPublication
+from litkit.db.connection import batch_transaction, commit_transaction
 from litkit.db.schema import ensure_paper_embedding_column
+from litkit.db.sharding import producer_shard_lock
 from litkit.build.helpers import (
     pack_body,
     dedupe_papers_with_doc_ids,
@@ -235,7 +237,7 @@ def process_tar_files(
         if not (paper_ids_buf or chunk_ids_buf):
             if publication.token is not None:
                 publication.discard_uncommitted()
-            conn.commit()
+            commit_transaction(conn)
             publication.checkpoint_tar(tar, members)
             return
 
@@ -312,7 +314,7 @@ def process_tar_files(
             with FileLock(db_lock), FileLock(faiss_lock):
                 publication.publish(tar, members, stage_indexes)
         else:
-            conn.commit()
+            commit_transaction(conn)
             publication.checkpoint_tar(tar, members)
         papers_added_total += papers_added
         chunks_added_total += chunks_added
@@ -412,7 +414,7 @@ def process_tar_files(
         skipped = 0
 
         # Use iter_tar_articles for parallel XML parsing (--parse-workers)
-        with conn:
+        with batch_transaction(conn):
             for m, meta in iter_tar_articles(tpath, parse_workers=parse_workers):
                 if skipped < start_persisted:
                     skipped += 1
@@ -618,7 +620,7 @@ def process_tar_files(
     # Different shards can run in parallel. Two starts of the same shard must
     # serialize recovery, scanning, and publication against the same checkpoint.
     owner_lock = (
-        FileLock(sqlite_dir / f"producer_{ckpt_shard_id}.lock")
+        producer_shard_lock(sqlite_dir, ckpt_shard_id, FileLock)
         if embed_producer and not _producer_locked else nullcontext()
     )
     with owner_lock:
