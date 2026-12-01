@@ -3,11 +3,15 @@ lexical search, ANN/lexical merging, the per-paper cap and nprobe selection."""
 
 import sqlite3
 
+import faiss
+import numpy as np
 import pytest
 
-from litkit.db import connect_db, init_db, load_temp_candidates
+from litkit.db import chunk_ids_to_paper_ids, connect_db, init_db, load_temp_candidates
 from litkit.frontload.cap import cap_chunks_per_paper
+from litkit.index import flat_ip_index
 from litkit.index.search import pick_nprobe
+from litkit.retrieval import search_chunks_constrained
 from litkit.retrieval.helpers import (
     escape_like,
     normalize_for_search_py,
@@ -40,9 +44,53 @@ def test_query_terms_keeps_short_hyphen_and_underscore_terms():
 def test_query_terms_keeps_uppercase_acronyms():
     assert query_terms("Does HIV bind CD4 via EGFR?") == ["hiv", "cd4", "egfr"]
     # Uppercase stopwords are still filtered; title/lowercase short words are dropped;
-    # uppercase acronyms are lowercased and deduplicated.
+    # uppercase acronyms are lowercased and deduplicated regardless of order.
     assert query_terms("HOW DOES HIV AND EGFR act in the body?") == ["hiv", "egfr"]
     assert query_terms("Can hiv and HIV bind RNA or rna?") == ["hiv", "rna"]
+    assert query_terms("HIV and hiv; METHYLTRANSFERASE and methyltransferase") == [
+        "hiv",
+        "methyltransferase",
+    ]
+    # ALL (acute lymphoblastic leukemia) is an acronym, not a stopword.
+    assert query_terms("ALL") == ["all"]
+    # Plural acronyms keep their 3-4 letter stem, so they also match singular forms.
+    assert query_terms("Do TLRs, RCTs and GPCRs agree?") == ["tlr", "rct", "gpcr", "agree"]
+    assert query_terms("HIV and HIVs") == ["hiv"]
+
+
+def test_query_terms_handles_edge_cases_and_unicode():
+    assert query_terms("") == []
+    assert query_terms("   ") == []
+    assert query_terms("HOW DOES THE") == []
+    # Mixed-case 3-4 letter terms are not treated as all-uppercase acronyms.
+    assert query_terms("Does mRNA or IgG bind Hiv?") == []
+    # All-caps prose does not turn ordinary 3-4 letter words into acronyms.
+    assert query_terms("HOW DOES HIV AND EGFR ACT IN THE BODY?") == []
+    assert query_terms("WHAT IS THE ROLE OF RNA IN CELL SIGNALING?") == ["signaling"]
+    # Punctuation-only sequences are ignored; trailing hyphens before non-ASCII are dropped.
+    assert query_terms("--- ___ TNF-α") == ["tnf"]
+    # Em dashes and spaced en dashes separate words; non-spaced en dashes join compounds.
+    assert query_terms("What causes fibrosis\u2014specifically methyltransferase?") == [
+        "causes",
+        "fibrosis",
+        "specifically",
+        "methyltransferase",
+    ]
+    assert query_terms("HIV\u2014a retrovirus") == ["hiv", "retrovirus"]
+    assert query_terms("Michaelis\u2013Menten and cells \u2013 specifically") == [
+        "michaelis-menten",
+        "cells",
+        "specifically",
+    ]
+    # SQLite-supported hyphens and subscripts normalize; superscripts (no NFKC in SQL) do not.
+    assert query_terms("Is IL\u20116 and IC\u2085\u2080 of CO\u2082 raised?") == [
+        "il-6",
+        "ic50",
+        "co2",
+        "raised",
+    ]
+    assert query_terms("concentration 10\u207b\u00b3 M") == ["concentration"]
+    assert query_terms("Ca\u00b2\u207a signaling") == ["signaling"]
 
 
 def test_find_rare_terms_prefers_digits_and_hyphens():
@@ -53,8 +101,67 @@ def test_find_rare_terms_prefers_digits_and_hyphens():
     ]
 
 
+def test_find_rare_terms_keeps_uppercase_acronyms():
+    cfg = LexicalConfig()
+    # Tier 1 (digits/hyphens) precedes tier 2 (3-4 char acronyms) before max_terms.
+    assert find_rare_terms("Does HIV bind CD4 via EGFR?", cfg) == ["cd4", "hiv", "egfr"]
+    assert find_rare_terms("How does HIV infect cells?", cfg) == ["hiv"]
+    assert find_rare_terms("HOW DOES HIV AND EGFR act in the body?", cfg) == ["hiv", "egfr"]
+    # Acronyms do not push digit/hyphen terms past max_terms.
+    assert find_rare_terms(
+        "Do TNF, IFN, VEGF, EGFR, KRAS, BRAF, PTEN, MYC and IL-6 interact?", cfg
+    ) == ["il-6", "tnf", "ifn", "vegf", "egfr", "kras", "braf", "pten"]
+    # Acronyms do not suppress the long-term fallback when no tier-1 terms exist.
+    assert find_rare_terms("How does HIV integrase use methyltransferase activity?", cfg) == [
+        "integrase",
+        "methyltransferase",
+        "hiv",
+    ]
+    assert find_rare_terms("Does ACE inhibition reduce fibrosis?", cfg) == ["inhibition", "ace"]
+    # All-caps prose and headings do not turn ordinary 3-4 letter words into acronyms.
+    assert find_rare_terms("HOW DOES HIV AND EGFR ACT IN THE BODY?", cfg) == []
+    assert find_rare_terms("WHAT IS THE ROLE OF RNA IN CELL SIGNALING?", cfg) == ["signaling"]
+    assert find_rare_terms("WHAT IS THE ROLE OF TNF\u03b1 IN CELL SIGNALING?", cfg) == ["signaling"]
+    assert find_rare_terms("CAN HIV BIND EGFR?", cfg) == []
+    assert find_rare_terms("B CELL LYMPHOMA", cfg) == []
+    # All-caps keyword queries keep their acronyms: long acronyms are vowel-poor
+    # (NSCLC, VEGFR, CRISPR), so unlike LYMPHOMA they do not mark the text as prose.
+    assert find_rare_terms("EGFR NSCLC", cfg) == ["egfr"]
+    assert find_rare_terms("VEGFR HCC", cfg) == ["hcc"]
+    assert find_rare_terms("HIV CRISPR", cfg) == ["hiv"]
+    # A plural acronym's lowercase "s" does not make all-caps prose look mixed-case.
+    assert find_rare_terms("WHAT IS THE ROLE OF TLRs IN SEPSIS?", cfg) == []
+    assert find_rare_terms("Roles of PROTEIN KINASE in CANCER", cfg) == []
+    assert find_rare_terms("CANCER and cancer", cfg) == []
+    assert find_rare_terms("cancer and CANCER", cfg) == []
+    # Mixed-case queries starting with "A "/"I " or with 5+ char acronyms still keep acronyms.
+    assert find_rare_terms("A DNA/RNA assay", cfg) == ["dna", "rna"]
+    assert find_rare_terms("A JAK/STAT pathway", cfg) == ["jak", "stat"]
+    assert find_rare_terms("I study HIV and RNA", cfg) == ["hiv", "rna"]
+    assert find_rare_terms("CRISPR ELISA HIV assay", cfg) == ["hiv"]
+    # ALL (acute lymphoblastic leukemia) is searched like any other acronym.
+    assert find_rare_terms("What is the prognosis of pediatric ALL?", cfg) == [
+        "prognosis",
+        "pediatric",
+        "all",
+    ]
+    assert find_rare_terms("ALL vs AML outcomes", cfg) == ["all", "aml"]
+    # Plural acronyms in the question are searched by their stem.
+    assert find_rare_terms("Do TLRs sense RNA viruses?", cfg) == ["tlr", "rna"]
+    # Known limitation: a 3-4 letter word written in caps for emphasis in a mixed-case
+    # question cannot be told apart from an acronym, so it is searched (word-bounded).
+    assert find_rare_terms("What is the ROLE of HIV?", cfg) == ["role", "hiv"]
+    # Em dashes and superscripts do not create bogus rare terms that kill fallback.
+    assert find_rare_terms(
+        "What causes fibrosis\u2014specifically methyltransferase dysregulation?", cfg
+    ) == ["specifically", "methyltransferase", "dysregulation"]
+    assert find_rare_terms("HIV\u2014a retrovirus", cfg) == ["retrovirus", "hiv"]
+    assert find_rare_terms("concentration 10\u207b\u00b3 M", cfg) == ["concentration"]
+    assert find_rare_terms("Ca\u00b2\u207a signaling", cfg) == ["signaling"]
+
+
 def test_find_rare_terms_falls_back_to_long_terms_and_caps():
-    # No digits or hyphens: terms of min_term_length (9) or more are used.
+    # No digits, hyphens, or acronyms: terms of min_term_length (9) or more are used.
     assert find_rare_terms("explain methyltransferase pathways", LexicalConfig()) == [
         "methyltransferase"
     ]
@@ -180,6 +287,117 @@ def test_lexical_search_respects_limit_and_disable(lexical_db):
     assert len(backend.search(["il-6"], None, LexicalConfig(limit=2)).chunk_ids) == 2
     assert backend.search(["il-6"], None, LexicalConfig(enabled=False)).chunk_ids == []
     assert backend.search([], None, LexicalConfig()).chunk_ids == []
+
+
+def test_lexical_search_word_boundaries_for_short_acronyms(tmp_path):
+    """Short alphabetic terms must match on word boundaries, not inside other words."""
+    conn = init_db(tmp_path / "acronyms.sqlite3")
+    conn.executemany(
+        "INSERT INTO papers(id, doc_id, pmid, pmcid, title) VALUES (?, ?, ?, ?, ?)",
+        [
+            (1, "d1", "1", "PMC1", "Journal of Internal Medicine"),
+            (2, "d2", "2", "PMC2", "RNA splicing mechanisms"),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO chunks(id, paper_id, ord, text) VALUES (?, ?, ?, ?)",
+        [
+            (10, 1, -1, "Published in this journal as an internal alternative control."),
+            (11, 1, 0, "Carcinoma and cardiac carbon statistics on archived surface data."),
+            (12, 2, 0, "RNA-seq confirms RNA splicing in CAR T cells."),
+            (13, 2, 1, "ACE inhibition blocks (HIV) and HIV-1 entry."),
+            (14, 2, 2, "TNF\u03b1 and IFN\u03b3 regulate signaling."),
+            # Plural, numbered, and inhibitor forms of an acronym still match.
+            (15, 2, 3, "JAK2/STAT3 and TLR4 signaling drive CARs."),
+            (16, 2, 4, "Long noncoding RNAs, RNAi, HIV1 isolates and ACEi therapy."),
+            # A soft hyphen inside the acronym is ignored, as in sqlite_norm_expr();
+            # a lowercase prefix ("mRNA") is a different word.
+            (17, 2, 5, "mRNA vaccines elicit anti\u2011H\u00adIV responses."),
+        ],
+    )
+    conn.commit()
+    try:
+        backend = SqliteLexicalBackend(conn, load_temp_candidates)
+
+        def ids(term):
+            return backend.search([term], None, LexicalConfig()).chunk_ids
+
+        assert ids("rna") == [12, 16]
+        assert ids("car") == [12, 15]
+        assert ids("hiv") == [13, 16, 17]
+        assert ids("ace") == [13, 16]
+        assert ids("tnf") == [14]
+        assert ids("ifn") == [14]
+        assert ids("jak") == [15]
+        assert ids("stat") == [15]
+        assert ids("tlr") == [15]
+    finally:
+        conn.close()
+
+
+def test_stage2_lexical_frontloads_uppercase_acronyms(tmp_path):
+    """Acronym queries front-load true word matches, not substring false positives."""
+    db_path = tmp_path / "stage2.sqlite3"
+    conn = init_db(db_path)
+    conn.execute(
+        "INSERT INTO papers(id, doc_id, pmid, pmcid, title) VALUES (?, ?, ?, ?, ?)",
+        (1, "d1", "1", "PMC1", "Retrovirus interactions"),
+    )
+    conn.executemany(
+        "INSERT INTO chunks(id, paper_id, ord, text) VALUES (?, ?, ?, ?)",
+        [
+            (10, 1, 0, "unrelated background text"),
+            (11, 1, 1, "HIV binds EGFR on target cells"),
+            (12, 1, 2, "published in an internal journal with archived records"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    index_path = tmp_path / "chunks.index"
+    index = faiss.IndexIDMap2(flat_ip_index(4))
+    # Chunk 10 aligns with the query vector; chunks 11 and 12 are orthogonal so ANN puts 10 first.
+    vecs = np.array(
+        [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        dtype=np.float32,
+    )
+    index.add_with_ids(vecs, np.array([10, 11, 12], dtype=np.int64))
+    faiss.write_index(index, str(index_path))
+
+    class _QueryEmbedder:
+        def encode(self, texts):
+            return np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+
+    # Positive case: HIV/EGFR chunk (11) is front-loaded ahead of ANN winner (10);
+    # "archived" in chunk 12 does not match "hiv".
+    chunk_ids, _ = search_chunks_constrained(
+        "Does HIV bind EGFR?",
+        candidate_papers=[1],
+        k=2,
+        chunk_index_path=index_path,
+        db_path=db_path,
+        embedder=_QueryEmbedder(),
+        connect_db=connect_db,
+        load_temp_candidates=load_temp_candidates,
+        chunk_ids_to_paper_ids=chunk_ids_to_paper_ids,
+        min_chunks_per_paper=1.0,
+    )
+    assert chunk_ids == [11, 10]
+
+    # Negative case: "journal"/"internal" in chunk 12 must not be front-loaded for "RNA".
+    rna_ids, _ = search_chunks_constrained(
+        "How does RNA work?",
+        candidate_papers=[1],
+        k=1,
+        chunk_index_path=index_path,
+        db_path=db_path,
+        embedder=_QueryEmbedder(),
+        connect_db=connect_db,
+        load_temp_candidates=load_temp_candidates,
+        chunk_ids_to_paper_ids=chunk_ids_to_paper_ids,
+        min_chunks_per_paper=1.0,
+    )
+    assert rna_ids == [10]
 
 
 # ------------------------------------------------------------------- merging
