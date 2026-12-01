@@ -38,10 +38,10 @@ if TYPE_CHECKING:
     from sqlite3 import Connection
 
 
-# Normalized quantities can be ambiguous: both micromolar (µM) and
-# micrometres (µm) become μm. Use these common measurements as a last resort.
+# Both micromolar (µM) and micrometres (µm) become μm in a search. Recognize
+# common units before lowercasing. A bare letter is ambiguous (16S rRNA, 14C).
 _MEASUREMENT_RE = re.compile(
-    r"\d+(?:-\d+)?(?:μ[^\W\d_]*|[fpnumcdhk]?(?:mol|hz|pa|gy|sv|da|m|g|l|s)|å)"
+    r"\d+(?:-\d+)?(?:μ[^\W\d_]*|[fpnumk][mglLMs]|cm|[fpnumk]?(?:mol|Hz|Pa|Gy|Sv|Da)|Å)"
 )
 
 
@@ -165,28 +165,31 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
     Returns:
         List of rare terms, capped at config.max_terms
     """
-    # Use shared extraction so acronym flags are preserved before lowercasing
-    terms = _extract_query_terms(question)
-    measurements = [t for t, _ in terms if _MEASUREMENT_RE.fullmatch(t)]
-    if measurements:
-        terms = [(t, acronym) for t, acronym in terms if t not in measurements]
+    terms: dict[str, bool] = {}
+    measurements: dict[str, None] = {}
+    for term, acronym in _extract_query_terms(question):
+        lowered = term.lower()
+        if _MEASUREMENT_RE.fullmatch(term):
+            measurements[lowered] = None
+        else:
+            terms[lowered] = acronym or terms.get(lowered, False)
 
     # Priority 1: digits or hyphens/underscores
-    primary = [t for t, _ in terms if _has_digit_or_joiner(t)]
+    primary = [t for t in terms if _has_digit_or_joiner(t)]
     primary_set = set(primary)
 
     # Priority 3: 3-4 char all-uppercase acronyms not already in priority 1
-    acronyms = [t for t, is_acronym in terms if is_acronym and t not in primary_set]
+    acronyms = [t for t, is_acronym in terms.items() if is_acronym and t not in primary_set]
 
     if primary:
         rare = primary + acronyms
     else:
         # Priority 2 fallback: long terms still run even when acronyms are present
-        long_terms = [t for t, _ in terms if len(t) >= config.min_term_length]
+        long_terms = [t for t in terms if len(t) >= config.min_term_length]
         long_set = set(long_terms)
         rare = long_terms + [t for t in acronyms if t not in long_set]
 
-    return (rare or measurements)[: config.max_terms]
+    return (rare or list(measurements))[: config.max_terms]
 
 
 class SqliteLexicalBackend:

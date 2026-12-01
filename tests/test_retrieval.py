@@ -379,6 +379,22 @@ def test_measurements_do_not_displace_the_query_subject(lexical_db):
     assert find_rare_terms("10µM", config) == ["10μm"]
 
 
+def test_numbered_scientific_identifiers_keep_priority(lexical_db):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, "Comparisons of 16S rRNA amplicons."), (21, 21, "Whole-genome sequencing.")],
+    )
+    config = LexicalConfig()
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    for query in ("16S rRNA sequencing", "16s rRNA sequencing", "16S RRNA SEQUENCING"):
+        terms = find_rare_terms(query, config)
+        assert backend.search(terms, None, config).chunk_ids == [20]
+    assert find_rare_terms("2HG and mitochondrial metabolism", config) == ["2hg"]
+    assert find_rare_terms("137Cs accumulation", config) == ["137cs"]
+    assert find_rare_terms("25Mg accumulation", config) == ["25mg"]
+    assert find_rare_terms("25mg of 25Mg tracer, accumulation", config) == ["25mg"]
+
+
 def test_unused_denied_sql_function_does_not_block_lexical_search(lexical_db):
     def authorize(action, arg1, arg2, database, trigger):
         if action == sqlite3.SQLITE_FUNCTION and arg2 == "litkit_word_match":

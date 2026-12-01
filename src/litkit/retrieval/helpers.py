@@ -79,7 +79,10 @@ def _acronym_stem(token: str) -> str | None:
     A lowercase plural "s" is dropped ("TLRs" -> "TLR") so the term also matches
     the singular and numbered forms in the corpus.
     """
-    stem = token[:-1] if len(token) > 3 and token.endswith("s") else token
+    # A mass number and element symbol (137Cs, 75As) is not a plural acronym.
+    stem = token
+    if len(token) > 3 and token.endswith("s") and not token[:-2].isdigit():
+        stem = token[:-1]
     if 3 <= len(stem) <= _ACRONYM_MAX_LEN and stem.isascii() and stem.isupper():
         return stem
     return None
@@ -136,8 +139,8 @@ def _query_words(text: str) -> Iterator[str]:
             yield span[start:].strip("-_")
 
 
-def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
-    """Extract normalized query terms paired with an acronym flag.
+def _extract_query_terms(s: str) -> Iterator[tuple[str, bool]]:
+    """Extract case-preserved query terms paired with an acronym flag.
 
     Applies Unicode and dash normalization before tokenizing
     alphanumeric/hyphen/underscore words of at least 3
@@ -147,20 +150,16 @@ def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
     """
     normalized = _normalize_for_tokenize(s)
     allow_acronyms = not _is_all_caps_prose(normalized)
-    out: list[tuple[str, bool]] = []
-    seen: set[str] = set()
     for w in _query_words(normalized):
         if len(w) < 3:
             continue
         stem = _acronym_stem(w) if allow_acronyms else None
-        term = (stem or w).lower()
-        if term in _STOPWORDS or term in seen:
+        term = stem or w
+        if term.lower() in _STOPWORDS:
             continue
         is_acronym = stem is not None
         if len(w) >= 5 or is_acronym or _has_digit_or_joiner(w):
-            seen.add(term)
-            out.append((term, is_acronym))
-    return out
+            yield term, is_acronym
 
 
 def query_terms(s: str) -> list[str]:
@@ -182,7 +181,7 @@ def query_terms(s: str) -> list[str]:
     Returns:
         List of unique query terms in original order
     """
-    return [term for term, _ in _extract_query_terms(s)]
+    return list(dict.fromkeys(term.lower() for term, _ in _extract_query_terms(s)))
 
 
 def escape_like(s: str, esc: str = "\\") -> str:
