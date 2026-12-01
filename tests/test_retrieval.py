@@ -377,6 +377,23 @@ def test_measurements_do_not_displace_the_query_subject(lexical_db):
     assert find_rare_terms("HIV at 10µM", config) == ["hiv"]
     assert find_rare_terms("0.25µA stimulation", config) == ["stimulation"]
     assert find_rare_terms("10µM", config) == ["10μm"]
+    assert find_rare_terms("100µM methyltransferase activity", config) == ["methyltransferase"]
+    assert find_rare_terms("100µM", config) == ["100μm"]
+
+
+@pytest.mark.parametrize(
+    "sample", ["10⁶ cells", "3×10⁵ cells", "1.25 × 10⁶ cells", "10⁻³ M", "10 cm²", "2µm³"]
+)
+def test_numeric_powers_do_not_match_unrelated_integers(lexical_db, sample):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, "Methyltransferase expression increased."), (21, 21, "105 or 106 controls.")],
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms(f"How does methyltransferase expression change in {sample}?", config)
+    assert terms == ["methyltransferase", "expression"]
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    assert backend.search(terms, None, config).chunk_ids == [20]
 
 
 def test_numbered_scientific_identifiers_keep_priority(lexical_db):

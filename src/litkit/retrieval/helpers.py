@@ -38,13 +38,28 @@ _PROSE_WORD_MIN_LEN = 6
 _VOWELS = frozenset("AEIOU")
 _TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*")
 _EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[^\W_])[‒–](?=[^\W_])")
-# A signed exponent or ionic charge must not turn into a high-priority query
-# term ("10⁻³", "Ca²⁺") and displace the longer descriptive words.
+# Separate numerical powers from identifiers before NFKC flattens their
+# typography. A numeric exponent is not an ordinary integer (10⁶ ≠ 106).
+_DECIMAL = r"\d+(?:[.,]\d+)?"
+_LENGTH_UNIT = r"[fpnuµμmck]?m"
+_QUANTITY_POWER_RE = re.compile(
+    rf"(?<!\w)(?:{_DECIMAL}\s*[×·⋅xX]\s*)?"
+    rf"(?:{_DECIMAL}|(?:{_DECIMAL}\s*)?{_LENGTH_UNIT})[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+"
+)
+# Signed exponents on units and ionic charges (Ca²⁺) also separate terms.
 _SUPERSCRIPTS_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+")
+# Both micromolar (µM) and micrometres (µm) become μm in a search. Recognize
+# common units before lowercasing. A bare letter is ambiguous (16S rRNA, 14C).
+_MEASUREMENT_RE = re.compile(
+    r"\d+(?:-\d+)?(?:μ[^\W\d_]*|[fpnumk][mglLMs]|cm|[fpnumk]?(?:mol|Hz|Pa|Gy|Sv|Da)|Å)"
+)
 
 
 def _normalize_for_tokenize(s: str) -> str:
     """Normalize compatibility characters while preserving acronym case and prose boundaries."""
+    if s.isascii():
+        return s
+    s = _QUANTITY_POWER_RE.sub(" ", s)
     if "⁺" in s or "⁻" in s:
         s = _SUPERSCRIPTS_RE.sub(lambda m: " " if "⁺" in m[0] or "⁻" in m[0] else m[0], s)
     s = unicodedata.normalize("NFKC", s).replace("\u00ad", "")
@@ -129,6 +144,9 @@ def _query_words(text: str) -> Iterator[str]:
             yield word
             continue
         for span in _identifier_spans(word):
+            if span.isascii() or _MEASUREMENT_RE.fullmatch(span):
+                yield span
+                continue
             runs = ["".join(chars) for _, chars in groupby(span, key=_non_latin_letter)]
             start = end = 0
             for left, right in pairwise(runs):

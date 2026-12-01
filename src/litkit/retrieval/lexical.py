@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Protocol
 from litkit.db.normalization import register_search_normalizer
 from litkit.retrieval.helpers import (
     _ACRONYM_MAX_LEN,
+    _MEASUREMENT_RE,
     _extract_query_terms,
     _has_digit_or_joiner,
     escape_like,
@@ -36,13 +37,6 @@ from litkit.retrieval.helpers import (
 
 if TYPE_CHECKING:
     from sqlite3 import Connection
-
-
-# Both micromolar (µM) and micrometres (µm) become μm in a search. Recognize
-# common units before lowercasing. A bare letter is ambiguous (16S rRNA, 14C).
-_MEASUREMENT_RE = re.compile(
-    r"\d+(?:-\d+)?(?:μ[^\W\d_]*|[fpnumk][mglLMs]|cm|[fpnumk]?(?:mol|Hz|Pa|Gy|Sv|Da)|Å)"
-)
 
 
 @lru_cache(maxsize=256)
