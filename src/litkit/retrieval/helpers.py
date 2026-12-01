@@ -44,9 +44,10 @@ _NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
 # typography. A numeric exponent is not an ordinary integer (10⁶ ≠ 106).
 _DECIMAL = r"\d+(?:[.,]\d+)?"
 _LENGTH_UNIT = r"[fpnuµμmck]?m"
+_EXPONENT = rf"[⁺⁻]?[{_SUPERSCRIPT_DIGITS}]+"
 _QUANTITY_POWER_RE = re.compile(
     rf"(?<!\w)(?<!\w-)(?:{_DECIMAL}\s*[×·⋅xX-]\s*)?"
-    rf"(?:{_DECIMAL}|(?:{_DECIMAL}\s*)?{_LENGTH_UNIT})[⁺⁻]?[{_SUPERSCRIPT_DIGITS}]+(?!\w)"
+    rf"(?:{_DECIMAL}{_EXPONENT}|(?:{_DECIMAL}\s*)?{_LENGTH_UNIT}{_EXPONENT}(?!\w))"
 )
 # Both micromolar (µM) and micrometres (µm) become μm in a search. Recognize
 # common units before lowercasing. A bare letter is ambiguous (16S rRNA, 14C).
@@ -70,9 +71,10 @@ def _query_superscript(match: re.Match[str], *, as_citation: bool = False) -> st
     # a pasted citation (IL-6¹, CD4¹) must leave the identifier searchable.
     before = match.string[match.start() - 1] if match.start() else ""
     after = match.string[match.end() : match.end() + 1]
-    if before.isdecimal() or (not before.isalnum() and not after.isalnum()):
+    if not after.isalnum() and (before.isdecimal() or not before.isalnum()):
         return " "
-    if as_citation and (not before.isalnum() or not after.isalnum()):
+    # A leading raised number is part of an isotope label such as ¹³CH₄.
+    if as_citation and (not after.isalnum() or (not before.isalnum() and not match[0].isdigit())):
         return " "
     return unicodedata.normalize("NFKC", match[0])
 

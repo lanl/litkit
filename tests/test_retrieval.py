@@ -383,7 +383,16 @@ def test_measurements_do_not_displace_the_query_subject(lexical_db):
 
 @pytest.mark.parametrize(
     "sample",
-    ["10⁶ cells", "3×10⁵ cells", "1.25 × 10⁶ cells", "5–10⁶ cells", "10⁻³ M", "10 cm²", "2µm³"],
+    [
+        "10⁶ cells",
+        "10⁶cells",
+        "3×10⁵ cells",
+        "1.25 × 10⁶ cells",
+        "5–10⁶ cells",
+        "10⁻³ M",
+        "10 cm²",
+        "2µm³",
+    ],
 )
 def test_numeric_powers_do_not_match_unrelated_integers(lexical_db, sample):
     lexical_db.executemany(
@@ -398,7 +407,8 @@ def test_numeric_powers_do_not_match_unrelated_integers(lexical_db, sample):
 
 
 @pytest.mark.parametrize(
-    ("formatted", "plain"), [("m⁶A", "m6A"), ("m¹A", "m1A"), ("m³C", "m3C"), ("m⁶Am", "m6Am")]
+    ("formatted", "plain"),
+    [("m⁶A", "m6A"), ("m¹A", "m1A"), ("m³C", "m3C"), ("m⁶Am", "m6Am"), ("H₂¹⁸O", "H218O")],
 )
 def test_internal_superscript_is_part_of_a_scientific_identifier(lexical_db, formatted, plain):
     lexical_db.executemany(
@@ -523,6 +533,19 @@ def test_number_query_does_not_retrieve_a_flattened_power_or_citation(lexical_db
     assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
         terms, None, config
     ).chunk_ids == [22, 21]
+
+
+def test_leading_isotope_mass_does_not_match_the_unlabelled_compound(lexical_db):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, "Concentrations of CH4."), (21, 21, "We measured the rare isotope 13CH4.")],
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms("How is ¹³CH₄ detected?", config)
+    assert terms == find_rare_terms("How is 13CH4 detected?", config) == ["13ch4"]
+    assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
+        terms, None, config
+    ).chunk_ids == [21]
 
 
 @pytest.mark.parametrize("spelling", ["EGFRᵃ", "EGFR™", "ＥＧＦＲᵇ"])
