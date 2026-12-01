@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
-from collections import defaultdict
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +17,7 @@ import faiss
 import numpy as np
 
 from litkit.db.schema import citation_columns
+from litkit.frontload.cap import cap_chunks_per_paper
 from litkit.retrieval.helpers import (
     avg_chunks_for_papers,
 )
@@ -120,8 +121,6 @@ def search_chunks_constrained(
     Returns:
         (chunk_ids, meta) where meta has effective search params
     """
-    global _LEXICAL_WARN_ONCE
-    
     enc = embedder
     q = enc.encode([question]).astype("float32", copy=False)
     faiss.normalize_L2(q)
@@ -131,11 +130,10 @@ def search_chunks_constrained(
     if not ids:
         return [], meta
 
-    ranked = list(zip(ids, dists, strict=False))
     db_conn = connect_db(db_path)
 
     try:
-        cand: set | None = None
+        cand: set[int] | None = None
         did_fallback = False
 
         env_thr = float(os.environ.get("LITKIT_MIN_CHUNKS_PER_PAPER", "2.0"))
@@ -160,12 +158,19 @@ def search_chunks_constrained(
                 cand = None
             did_fallback = cand is None
 
-        if cand:
-            ann_chunk_to_paper = chunk_ids_to_paper_ids(db_conn, ids)
-            ranked = [
-                (cid, dist) for cid, dist in ranked
-                if ann_chunk_to_paper.get(cid) in cand
+        paper_by_chunk: dict[int, int] = {}
+
+        def scoped_ann_hits(hits: list[tuple[int, float]]) -> list[tuple[int, float]]:
+            if cand is None and not per_paper_cap:
+                return hits
+            paper_by_chunk.update(chunk_ids_to_paper_ids(db_conn, [cid for cid, _ in hits]))
+            return [
+                (cid, dist)
+                for cid, dist in hits
+                if cid in paper_by_chunk and (cand is None or paper_by_chunk[cid] in cand)
             ]
+
+        ranked = scoped_ann_hits(list(zip(ids, dists, strict=True)))
 
         # Lexical front-loading via modular lexical module
         force_global = (
@@ -209,80 +214,42 @@ def search_chunks_constrained(
 
         # Per-paper cap
         if per_paper_cap:
-            def _batched_map(ids_list: list[int]) -> dict[int, int]:
-                if not ids_list:
-                    return {}
-                out_map: dict[int, int] = {}
-                B = 800
-                cur = db_conn.cursor()
-                for s in range(0, len(ids_list), B):
-                    batch = ids_list[s:s + B]
-                    qmarks = ",".join("?" for _ in batch)
-                    rows = cur.execute(
-                        f"SELECT id, paper_id FROM chunks WHERE id IN ({qmarks})",
-                        batch
-                    ).fetchall()
-                    out_map.update({row[0]: row[1] for row in rows})
-                return out_map
+            # A lexical hit can be outside the ANN pool, including when global
+            # lexical search was explicitly requested for a constrained shortlist.
+            missing = [cid for cid in out if cid not in paper_by_chunk]
+            if missing:
+                paper_by_chunk.update(chunk_ids_to_paper_ids(db_conn, missing))
+                out = [cid for cid in out if cid in paper_by_chunk]
+            out = cap_chunks_per_paper(out, paper_by_chunk, max_per_paper=per_paper_cap)
+            selected = set(out)
+            counts = Counter(paper_by_chunk[cid] for cid in out)
 
-            from litkit.frontload.cap import cap_chunks_per_paper
-
-            selected_chunk_to_paper: dict[int, int] = _batched_map(out) if out else {}
-            if out:
-                out = cap_chunks_per_paper(
-                    out, selected_chunk_to_paper, max_per_paper=per_paper_cap
-                )
-
-            def _top_up_from_ann(ann_ranked: list[tuple[int, float]]) -> None:
-                nonlocal out
-                selected = set(out)
-                ann_pool = [cid for (cid, _) in ann_ranked if cid not in selected]
-                if not ann_pool or len(out) >= k:
-                    return
-                pool_map = _batched_map(ann_pool)
-
-                counts = defaultdict(int)
-                for cid in out:
-                    pid = selected_chunk_to_paper.get(cid)
-                    if pid is not None:
-                        counts[pid] += 1
-
-                for cid in ann_pool:
+            def top_up(hits: list[tuple[int, float]]) -> None:
+                for cid, _ in hits:
                     if len(out) >= k:
                         break
-                    pid = pool_map.get(cid)
-                    if pid is None:
-                        continue
-                    if counts[pid] < per_paper_cap:
+                    pid = paper_by_chunk[cid]
+                    if cid not in selected and counts[pid] < per_paper_cap:
                         out.append(cid)
+                        selected.add(cid)
                         counts[pid] += 1
-                        if cid not in selected_chunk_to_paper and pid is not None:
-                            selected_chunk_to_paper[cid] = pid
 
-            if len(out) < k:
-                _top_up_from_ann(ranked)
-
-            # Widen search if still short
-            widen_rounds = 2
-            seen_ranked_ids = {cid for (cid, _) in ranked}
-            curK = K
-            for _ in range(widen_rounds):
-                if len(out) >= k:
+            top_up(ranked)
+            seen_ann = set(ids)
+            for _ in range(2):
+                if len(out) >= k or K >= 10000:
                     break
-                curK = min(curK * 2, 10000)
-                more_ids, more_dists, _ = faiss_search(
-                    chunk_index_path, q, curK, nprobe=nprobe
-                )
-                new_ranked = [
+                K = min(K * 2, 10000)
+                more_ids, more_dists, _ = faiss_search(chunk_index_path, q, K, nprobe=nprobe)
+                new_hits = [
                     (cid, dist)
-                    for cid, dist in zip(more_ids, more_dists, strict=False)
-                    if cid not in seen_ranked_ids
+                    for cid, dist in zip(more_ids, more_dists, strict=True)
+                    if cid not in seen_ann
                 ]
-                if not new_ranked:
+                if not new_hits:
                     break
-                ranked.extend(new_ranked)
-                seen_ranked_ids.update(cid for cid, _ in new_ranked)
-                _top_up_from_ann(new_ranked)
+                seen_ann.update(more_ids)
+                top_up(scoped_ann_hits(new_hits))
 
     finally:
         db_conn.close()

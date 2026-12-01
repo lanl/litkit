@@ -7,6 +7,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from litkit.db.normalization import register_search_normalizer
+
 # ---------------------------------------------------------------------------
 # Schema Definition (matches cli.py exactly)
 # ---------------------------------------------------------------------------
@@ -123,6 +125,7 @@ def init_db(
     db_path.parent.mkdir(parents=True, exist_ok=True)
     
     conn = sqlite3.connect(str(db_path), isolation_level="DEFERRED", timeout=busy_timeout_ms / 1000.0)
+    register_search_normalizer(conn)
     
     mode = (journal_mode or "TRUNCATE").upper()
     supported = {"TRUNCATE", "WAL"}
@@ -179,6 +182,7 @@ def init_shard_db(
     _eprint(f"[db] Producer shard {shard_id}: using {shard_path}")
     
     conn = sqlite3.connect(str(shard_path), isolation_level="DEFERRED", timeout=busy_timeout_ms / 1000.0)
+    register_search_normalizer(conn)
     
     mode = (journal_mode or "TRUNCATE").upper()
     conn.execute(f"PRAGMA journal_mode={mode};")

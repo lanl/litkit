@@ -67,7 +67,7 @@ def test_query_terms_handles_edge_cases_and_unicode():
     # All-caps prose does not turn ordinary 3-4 letter words into acronyms.
     assert query_terms("HOW DOES HIV AND EGFR ACT IN THE BODY?") == []
     assert query_terms("WHAT IS THE ROLE OF RNA IN CELL SIGNALING?") == ["signaling"]
-    # Punctuation-only sequences are ignored; trailing hyphens before non-ASCII are dropped.
+    # A Greek variant suffix preserves the underlying acronym.
     assert query_terms("--- ___ TNF-α") == ["tnf"]
     # Em dashes and spaced en dashes separate words; non-spaced en dashes join compounds.
     assert query_terms("What causes fibrosis\u2014specifically methyltransferase?") == [
@@ -82,7 +82,7 @@ def test_query_terms_handles_edge_cases_and_unicode():
         "cells",
         "specifically",
     ]
-    # SQLite-supported hyphens and subscripts normalize; superscripts (no NFKC in SQL) do not.
+    # Hyphens and subscripts normalize. Signed exponents and charges do not become rare terms.
     assert query_terms("Is IL\u20116 and IC\u2085\u2080 of CO\u2082 raised?") == [
         "il-6",
         "ic50",
@@ -91,6 +91,22 @@ def test_query_terms_handles_edge_cases_and_unicode():
     ]
     assert query_terms("concentration 10\u207b\u00b3 M") == ["concentration"]
     assert query_terms("Ca\u00b2\u207a signaling") == ["signaling"]
+
+
+def test_query_terms_normalize_unicode_before_selecting_rare_terms():
+    question = "Do ＥＧＦＲ and CD４ change ﬁbrosis-associated Épidémie markers?"
+    assert query_terms(question) == [
+        "egfr",
+        "cd4",
+        "change",
+        "fibrosis-associated",
+        "épidémie",
+        "markers",
+    ]
+    assert find_rare_terms(question, LexicalConfig()) == ["cd4", "fibrosis-associated", "egfr"]
+    assert find_rare_terms("Épide\u0301miologie", LexicalConfig()) == ["épidémiologie"]
+    assert find_rare_terms("marker²", LexicalConfig()) == ["marker2"]
+    assert query_terms("Michaelis\u00ad–Menten") == ["michaelis-menten"]
 
 
 def test_find_rare_terms_prefers_digits_and_hyphens():
@@ -210,10 +226,33 @@ def test_normalization_expected_values():
     assert normalize_for_search_py("IL–6 CO₂ soft­hyphen") == "il-6 co2 softhyphen"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#20: no NFKC/Unicode lower in SQL")
-@pytest.mark.parametrize("s", ["ﬁbrosis", "CD４", "x²", "Épidémie"])
-def test_python_and_sql_normalization_agree_beyond_ascii(s, sql_norm):
-    assert normalize_for_search_py(s) == sql_norm(s)
+@pytest.mark.parametrize(
+    ("s", "expected"),
+    [
+        ("ﬁbrosis", "fibrosis"),
+        ("CD４", "cd4"),
+        ("x²", "x2"),
+        ("Épidémie", "épidémie"),
+    ],
+)
+def test_python_and_sql_normalization_agree_beyond_ascii(s, expected, sql_norm):
+    assert normalize_for_search_py(s) == sql_norm(s) == expected
+
+
+def test_sql_normalization_preserves_null_and_text_affinity(sql_norm):
+    assert sql_norm(None) is None
+    assert sql_norm(42) == "42"
+
+
+def test_register_search_normalizer_on_a_raw_connection():
+    from litkit.retrieval import register_search_normalizer
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        register_search_normalizer(conn)
+        assert conn.execute(f"SELECT {sqlite_norm_expr('?')}", ("ﬁbrosis",)).fetchone() == ("fibrosis",)
+    finally:
+        conn.close()
 
 
 @pytest.mark.parametrize(
@@ -287,6 +326,37 @@ def test_lexical_search_respects_limit_and_disable(lexical_db):
     assert len(backend.search(["il-6"], None, LexicalConfig(limit=2)).chunk_ids) == 2
     assert backend.search(["il-6"], None, LexicalConfig(enabled=False)).chunk_ids == []
     assert backend.search([], None, LexicalConfig()).chunk_ids == []
+
+
+def test_unicode_match_and_title_order_on_client_connection(tmp_path):
+    # An existing database opened by a read-only client has no LitKit SQL functions.
+    path = tmp_path / "unicode.db"
+    with init_db(path) as writer:
+        writer.executemany(
+            "INSERT INTO papers(id,title) VALUES (?,?)",
+            [(1, None), (2, "ＨＩＶ screening"), (3, "Controls")],
+        )
+        writer.executemany(
+            "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,?,0,?)",
+            [
+                (1, 1, "HIV"),
+                (2, 2, "ＨＩＶs"),
+                (3, 3, "arcＨＩＶed"),
+                (4, 3, "HIV３alpha"),
+            ],
+        )
+    writer.close()
+    db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    try:
+        backend = SqliteLexicalBackend(db, load_temp_candidates)
+        assert backend.search(["HIV"], None, LexicalConfig()).chunk_ids == [2, 1]
+        cursor = db.execute("SELECT id FROM chunks ORDER BY id")
+        assert cursor.fetchone() == (1,)
+        second = SqliteLexicalBackend(db, load_temp_candidates)
+        assert second.search(["ＨＩＶ"], {1, 3}, LexicalConfig()).chunk_ids == [1]
+        assert cursor.fetchall() == [(2,), (3,), (4,)]
+    finally:
+        db.close()
 
 
 def test_lexical_search_word_boundaries_for_short_acronyms(tmp_path):
@@ -398,6 +468,72 @@ def test_stage2_lexical_frontloads_uppercase_acronyms(tmp_path):
         min_chunks_per_paper=1.0,
     )
     assert rna_ids == [10]
+
+
+# ------------------------------------------------------------- Stage 2 scope
+
+
+@pytest.mark.parametrize(
+    ("shortlist", "minimum", "global_lexical", "expected", "fallback"),
+    [
+        ([1, 2], 2.0, False, [203, 1, 201, 202], False),
+        ([1, 1, 2], 2.0, False, [203, 1, 201, 202], False),
+        ([1, 2], 2.0, True, [2, 1, 203, 201], False),
+        ([1, 2], 2.1, False, [2, 1, 203, 3], True),
+    ],
+    ids=["constrained", "duplicate-paper", "global-lexical-only", "sparse-fallback"],
+)
+def test_stage2_unicode_frontload_and_widening(
+    tmp_path, capsys, shortlist, minimum, global_lexical, expected, fallback
+):
+    db_path = tmp_path / "stage2.db"
+    db = init_db(db_path)
+    with db:
+        db.executemany("INSERT INTO papers(id) VALUES (?)", [(1,), (2,), (9,)])
+        db.executemany(
+            "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,?,?,?)",
+            [(1, 1, 0, "background"), (2, 9, -1, "fibrosis-associated")]
+            + [(i, 9, i, "outside shortlist") for i in range(3, 201)]
+            + [
+                (201, 2, 0, "first passage"),
+                (202, 2, 1, "second passage"),
+                (203, 1, 1, "ﬁbrosis-associated"),
+            ],
+        )
+    db.close()
+
+    # The first widening (ranks 101–200) sees only outsiders. The second
+    # reaches paper 2, including a repeated ID as can occur in older indexes.
+    index_ids = [*range(1, 202), 201, 202, 203]
+    scores = np.linspace(1.0, 0.0, len(index_ids), dtype=np.float32)
+    vectors = np.column_stack((scores, np.sqrt(1 - scores**2)))
+    index = faiss.IndexIDMap2(flat_ip_index(2))
+    index.add_with_ids(vectors, np.array(index_ids, dtype=np.int64))
+    index_path = tmp_path / "chunks.faiss"
+    with index_path.open("wb") as stream:
+        faiss.write_index(index, faiss.PyCallbackIOWriter(stream.write))
+
+    class QueryEmbedder:
+        def encode(self, texts):
+            return np.array([[1.0, 0.0]], dtype=np.float32)
+
+    ids, _ = search_chunks_constrained(
+        "Is this fibrosis-associated?",
+        shortlist,
+        4,
+        chunk_index_path=index_path,
+        db_path=db_path,
+        embedder=QueryEmbedder(),
+        connect_db=connect_db,
+        load_temp_candidates=load_temp_candidates,
+        chunk_ids_to_paper_ids=chunk_ids_to_paper_ids,
+        overshoot=1,
+        min_chunks_per_paper=minimum,
+        allow_global_lexical=global_lexical,
+        per_paper_cap=2,
+    )
+    assert ids == expected
+    assert ("global Stage-2 fallback" in capsys.readouterr().err) == fallback
 
 
 # ------------------------------------------------------------------- merging

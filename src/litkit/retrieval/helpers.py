@@ -9,6 +9,10 @@ import re
 import unicodedata
 from pathlib import Path
 
+from litkit.db.normalization import fold_search_dashes
+from litkit.db.normalization import normalize_for_search_py as normalize_for_search_py
+from litkit.db.normalization import sqlite_norm_expr as sqlite_norm_expr
+
 # Stopwords for query term filtering
 _STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "into", "your",
@@ -30,42 +34,22 @@ _CAPS_PLURAL_S_RE = re.compile(r"(?<=[A-Z0-9])s\b")
 # they are not evidence either way.
 _PROSE_WORD_MIN_LEN = 6
 _VOWELS = frozenset("AEIOU")
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*")
-_EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[A-Za-z0-9])[\u2012\u2013](?=[A-Za-z0-9])")
-
-# Single source of truth shared by sqlite_norm_expr() and normalize_for_search_py().
-_SQLITE_NORM_REPLACEMENTS: tuple[tuple[str, str], ...] = (
-    ("\u00ad", ""),   # soft hyphen (strip)
-    ("\u2010", "-"),  # hyphen
-    ("\u2011", "-"),  # non-breaking hyphen
-    ("\u2012", "-"),  # figure dash
-    ("\u2013", "-"),  # en dash
-    ("\u2014", "-"),  # em dash
-    ("\u2212", "-"),  # minus sign
-    *zip("₀₁₂₃₄₅₆₇₈₉", "0123456789", strict=True),
-)
-_SQLITE_NORM_TRANS = str.maketrans(dict(_SQLITE_NORM_REPLACEMENTS))
-
-# Tokenization mapping derived from _SQLITE_NORM_REPLACEMENTS (no NFKC until #20):
-# em dashes separate words instead of joining them, and en/figure dashes are handled
-# contextually so "Michaelis–Menten" joins while "cells – specifically" splits.
-_TOKENIZE_TRANS = str.maketrans(
-    {
-        **{
-            ch: repl
-            for ch, repl in _SQLITE_NORM_REPLACEMENTS
-            if ch not in ("\u2012", "\u2013", "\u2014")
-        },
-        "\u2014": " ",
-    }
-)
+_TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*")
+_EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[^\W_])[‒–](?=[^\W_])")
+# A signed exponent or ionic charge must not turn into a high-priority query
+# term ("10⁻³", "Ca²⁺") and displace the longer descriptive words.
+_SUPERSCRIPTS_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+")
+# Preserve the acronym used to search Greek variants such as TNF-α and IFNγ.
+_GREEK_ACRONYM_SUFFIX = re.compile(r"([A-Z]{3,4})-?[α-ωΑ-Ω]")
 
 
 def _normalize_for_tokenize(s: str) -> str:
-    """Normalize SQLite-compatible dashes/subscripts without fusing prose."""
-    out = s.translate(_TOKENIZE_TRANS)
-    out = _EN_FIGURE_DASH_BETWEEN_ALNUM_RE.sub("-", out)
-    return out.replace("\u2012", " ").replace("\u2013", " ")
+    """Normalize compatibility characters while preserving acronym case and prose boundaries."""
+    if "⁺" in s or "⁻" in s:
+        s = _SUPERSCRIPTS_RE.sub(lambda m: " " if "⁺" in m[0] or "⁻" in m[0] else m[0], s)
+    s = unicodedata.normalize("NFKC", s).replace("\u00ad", "")
+    s = _EN_FIGURE_DASH_BETWEEN_ALNUM_RE.sub("-", s)
+    return fold_search_dashes(s.replace("‒", " ").replace("–", " ").replace("—", " "))
 
 
 def _is_prose_word(word: str) -> bool:
@@ -96,7 +80,7 @@ def _acronym_stem(token: str) -> str | None:
     the singular and numbered forms in the corpus.
     """
     stem = token[:-1] if len(token) > 3 and token.endswith("s") else token
-    if 3 <= len(stem) <= _ACRONYM_MAX_LEN and stem.isupper():
+    if 3 <= len(stem) <= _ACRONYM_MAX_LEN and stem.isascii() and stem.isupper():
         return stem
     return None
 
@@ -104,8 +88,8 @@ def _acronym_stem(token: str) -> str | None:
 def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
     """Extract normalized query terms paired with an acronym flag.
 
-    Applies SQLite-compatible dash and subscript normalization (without NFKC)
-    before tokenizing ASCII alphanumeric/hyphen/underscore words of at least 3
+    Applies Unicode and dash normalization before tokenizing
+    alphanumeric/hyphen/underscore words of at least 3
     characters, checking uppercase status before lowercasing. All-uppercase
     3-4 character tokens, and their lowercase-"s" plurals, are flagged as
     acronyms unless the input is all-caps prose.
@@ -115,6 +99,9 @@ def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
     out: list[tuple[str, bool]] = []
     seen: set[str] = set()
     for w in _TOKEN_RE.findall(normalized):
+        variant = _GREEK_ACRONYM_SUFFIX.fullmatch(w)
+        if variant:
+            w = variant[1]
         if len(w) < 3:
             continue
         stem = _acronym_stem(w) if allow_acronyms else None
@@ -131,8 +118,8 @@ def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
 def query_terms(s: str) -> list[str]:
     """Extract meaningful query terms from a string.
 
-    Normalizes SQLite-compatible dashes and subscript digits, extracts
-    hyphen/underscore-joined ASCII alphanumeric tokens of 3+ characters,
+    Applies NFKC and dash normalization, extracts hyphen/underscore-joined
+    alphanumeric tokens of 3+ characters,
     filters out stopwords, and lowercases kept terms while preserving order.
     Keeps tokens that are:
     - 5+ characters long
@@ -150,26 +137,6 @@ def query_terms(s: str) -> list[str]:
     return [term for term, _ in _extract_query_terms(s)]
 
 
-def sqlite_norm_expr(field: str = "text") -> str:
-    """Build a SQL expression that normalizes unicode variants.
-    
-    Normalizes:
-    - Hyphen/minus variants to ASCII '-'
-    - Subscript digits to ASCII digits
-    - Lowercase
-    
-    Args:
-        field: SQL column name to wrap
-    
-    Returns:
-        SQL expression string
-    """
-    f = f"lower({field})"
-    for ch, repl in _SQLITE_NORM_REPLACEMENTS:
-        f = f"replace({f}, '{ch}', '{repl}')"
-    return f
-
-
 def escape_like(s: str, esc: str = "\\") -> str:
     """Escape special characters for SQL LIKE patterns.
     
@@ -185,21 +152,6 @@ def escape_like(s: str, esc: str = "\\") -> str:
     s = s.replace("%", esc + "%")
     s = s.replace("_", esc + "_")
     return s
-
-
-def normalize_for_search_py(s: str) -> str:
-    """Python-side text normalization matching SQLite normalization.
-    
-    Applies the same transformations as sqlite_norm_expr() but in Python,
-    ensuring query terms match what's in the database.
-    
-    Args:
-        s: Input string
-    
-    Returns:
-        Normalized string
-    """
-    return unicodedata.normalize("NFKC", s).lower().translate(_SQLITE_NORM_TRANS)
 
 
 def avg_chunks_for_papers(
@@ -233,6 +185,6 @@ def avg_chunks_for_papers(
             GROUP BY cp.id
             """
         ).fetchall()
-        return 0.0 if not rows else (sum(n for _, n in rows) / float(len(pids)))
+        return sum(n for _, n in rows) / len(rows) if rows else 0.0
     finally:
         conn.close()

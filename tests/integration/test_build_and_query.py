@@ -279,14 +279,13 @@ def test_questions_rank_their_paper_first_for_any_hash(question, title):
 @pytest.mark.parametrize(("question", "title"), QUESTIONS)
 def test_query_retrieves_the_matching_paper(built, question, title):
     ws, _ = built
-    # Per-paper cap off: see #25 for what the default cap does to a 1-paper shortlist.
     proc = _ok(litkit(ws, "--no-llm", "--top-papers", "1", "--per-paper-cap", "0", question))
     assert set(_context_titles(proc.stdout)) == {title}
 
 
 @pytest.mark.parametrize(("cap", "hiv_chunks"), [("3", 3), ("2", 2), ("0", 4)])
 def test_per_paper_cap_limits_chunks_per_paper(isolated_env, corpus_dir, cap, hiv_chunks):
-    """Every paper shortlisted, so #25 can't bite. With 300-character chunks, 2 of
+    """Every paper is shortlisted. With 300-character chunks, 2 of
     the ~140-character paragraphs fit per chunk: HIV has 6 paragraphs -> 3 body
     chunks + title/abstract = 4, EGFR 4 -> 2 + 1 = 3, malaria 2 -> 1 + 1 = 2.
     So a cap of 3 or 2 binds for HIV, and 0 means no cap."""
@@ -309,14 +308,26 @@ def test_per_paper_cap_limits_chunks_per_paper(isolated_env, corpus_dir, cap, hi
     assert titles.count(title) == hiv_chunks
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#25: widening leaves shortlist")
 def test_query_with_default_cap_stays_in_shortlist(built):
     ws, _ = built
     question, title = QUESTIONS[0]
     proc = _ok(litkit(ws, "--no-llm", "--top-papers", "1", question))
     titles = _context_titles(proc.stdout)
-    _check(titles and titles[0] == title, f"shortlisted paper missing or not first: {titles}")
     assert set(titles) == {title}
+
+
+@pytest.mark.parametrize("setting", ["flag", "environment"])
+def test_cli_can_explicitly_frontload_lexical_hits_outside_shortlist(built, monkeypatch, setting):
+    ws, _ = built
+    question, title = QUESTIONS[0]
+    args = ["--no-llm", "--top-papers", "1"]
+    if setting == "flag":
+        args.append("--allow-global-lexical")
+    else:
+        monkeypatch.setenv("LITKIT_ALLOW_GLOBAL_LEXICAL", "1")
+    proc = _ok(litkit(ws, *args, f"{question} EGFR"))
+    assert "global Stage-2 fallback" not in proc.stderr
+    assert set(_context_titles(proc.stdout)) == {title, CORPUS["egfr"]["title"]}
 
 
 def _chunk_rows(ws):

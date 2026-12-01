@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Protocol
 
+from litkit.db.normalization import register_search_normalizer
 from litkit.retrieval.helpers import (
     _ACRONYM_MAX_LEN,
     _extract_query_terms,
@@ -38,29 +39,20 @@ if TYPE_CHECKING:
 
 @lru_cache(maxsize=256)
 def _word_boundary_re(term: str) -> re.Pattern[str]:
-    # ASCII alphanumeric boundaries (matching _TOKEN_RE), so 'rna' matches
-    # 'RNA-seq', '(RNA)' and 'TNFα' but not 'journal' or 'internal'. An
+    # ASCII alphanumeric boundaries allow matches in 'RNA-seq', '(RNA)' and
+    # 'TNFα' while excluding substrings in 'journal' or 'internal'. An
     # optional plural "s", inhibitor "i", or number (plus one letter) suffix keeps
     # forms such as 'RNAs', 'RNAi', 'ACEi', 'TLR4', 'JAK2/STAT3' and 'STAT5a'.
-    # IGNORECASE with ASCII mirrors SQLite's ASCII-only lower().
     return re.compile(
         rf"(?<![A-Za-z0-9]){re.escape(term)}(?:s|i|[0-9]+[A-Za-z]?)?(?![A-Za-z0-9])",
-        re.IGNORECASE | re.ASCII,
     )
 
 
 def _word_match(text: object, term: object) -> int:
-    """SQLite function: 1 if ``term`` occurs in ``text`` on word boundaries, else 0.
-
-    Takes the raw column so SQLite evaluates the sqlite_norm_expr() chain only
-    once per row (for the LIKE prefilter). Of that chain, only soft-hyphen
-    removal can change which characters are adjacent to a term, so it is the
-    only replacement repeated here; Unicode dashes and subscript digits act as
-    boundaries either way.
-    """
-    if not isinstance(text, str) or not isinstance(term, str) or not text or not term:
+    """Match an acronym and its accepted suffixes in normalized SQLite text."""
+    if not isinstance(text, str) or not isinstance(term, str) or term not in text:
         return 0
-    return 1 if _word_boundary_re(term).search(text.replace("\u00ad", "")) else 0
+    return int(_word_boundary_re(term).search(text) is not None)
 
 
 def _needs_word_boundary(norm_term: str) -> bool:
@@ -197,7 +189,13 @@ class SqliteLexicalBackend:
         self.db_conn = db_conn
         self.load_temp_candidates = load_temp_candidates
         self._warn_once = False
-        self.db_conn.create_function("litkit_word_match", 2, _word_match, deterministic=True)
+        # SQLite rejects replacing a function while a caller has an active cursor.
+        # Connections supplied by a library client may still need both functions.
+        functions = {(row[0], row[4]) for row in db_conn.execute("PRAGMA function_list")}
+        if ("litkit_normalize", 1) not in functions:
+            register_search_normalizer(db_conn)
+        if ("litkit_word_match", 2) not in functions:
+            db_conn.create_function("litkit_word_match", 2, _word_match, deterministic=True)
     
     def search(
         self,
@@ -227,25 +225,20 @@ class SqliteLexicalBackend:
         params: list[object] = []
         for t in terms:
             nt = normalize_for_search_py(t)
-            like_param = f"%{escape_like(nt)}%"
             if _needs_word_boundary(nt):
-                like_parts.append(
-                    f"({norm} LIKE ? ESCAPE '\\' AND litkit_word_match(c.text, ?))"
-                )
-                params.extend([like_param, nt])
+                like_parts.append(f"litkit_word_match({norm}, ?)")
+                params.append(nt)
             else:
                 like_parts.append(f"{norm} LIKE ? ESCAPE '\\'")
-                params.append(like_param)
+                params.append(f"%{escape_like(nt)}%")
         like_clause = " OR ".join(like_parts)
 
         # Title hint for sorting (prefer chunks from papers with matching title)
         title_hint = normalize_for_search_py(terms[0] if terms else "")
         title_norm = sqlite_norm_expr("p.title")
         if title_hint and _needs_word_boundary(title_hint):
-            title_expr = (
-                f"({title_norm} LIKE ? ESCAPE '\\' AND litkit_word_match(p.title, ?))"
-            )
-            title_params: list[object] = [f"%{escape_like(title_hint)}%", title_hint]
+            title_expr = f"litkit_word_match({title_norm}, ?)"
+            title_params: list[object] = [title_hint]
         else:
             title_expr = f"{title_norm} LIKE ? ESCAPE '\\'"
             title_params = [f"%{escape_like(title_hint)}%" if title_hint else "%"]

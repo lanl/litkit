@@ -8,6 +8,8 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from litkit.db.normalization import register_search_normalizer
+
 if TYPE_CHECKING:
     from litkit.config.paths import WorkspacePaths
 
@@ -64,6 +66,7 @@ def connect_db(
         check_same_thread=False,
         isolation_level=isolation,
     )
+    register_search_normalizer(conn)
     conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
     
     return conn

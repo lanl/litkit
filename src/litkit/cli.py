@@ -1716,6 +1716,7 @@ def main():
     ap.add_argument(
         "--allow-global-lexical",
         action="store_true",
+        default=None,
         help="Allow lexical boost without a candidate-paper filter (also respects LITKIT_ALLOW_GLOBAL_LEXICAL=1).",
     )
     ap.add_argument(
