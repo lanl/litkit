@@ -16,11 +16,20 @@ _STOPWORDS = {
     "whose", "why", "how", "are", "is", "was", "were", "be", "been",
     "being", "of", "on", "in", "to", "a", "an", "as", "by", "at", "it",
     "its", "their", "them", "we", "you", "i", "can", "did", "not", "may",
-    "has", "had", "but", "all", "one", "use", "will",
+    "has", "had", "but", "one", "use", "will",
 }
+# "all" is deliberately absent: as "ALL" it is acute lymphoblastic leukemia.
 
 _ACRONYM_MAX_LEN = 4
 _ALPHA_WORD_RE = re.compile(r"[A-Za-z]+")
+# Lowercase plural "s" on an all-caps token ("TLRs", "RCTs", "CD4s").
+_CAPS_PLURAL_S_RE = re.compile(r"(?<=[A-Z0-9])s\b")
+# In all-caps text, a word this long with 2+ vowels reads as ordinary prose
+# (LYMPHOMA, SIGNALING, CANCER), while long acronyms are usually vowel-poor
+# (CRISPR, NSCLC, VEGFR). Five-letter words are ambiguous (COVID vs TUMOR), so
+# they are not evidence either way.
+_PROSE_WORD_MIN_LEN = 6
+_VOWELS = frozenset("AEIOU")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*")
 _EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[A-Za-z0-9])[\u2012\u2013](?=[A-Za-z0-9])")
 
@@ -59,17 +68,37 @@ def _normalize_for_tokenize(s: str) -> str:
     return out.replace("\u2012", " ").replace("\u2013", " ")
 
 
+def _is_prose_word(word: str) -> bool:
+    """Whether an all-caps word reads as ordinary prose rather than an acronym."""
+    lowered = word.lower()
+    if lowered in _STOPWORDS and lowered != "and":
+        return True
+    return len(word) >= _PROSE_WORD_MIN_LEN and sum(ch in _VOWELS for ch in word.upper()) >= 2
+
+
 def _is_all_caps_prose(s: str) -> bool:
-    """Detect all-caps sentences/headings where uppercase does not mark acronyms."""
-    if any(ch.isascii() and ch.islower() for ch in s):
+    """Detect all-caps sentences/headings where uppercase does not mark acronyms.
+
+    True only when the text has no lowercase ASCII letters (ignoring the plural
+    "s" of tokens like "TLRs") and contains a stopword or a long, vowel-rich word:
+    "WHAT IS THE ROLE OF RNA" and "B CELL LYMPHOMA" are prose, while keyword
+    queries such as "EGFR NSCLC" or "HIV CRISPR" keep their acronyms.
+    """
+    if any(ch.isascii() and ch.islower() for ch in _CAPS_PLURAL_S_RE.sub("", s)):
         return False
-    words = [w for w in _ALPHA_WORD_RE.findall(s) if len(w) >= 2]
-    if not words:
-        return False
-    return any(
-        (w.lower() in _STOPWORDS and w.lower() != "and") or len(w) > _ACRONYM_MAX_LEN
-        for w in words
-    )
+    return any(_is_prose_word(w) for w in _ALPHA_WORD_RE.findall(s) if len(w) >= 2)
+
+
+def _acronym_stem(token: str) -> str | None:
+    """Return the 3-4 character all-caps acronym in a token, or None.
+
+    A lowercase plural "s" is dropped ("TLRs" -> "TLR") so the term also matches
+    the singular and numbered forms in the corpus.
+    """
+    stem = token[:-1] if len(token) > 3 and token.endswith("s") else token
+    if 3 <= len(stem) <= _ACRONYM_MAX_LEN and stem.isupper():
+        return stem
+    return None
 
 
 def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
@@ -78,8 +107,8 @@ def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
     Applies SQLite-compatible dash and subscript normalization (without NFKC)
     before tokenizing ASCII alphanumeric/hyphen/underscore words of at least 3
     characters, checking uppercase status before lowercasing. All-uppercase
-    3-4 character tokens are flagged as acronyms unless the input is all-caps
-    prose.
+    3-4 character tokens, and their lowercase-"s" plurals, are flagged as
+    acronyms unless the input is all-caps prose.
     """
     normalized = _normalize_for_tokenize(s)
     allow_acronyms = not _is_all_caps_prose(normalized)
@@ -88,13 +117,14 @@ def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
     for w in _TOKEN_RE.findall(normalized):
         if len(w) < 3:
             continue
-        lowered = w.lower()
-        if lowered in _STOPWORDS or lowered in seen:
+        stem = _acronym_stem(w) if allow_acronyms else None
+        term = (stem or w).lower()
+        if term in _STOPWORDS or term in seen:
             continue
-        is_acronym = allow_acronyms and w.isupper() and len(w) <= _ACRONYM_MAX_LEN
+        is_acronym = stem is not None
         if len(w) >= 5 or is_acronym or any(ch.isdigit() for ch in w) or "_" in w or "-" in w:
-            seen.add(lowered)
-            out.append((lowered, is_acronym))
+            seen.add(term)
+            out.append((term, is_acronym))
     return out
 
 
@@ -106,7 +136,8 @@ def query_terms(s: str) -> list[str]:
     filters out stopwords, and lowercases kept terms while preserving order.
     Keeps tokens that are:
     - 5+ characters long
-    - 3-4 character all-uppercase acronyms (unless input is all-caps prose)
+    - 3-4 character all-uppercase acronyms, plural "s" dropped (unless input
+      is all-caps prose)
     - Contain digits
     - Contain underscores or hyphens
 

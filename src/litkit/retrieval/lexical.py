@@ -38,15 +38,29 @@ if TYPE_CHECKING:
 
 @lru_cache(maxsize=256)
 def _word_boundary_re(term: str) -> re.Pattern[str]:
-    # Require ASCII alphanumeric boundaries (matching _TOKEN_RE) so short
-    # acronyms match 'RNA-seq', '(HIV)', and 'TNFα' without matching 'journal'.
-    return re.compile(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])")
+    # ASCII alphanumeric boundaries (matching _TOKEN_RE), so 'rna' matches
+    # 'RNA-seq', '(RNA)' and 'TNFα' but not 'journal' or 'internal'. An
+    # optional plural "s", inhibitor "i", or number (plus one letter) suffix keeps
+    # forms such as 'RNAs', 'RNAi', 'ACEi', 'TLR4', 'JAK2/STAT3' and 'STAT5a'.
+    # IGNORECASE with ASCII mirrors SQLite's ASCII-only lower().
+    return re.compile(
+        rf"(?<![A-Za-z0-9]){re.escape(term)}(?:s|i|[0-9]+[A-Za-z]?)?(?![A-Za-z0-9])",
+        re.IGNORECASE | re.ASCII,
+    )
 
 
-def _word_match(text: str | None, term: str | None) -> int:
-    if not text or not term:
+def _word_match(text: object, term: object) -> int:
+    """SQLite function: 1 if ``term`` occurs in ``text`` on word boundaries, else 0.
+
+    Takes the raw column so SQLite evaluates the sqlite_norm_expr() chain only
+    once per row (for the LIKE prefilter). Of that chain, only soft-hyphen
+    removal can change which characters are adjacent to a term, so it is the
+    only replacement repeated here; Unicode dashes and subscript digits act as
+    boundaries either way.
+    """
+    if not isinstance(text, str) or not isinstance(term, str) or not text or not term:
         return 0
-    return 1 if _word_boundary_re(term).search(text) else 0
+    return 1 if _word_boundary_re(term).search(text.replace("\u00ad", "")) else 0
 
 
 def _needs_word_boundary(norm_term: str) -> bool:
@@ -129,7 +143,7 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
     Prioritizes:
     1. Terms with digits (H1N1, IL-6, CD4) or hyphens/underscores (P-gp, a_b)
     2. Long terms (config.min_term_length+) as fallback when tier 1 is empty
-    3. 3-4 character all-uppercase acronyms (HIV, EGFR), ordered after higher
+    3. 3-4 character all-uppercase acronyms (HIV, EGFR; TLRs -> tlr), ordered after higher
        tiers so they never crowd out digit/hyphen terms or disable fallback
 
     Args:
@@ -216,7 +230,7 @@ class SqliteLexicalBackend:
             like_param = f"%{escape_like(nt)}%"
             if _needs_word_boundary(nt):
                 like_parts.append(
-                    f"({norm} LIKE ? ESCAPE '\\' AND litkit_word_match({norm}, ?))"
+                    f"({norm} LIKE ? ESCAPE '\\' AND litkit_word_match(c.text, ?))"
                 )
                 params.extend([like_param, nt])
             else:
@@ -229,7 +243,7 @@ class SqliteLexicalBackend:
         title_norm = sqlite_norm_expr("p.title")
         if title_hint and _needs_word_boundary(title_hint):
             title_expr = (
-                f"({title_norm} LIKE ? ESCAPE '\\' AND litkit_word_match({title_norm}, ?))"
+                f"({title_norm} LIKE ? ESCAPE '\\' AND litkit_word_match(p.title, ?))"
             )
             title_params: list[object] = [f"%{escape_like(title_hint)}%", title_hint]
         else:

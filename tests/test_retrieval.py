@@ -51,6 +51,11 @@ def test_query_terms_keeps_uppercase_acronyms():
         "hiv",
         "methyltransferase",
     ]
+    # ALL (acute lymphoblastic leukemia) is an acronym, not a stopword.
+    assert query_terms("ALL") == ["all"]
+    # Plural acronyms keep their 3-4 letter stem, so they also match singular forms.
+    assert query_terms("Do TLRs, RCTs and GPCRs agree?") == ["tlr", "rct", "gpcr", "agree"]
+    assert query_terms("HIV and HIVs") == ["hiv"]
 
 
 def test_query_terms_handles_edge_cases_and_unicode():
@@ -119,6 +124,13 @@ def test_find_rare_terms_keeps_uppercase_acronyms():
     assert find_rare_terms("WHAT IS THE ROLE OF TNF\u03b1 IN CELL SIGNALING?", cfg) == ["signaling"]
     assert find_rare_terms("CAN HIV BIND EGFR?", cfg) == []
     assert find_rare_terms("B CELL LYMPHOMA", cfg) == []
+    # All-caps keyword queries keep their acronyms: long acronyms are vowel-poor
+    # (NSCLC, VEGFR, CRISPR), so unlike LYMPHOMA they do not mark the text as prose.
+    assert find_rare_terms("EGFR NSCLC", cfg) == ["egfr"]
+    assert find_rare_terms("VEGFR HCC", cfg) == ["hcc"]
+    assert find_rare_terms("HIV CRISPR", cfg) == ["hiv"]
+    # A plural acronym's lowercase "s" does not make all-caps prose look mixed-case.
+    assert find_rare_terms("WHAT IS THE ROLE OF TLRs IN SEPSIS?", cfg) == []
     assert find_rare_terms("Roles of PROTEIN KINASE in CANCER", cfg) == []
     assert find_rare_terms("CANCER and cancer", cfg) == []
     assert find_rare_terms("cancer and CANCER", cfg) == []
@@ -127,6 +139,18 @@ def test_find_rare_terms_keeps_uppercase_acronyms():
     assert find_rare_terms("A JAK/STAT pathway", cfg) == ["jak", "stat"]
     assert find_rare_terms("I study HIV and RNA", cfg) == ["hiv", "rna"]
     assert find_rare_terms("CRISPR ELISA HIV assay", cfg) == ["hiv"]
+    # ALL (acute lymphoblastic leukemia) is searched like any other acronym.
+    assert find_rare_terms("What is the prognosis of pediatric ALL?", cfg) == [
+        "prognosis",
+        "pediatric",
+        "all",
+    ]
+    assert find_rare_terms("ALL vs AML outcomes", cfg) == ["all", "aml"]
+    # Plural acronyms in the question are searched by their stem.
+    assert find_rare_terms("Do TLRs sense RNA viruses?", cfg) == ["tlr", "rna"]
+    # Known limitation: a 3-4 letter word written in caps for emphasis in a mixed-case
+    # question cannot be told apart from an acronym, so it is searched (word-bounded).
+    assert find_rare_terms("What is the ROLE of HIV?", cfg) == ["role", "hiv"]
     # Em dashes and superscripts do not create bogus rare terms that kill fallback.
     assert find_rare_terms(
         "What causes fibrosis\u2014specifically methyltransferase dysregulation?", cfg
@@ -279,21 +303,34 @@ def test_lexical_search_word_boundaries_for_short_acronyms(tmp_path):
         "INSERT INTO chunks(id, paper_id, ord, text) VALUES (?, ?, ?, ?)",
         [
             (10, 1, -1, "Published in this journal as an internal alternative control."),
-            (11, 1, 0, "Carcinoma and cardiac carbon studies on archived surface data."),
+            (11, 1, 0, "Carcinoma and cardiac carbon statistics on archived surface data."),
             (12, 2, 0, "RNA-seq confirms RNA splicing in CAR T cells."),
             (13, 2, 1, "ACE inhibition blocks (HIV) and HIV-1 entry."),
             (14, 2, 2, "TNF\u03b1 and IFN\u03b3 regulate signaling."),
+            # Plural, numbered, and inhibitor forms of an acronym still match.
+            (15, 2, 3, "JAK2/STAT3 and TLR4 signaling drive CARs."),
+            (16, 2, 4, "Long noncoding RNAs, RNAi, HIV1 isolates and ACEi therapy."),
+            # A soft hyphen inside the acronym is ignored, as in sqlite_norm_expr();
+            # a lowercase prefix ("mRNA") is a different word.
+            (17, 2, 5, "mRNA vaccines elicit anti\u2011H\u00adIV responses."),
         ],
     )
     conn.commit()
     try:
         backend = SqliteLexicalBackend(conn, load_temp_candidates)
-        assert backend.search(["rna"], None, LexicalConfig()).chunk_ids == [12]
-        assert backend.search(["car"], None, LexicalConfig()).chunk_ids == [12]
-        assert backend.search(["hiv"], None, LexicalConfig()).chunk_ids == [13]
-        assert backend.search(["ace"], None, LexicalConfig()).chunk_ids == [13]
-        assert backend.search(["tnf"], None, LexicalConfig()).chunk_ids == [14]
-        assert backend.search(["ifn"], None, LexicalConfig()).chunk_ids == [14]
+
+        def ids(term):
+            return backend.search([term], None, LexicalConfig()).chunk_ids
+
+        assert ids("rna") == [12, 16]
+        assert ids("car") == [12, 15]
+        assert ids("hiv") == [13, 16, 17]
+        assert ids("ace") == [13, 16]
+        assert ids("tnf") == [14]
+        assert ids("ifn") == [14]
+        assert ids("jak") == [15]
+        assert ids("stat") == [15]
+        assert ids("tlr") == [15]
     finally:
         conn.close()
 
