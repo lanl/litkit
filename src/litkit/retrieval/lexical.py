@@ -200,11 +200,12 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
     long_terms = []
     acronyms = []
     measurements = []
-    for spelling in _query_spellings(question):
+    for index, spelling in enumerate(_query_spellings(question)):
         # A possible citation on “patients¹” must leave the long-term fallback
         # available in the citation reading of “methyltransferase in patients¹”.
         technical = []
         descriptive = []
+        spelling_acronyms = []
         for term, acronym in _extract_query_terms(spelling):
             lowered = term.lower()
             if _MEASUREMENT_RE.fullmatch(term):
@@ -215,7 +216,21 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
                 if len(lowered) >= config.min_term_length:
                     descriptive.append(lowered)
                 if acronym:
-                    acronyms.append(lowered)
+                    spelling_acronyms.append(lowered)
+        if index:
+            # For a leading note on an acronym (¹HIV), search HIV before the
+            # possible numbered alias. A literal 1HIV is present in both views.
+            preferred = []
+            for term in primary:
+                plain = term.lstrip("0123456789")
+                if plain != term and term not in technical:
+                    if plain.endswith("s") and plain[:-1] in spelling_acronyms:
+                        plain = plain[:-1]
+                    if plain in spelling_acronyms:
+                        preferred.append(plain)
+                preferred.append(term)
+            primary = preferred
+        acronyms.extend(spelling_acronyms)
         if technical:
             primary.extend(technical)
         else:

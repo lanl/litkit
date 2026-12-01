@@ -563,6 +563,40 @@ def test_leading_footnote_preserves_query_and_stored_acronym_boundaries(lexical_
         assert backend.search(terms, None, config).chunk_ids == [21, 20]
 
 
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("How was ¹HIV diagnosed?", 20),
+        ("How was ¹COPD diagnosed?", 21),
+        ("¹We studied methyltransferase activity.", 22),
+        ("¹In methyltransferase assays, what changed?", 22),
+        ("¹Methods to quantify methyltransferase activity.", 22),
+        ("How is ¹¹⁵In detected?", 23),
+    ],
+)
+@pytest.mark.parametrize("max_terms", [1, 8])
+def test_leading_notes_keep_acronyms_and_prose_subjects(lexical_db, question, expected, max_terms):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [
+            (20, 20, "HIV diagnosis."),
+            (21, 21, "COPD diagnosis."),
+            (22, 22, "Methyltransferase activity."),
+            (23, 23, "A rare 115In isotope."),
+            (24, 24, "Unrelated specimen codes 1we, 1methods and 1in."),
+        ],
+    )
+    config = LexicalConfig(max_terms=max_terms)
+    terms = find_rare_terms(question, config)
+    result = SqliteLexicalBackend(lexical_db, load_temp_candidates).search(terms, None, config)
+    assert result.chunk_ids == [expected]
+
+
+def test_literal_numbered_acronym_keeps_its_priority():
+    config = LexicalConfig(max_terms=1)
+    assert find_rare_terms("How was 1HIV diagnosed in HIV cases with marker²?", config) == ["1hiv"]
+
+
 @pytest.mark.parametrize("spelling", ["EGFRᵃ", "EGFR™", "ＥＧＦＲᵇ"])
 def test_alphabetic_superscripts_are_searchable_in_questions_bodies_and_titles(
     lexical_db, spelling
