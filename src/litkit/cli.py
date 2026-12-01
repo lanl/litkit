@@ -55,6 +55,7 @@ def _version_banner() -> str:
 # Only imports needed BEFORE argparse runs (for --help/--version) are at module level.
 # Other stdlib imports are deferred to their use sites to minimize import-time side effects.
 import argparse
+import logging
 import threading
 from pathlib import Path
 from typing import Any, Iterator
@@ -268,9 +269,6 @@ def _load_heavy_deps() -> None:
             **vars(modules),  # Merge all module exports
         )
 
-
-
-# logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
 
 def deps() -> SimpleNamespace:
@@ -1598,6 +1596,7 @@ def get_chunks(conn, ids: list[int]) -> list[dict[str, Any]]:
 # -------------------- Main --------------------
 def main():
     """CLI entry point."""
+    logging.basicConfig(format="%(levelname)s %(name)s: %(message)s")
     # Windows pipes default to the ANSI code page, which can lose scientific text.
     if (
         os.name == "nt"

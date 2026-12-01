@@ -21,7 +21,6 @@ from litkit.index import (
     faiss_load,
     unwrap_core_and_kind,
     kind_and_core,
-    extract_ivf,
 )
 from litkit.build.helpers import ensure_parent
 from litkit.progress import eprint as _eprint
@@ -238,7 +237,7 @@ def load_or_create_chunk_index(
     
     if chunk_index_path.exists():
         chunk_index = faiss_load(chunk_index_path)
-        _, core = kind_and_core(chunk_index)
+        kind, core = kind_and_core(chunk_index)
         mt = getattr(core, "metric_type", faiss.METRIC_INNER_PRODUCT)
         
         if mt != faiss.METRIC_INNER_PRODUCT:
@@ -254,24 +253,22 @@ def load_or_create_chunk_index(
                     faiss_save(chunk_index, chunk_index_path)
         
         # Check if IVF-PQ needs training
-        ivf = extract_ivf(chunk_index)
-        if isinstance(ivf, faiss.IndexIVFPQ) and not getattr(ivf, "is_trained", False):
+        # FAISS can expose the inner IVFPQ as its IndexIVF base class.
+        if kind == "ivf" and not core.is_trained:
             _eprint(
                 "[train] WARNING: chunks index is IVFPQ but untrained; "
                 "ignoring stale trained flag and retraining."
             )
-            _clear_trained_flag(chunk_trained_flag)
             needs_training = True
     else:
         if chunks_index == "flat":
             base = flat_ip_index(chunk_dim)
             chunk_index = faiss.IndexIDMap2(base)
-            _clear_trained_flag(chunk_trained_flag)
-            ensure_parent(chunk_index_path)
-            
             if is_faiss_writer:
                 with FileLock(db_lock_path), FileLock(faiss_lock_path):
-                    faiss_save(chunk_index, chunk_index_path)
+                    ensure_parent(chunk_index_path)
+                    faiss_save_force(chunk_index, chunk_index_path)
+                    _clear_trained_flag(chunk_trained_flag)
             else:
                 raise RuntimeError(
                     "CHUNK index does not exist. Start a writer with --faiss-writer "

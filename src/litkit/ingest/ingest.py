@@ -46,8 +46,8 @@ import re
 import tarfile
 import threading
 from collections.abc import Iterable, Iterator
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack, contextmanager
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import closing, contextmanager
 from pathlib import Path, PureWindowsPath
 from typing import IO, Any, NotRequired, TypedDict
 
@@ -97,7 +97,7 @@ def _open_tar_safely(tar_path: str | Path):
     """Open a tar (any compression). Yields None if unreadable and then logs a warning."""
     try:
         tf = tarfile.open(str(tar_path), mode="r:*")
-    except (tarfile.TarError, OSError) as e:
+    except (tarfile.TarError, OSError, EOFError) as e:
         logger.warning("[tar] skipping unreadable shard %s: %s", tar_path, e)
         yield None
         return
@@ -273,7 +273,9 @@ def parse_xml_fileobj(fobj: IO[bytes], member_name: str = "") -> ArticleMeta | N
 
 def _parse_tree(tree: etree._ElementTree, member_name: str) -> ArticleMeta | None:
     root = tree.getroot()
-    rootname = etree.QName(root).localname.lower() if root is not None else ""
+    if root is None:
+        return None
+    rootname = etree.QName(root).localname.lower()
     meta = parse_jats(tree, member_name) if rootname == "article" else parse_pubmed(tree)
     # Fallback: sometimes PubMed-ish roots still contain JATS sections
     if not (meta["title"] or meta["abstract"]):
@@ -384,23 +386,14 @@ def iter_tar_paths(
     """
 
     def _resolve_token(tok: str, base: Path) -> Path | None:
-        tok = tok.strip()
-        if not tok:
-            return None
-        p = Path(tok)
-        if p.is_absolute():
-            return p if p.exists() and _is_tar_path(p) else None
         candidate = base / tok
-        if candidate.exists() and _is_tar_path(candidate):
-            return candidate
-        # If no suffix was provided, try common tar compressions.
-        if candidate.suffix == "":
-            for ext in _TAR_EXTS:
-                c3 = Path(str(candidate) + ext)
-                if c3.exists() and _is_tar_path(c3):
-                    return c3
+        if _is_tar_path(candidate):
+            return candidate if candidate.is_file() else None
+        for ext in _TAR_EXTS:
+            archive = Path(f"{candidate}{ext}")
+            if archive.is_file():
+                return archive
         return None
-
 
     if manifest is not None:
         mf = Path(manifest)
@@ -433,93 +426,55 @@ def iter_tar_paths(
             yield p
 
 
+def _iter_xml_members(tf: tarfile.TarFile, exts: Iterable[str]) -> Iterator[tarfile.TarInfo]:
+    suffixes = tuple(ext.lower() for ext in exts)
+    while True:
+        try:
+            member = tf.next()
+        except (tarfile.TarError, OSError, EOFError) as e:
+            logger.warning("[tar] error iterating %s: %s", tf.name, e)
+            return
+        if member is None:
+            return
+        # Python 3.12 caches every header even with next(). We only extract
+        # regular files by TarInfo, so later members need no name lookup.
+        tf.members.clear()
+        if member.isfile() and member.name.lower().endswith(suffixes):
+            yield member
+
+
 def iter_tar_xml_member_names(
     tar_path: str | Path,
     exts: Iterable[str] = _XML_EXTS,
 ) -> Iterator[str]:
     """Iterate member names inside a tar that look like XML, streaming safely."""
-    lower_exts = tuple(e.lower() for e in exts)
-    stack = ExitStack()
-    try:
-        tf = stack.enter_context(_open_tar_safely(tar_path))
-        if tf is None:
-            return  # unreadable: yield nothing
-
-        # Stream through the archive without loading all headers into memory.
-        # TarFile.next() returns the next TarInfo or None at EOF.
-        while True:
-            try:
-                m = tf.next()  # type: ignore[attr-defined]
-            except (tarfile.TarError, OSError) as e:
-                logger.warning("[tar] error iterating %s: %s", tar_path, e)
-                break
-            if m is None:
-                break
-            if m.isfile() and m.name.lower().endswith(lower_exts):
-                yield m.name
-    finally:
-        stack.close()
+    with _open_tar_safely(tar_path) as tf:
+        if tf is not None:
+            for member in _iter_xml_members(tf, exts):
+                yield member.name
 
 
 def count_tar_xml_members(tar_path: str | Path, exts: Iterable[str] = _XML_EXTS) -> int:
     """Count XML/NXML members in a tar/tgz."""
-    lower_exts = tuple(e.lower() for e in exts)
-    stack = ExitStack()
-    try:
-        tf = stack.enter_context(_open_tar_safely(tar_path))
-        if tf is None:
-            return 0
-        count = 0
-        while True:
-            try:
-                m = tf.next()  # stream headers without loading full table
-            except (tarfile.TarError, OSError):
-                break
-            if m is None:
-                break
-            if m.isfile() and m.name.lower().endswith(lower_exts):
-                count += 1
-        return count
-    finally:
-        stack.close()
+    return sum(1 for _ in iter_tar_xml_member_names(tar_path, exts))
 
 
 def iter_tar_xml_streams(
     tar_path: str | Path,
     exts: Iterable[str] = _XML_EXTS,
 ) -> Iterator[tuple[tarfile.TarInfo, IO[bytes]]]:
-    lower_exts = tuple(e.lower() for e in exts)
-    stack = ExitStack()
-    try:
-        tf = stack.enter_context(_open_tar_safely(tar_path))
+    with _open_tar_safely(tar_path) as tf:
         if tf is None:
             return
-        while True:
+        for member in _iter_xml_members(tf, exts):
             try:
-                m = tf.next()
-            except (tarfile.TarError, OSError) as e:
-                logger.warning("[tar] error iterating %s: %s", tar_path, e)
-                break
-            if m is None:
-                break
-            if not (m.isfile() and m.name.lower().endswith(lower_exts)):
+                stream = tf.extractfile(member)
+            except (tarfile.TarError, OSError, EOFError) as e:
+                logger.warning("[tar] cannot extract %s from %s: %s", member.name, tar_path, e)
                 continue
-            try:
-                f = tf.extractfile(m)
-            except (tarfile.TarError, OSError) as e:
-                logger.warning("[tar] cannot extract %s from %s: %s", m.name, tar_path, e)
-                continue
-            if f is None:
-                continue
-            try:
-                yield m, f
-            finally:
-                try:
-                    f.close()
-                except Exception:
-                    pass
-    finally:
-        stack.close()
+            if stream is not None:
+                with stream:
+                    yield member, stream
 
 
 # -------------------------------
@@ -616,107 +571,44 @@ def parallel_iter_tar_articles(
     - Uncompressed .tar files allow faster I/O since no decompression is needed.
     - XML parsing (lxml) releases the GIL during C operations, so threading
       provides real parallelism.
-    - With yield_in_order=True, uses a reorder buffer to preserve tar order.
     - Memory usage is bounded: O(workers * 4) results buffered at most.
     """
-    import heapq
-    
-    lower_exts = tuple(e.lower() for e in exts)
+    max_pending = workers * 4
+    with (
+        closing(iter_tar_xml_streams(tar_path, exts)) as streams,
+        ThreadPoolExecutor(max_workers=workers) as pool,
+    ):
+        pending = {}  # Insertion order is tar order, including unsuccessful parses.
+        while True:
+            while len(pending) < max_pending:
+                item = next(streams, None)
+                if item is None:
+                    break
+                member, stream = item
+                try:
+                    data = stream.read()
+                except (tarfile.TarError, OSError, EOFError) as e:
+                    logger.warning("[tar] cannot read %s from %s: %s", member.name, tar_path, e)
+                    continue
+                future = pool.submit(_parse_xml_bytes, data, member.name)
+                pending[future] = TarMemberMeta(member.name, member.size, member.mtime)
 
-    with _open_tar_safely(tar_path) as tf:
-        if tf is None:
-            return
-
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {}  # future -> (sequence, meta)
-            pending_count = 0
-            max_pending = workers * 4  # limit memory: ~4 XMLs per worker in flight
-            
-            # For in-order yielding
-            sequence = 0  # monotonically increasing submission order (tar order)
-            next_yield_seq = 0  # next sequence number to yield
-            result_heap: list[tuple[int, TarMemberMeta, ArticleMeta]] = []  # (seq, meta, article)
-            eof_reached = False
-
-            while True:
-                # Submit new work while under the limit and not at EOF
-                while not eof_reached and pending_count < max_pending:
-                    try:
-                        m = tf.next()
-                    except (tarfile.TarError, OSError) as e:
-                        logger.warning("[tar] error iterating %s: %s", tar_path, e)
-                        m = None
-                    if m is None:
-                        eof_reached = True
-                        break
-                    if not (m.isfile() and m.name.lower().endswith(lower_exts)):
-                        continue
-                    try:
-                        f = tf.extractfile(m)
-                        if f is None:
-                            continue
-                        data = f.read()
-                        f.close()
-                    except (tarfile.TarError, OSError) as e:
-                        logger.warning("[tar] cannot extract %s: %s", m.name, e)
-                        continue
-
-                    meta = TarMemberMeta(
-                        name=m.name,
-                        size=int(getattr(m, "size", 0)),
-                        mtime=float(getattr(m, "mtime", 0.0) or 0.0),
-                    )
-                    fut = pool.submit(_parse_xml_bytes, data, m.name)
-                    futures[fut] = (sequence, meta)
-                    sequence += 1
-                    pending_count += 1
-
-                if not futures:
-                    # Drain any remaining buffered results (in-order mode)
-                    if yield_in_order:
-                        while result_heap:
-                            _, meta, article = heapq.heappop(result_heap)
-                            yield (meta, article)
-                    break  # no more work
-
-                # Collect completed results
-                done_futures = [f for f in futures if f.done()]
-                if not done_futures:
-                    # Wait for at least one to complete
-                    import concurrent.futures
-                    done, _ = concurrent.futures.wait(
-                        futures.keys(),
-                        return_when=concurrent.futures.FIRST_COMPLETED
-                    )
-                    done_futures = list(done)
-
-                for fut in done_futures:
-                    seq, meta = futures.pop(fut)
-                    pending_count -= 1
-                    try:
-                        result, _tid = fut.result()
-                        if result is not None:
-                            if yield_in_order:
-                                # Buffer for in-order yielding
-                                heapq.heappush(result_heap, (seq, meta, result))
-                            else:
-                                # Original behavior: yield immediately
-                                yield (meta, result)
-                    except Exception as e:
-                        logger.warning("[parse] error parsing %s: %s", meta.name, e)
-                        if yield_in_order:
-                            # Must track failed parses to not block the sequence
-                            # We increment next_yield_seq when we would have yielded this
-                            # Since result is None, we skip it but advance the sequence
-                            heapq.heappush(result_heap, (seq, meta, None))  # type: ignore
-                
-                # Yield buffered results in order
-                if yield_in_order:
-                    while result_heap and result_heap[0][0] == next_yield_seq:
-                        _, meta, article = heapq.heappop(result_heap)
-                        next_yield_seq += 1
-                        if article is not None:
-                            yield (meta, article)
+            if not pending:
+                return
+            if yield_in_order:
+                # Waiting on the oldest also bounds completed results behind a slow member.
+                ready = (next(iter(pending)),)
+            else:
+                ready, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in ready:
+                meta = pending.pop(future)
+                try:
+                    article, _ = future.result()
+                except Exception as e:
+                    logger.warning("[parse] error parsing %s: %s", meta.name, e)
+                    continue
+                if article is not None:
+                    yield meta, article
 
 
 # Public API

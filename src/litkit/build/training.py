@@ -20,7 +20,7 @@ from litkit.index import (
     flat_ip_index,
     ivfpq_index,
     safe_pq_m,
-    faiss_save,
+    faiss_save_force,
     auto_set_nprobe,
     PQ_BITS,
 )
@@ -245,17 +245,20 @@ def train_ivfpq_index(
         texts_buf.clear()
     
     samples_prog.finish()
-    
-    # Handle no training data case
+
+    def flat_fallback() -> faiss.Index:
+        index = faiss.IndexIDMap2(flat_ip_index(chunk_dim))
+        if is_faiss_writer:
+            with FileLock(db_lock_path), FileLock(faiss_lock_path):
+                ensure_parent(chunk_index_path)
+                faiss_save_force(index, chunk_index_path)
+                _clear_trained_flag(chunk_trained_flag)
+        return index
+
     if not X_train_list:
         _eprint("[train] WARNING: no chunk texts found for training; falling back to FLAT index")
-        base = flat_ip_index(chunk_dim)
-        chunk_index = faiss.IndexIDMap2(base)
-        _clear_trained_flag(chunk_trained_flag)
-        if is_faiss_writer:
-            faiss_save(chunk_index, chunk_index_path)
-        return chunk_index
-    
+        return flat_fallback()
+
     # Prepare training data
     X_train = np.vstack(X_train_list)
     if X_train.shape[0] > train_samples:
@@ -263,8 +266,7 @@ def train_ivfpq_index(
     
     n_train = int(X_train.shape[0])
     _eprint(f"[train] chunk training samples: target={train_samples} collected={n_train}")
-    ensure_parent(chunk_index_path)
-    
+
     # Training decision tree
     pq_bits = PQ_BITS
     k = 1 << pq_bits
@@ -275,14 +277,8 @@ def train_ivfpq_index(
     # Check if we have enough data for IVF-PQ
     if n_train < max(min_for_micro, min_for_pq, 100 * m_candidate):
         _eprint(f"[train] not enough samples for IVF-PQ (n={n_train}); using FLAT IP")
-        base = flat_ip_index(chunk_dim)
-        chunk_index = faiss.IndexIDMap2(base)
-        if is_faiss_writer:
-            with FileLock(db_lock_path), FileLock(faiss_lock_path):
-                faiss_save(chunk_index, chunk_index_path)
-        _clear_trained_flag(chunk_trained_flag)
-        return chunk_index
-    
+        return flat_fallback()
+
     # Choose nlist with data-aware caps
     eff_nlist = _effective_nlist(n_train, ivf_nlist, user_forced=ivf_nlist_forced)
     max_by_samples = max(1, n_train // 40)
@@ -293,14 +289,8 @@ def train_ivfpq_index(
     # Re-check adequacy with final nlist
     if eff_nlist < 8 or n_train < max(min_for_pq, 50 * eff_nlist, 100 * m_candidate):
         _eprint(f"[train] nlist/m under-sampled (n={n_train}, nlist={eff_nlist}, m={m_candidate}); using FLAT IP")
-        base = flat_ip_index(chunk_dim)
-        chunk_index = faiss.IndexIDMap2(base)
-        if is_faiss_writer:
-            with FileLock(db_lock_path), FileLock(faiss_lock_path):
-                faiss_save(chunk_index, chunk_index_path)
-        _clear_trained_flag(chunk_trained_flag)
-        return chunk_index
-    
+        return flat_fallback()
+
     # Train IVF-PQ
     m = m_candidate
     if m != pq_m:
@@ -337,32 +327,29 @@ def train_ivfpq_index(
         # Set nprobe
         auto_set_nprobe(new_chunk_index, nprobe)
         chunk_index = faiss.IndexIDMap2(new_chunk_index)
-        
-        # Save and write trained flag
-        if is_faiss_writer:
-            with FileLock(db_lock_path), FileLock(faiss_lock_path):
-                faiss_save(chunk_index, chunk_index_path)
-                
-                _tf_tmp = chunk_trained_flag.with_suffix(".tmp")
-                with open(_tf_tmp, "w") as fh:
-                    fh.write(json.dumps({
+
+    except Exception as e:
+        _eprint(f"[train] WARNING: IVF-PQ training failed ({e}); falling back to FLAT")
+        return flat_fallback()
+
+    if is_faiss_writer:
+        with FileLock(db_lock_path), FileLock(faiss_lock_path):
+            ensure_parent(chunk_index_path)
+            faiss_save_force(chunk_index, chunk_index_path)
+            flag_tmp = chunk_trained_flag.with_suffix(".tmp")
+            with open(flag_tmp, "w") as fh:
+                json.dump(
+                    {
                         "trained_on": int(time.time()),
                         "n": n_train,
                         "nlist": eff_nlist,
                         "m": m,
-                    }, indent=2))
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(_tf_tmp, chunk_trained_flag)
-                maybe_fsync_dir(chunk_trained_flag)
-        
-        return chunk_index
-        
-    except Exception as e:
-        _eprint(f"[train] WARNING: IVF-PQ training failed ({e}); falling back to FLAT")
-        chunk_index = faiss.IndexIDMap2(flat_ip_index(chunk_dim))
-        if is_faiss_writer:
-            with FileLock(db_lock_path), FileLock(faiss_lock_path):
-                faiss_save(chunk_index, chunk_index_path)
-        _clear_trained_flag(chunk_trained_flag)
-        return chunk_index
+                    },
+                    fh,
+                    indent=2,
+                )
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(flag_tmp, chunk_trained_flag)
+            maybe_fsync_dir(chunk_trained_flag)
+    return chunk_index

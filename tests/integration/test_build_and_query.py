@@ -15,6 +15,7 @@ import faiss
 import pytest
 
 from conftest import CORPUS, jats, write_tar
+from litkit.index import faiss_load, kind_and_core
 
 RUNNER = Path(__file__).with_name("run_litkit_fake.py")
 FLAT = ["--chunks-index", "flat", "--papers-index", "flat"]
@@ -464,6 +465,52 @@ def test_compressed_tar_builds_the_same_as_uncompressed(isolated_env, tmp_path, 
     with _db(ws_tar) as a, _db(ws_gz) as b:
         assert b.execute(rows).fetchall() == a.execute(rows).fetchall()
     _assert_db_matches_indexes(ws_gz)
+
+
+def test_manifest_build_continues_past_rootless_xml(isolated_env, tmp_path):
+    archive = write_tar(
+        tmp_path / "baseline.2025-06-26.tar.gz",
+        {
+            "first.xml": jats(**CORPUS["egfr"]),
+            "bad.nxml": "not an article",
+            "last.xml": jats(**CORPUS["malaria"]),
+        },
+    )
+    manifest = tmp_path / "corpus.manifest"
+    manifest.write_text(f"absent.tar\n{archive.name.removesuffix('.tar.gz')}\n")
+    build = ["--build-only", "--faiss-writer", "--tar-manifest", str(manifest), *FLAT]
+    proc = _ok(litkit(isolated_env, "--rebuild", *build))
+    assert "absent.tar" in proc.stderr
+    with _db(isolated_env) as conn:
+        pmcids = set(conn.execute("SELECT pmcid FROM papers"))
+    assert pmcids == {(CORPUS["egfr"]["pmcid"],), (CORPUS["malaria"]["pmcid"],)}
+    before = _chunk_rows(isolated_env)
+    assert len(before) == 4
+    _ok(litkit(isolated_env, "--update", *build))
+    assert _chunk_rows(isolated_env) == before
+    _assert_db_matches_indexes(isolated_env)
+
+
+@pytest.mark.parametrize("bootstrap", [False, True], ids=["new", "reopen-untrained"])
+def test_ivfpq_fallback_indexes_title_only_archive(isolated_env, tmp_path, monkeypatch, bootstrap):
+    archive = write_tar(
+        tmp_path / "titles.tar.gz", {"only.xml": jats(pmcid="PMC99", title="Title only")}
+    )
+    manifest = tmp_path / "corpus.manifest"
+    manifest.write_text(archive.name)
+    args = ["--build-only", "--faiss-writer", "--chunks-index", "ivfpq", "--ivf-nlist", "16"]
+    if bootstrap:
+        monkeypatch.setenv("FAKE_EMBED_DIM", "768")  # Dimensions of the bootstrapped indexes.
+        _ok(litkit(isolated_env, "--init-indices-only", *args))
+        (isolated_env / "indices" / "chunks.trained.json").write_text("stale")
+    mode = "--update" if bootstrap else "--rebuild"
+    proc = _ok(litkit(isolated_env, mode, *args, "--tar-manifest", str(manifest)))
+    assert "no chunk texts found for training" in proc.stderr
+    index = faiss_load(isolated_env / "indices" / "chunks.faiss")
+    assert kind_and_core(index)[0] == "flat"
+    assert index.ntotal == 1
+    assert _count(isolated_env, "SELECT COUNT(*) FROM chunks WHERE in_index=1") == 1
+    assert not (isolated_env / "indices" / "chunks.trained.json").exists()
 
 
 def test_edge_case_members_are_skipped(isolated_env, tiny_corpus):
