@@ -28,6 +28,7 @@ from litkit.db.normalization import register_search_normalizer
 from litkit.retrieval.helpers import (
     _ACRONYM_MAX_LEN,
     _extract_query_terms,
+    _has_digit_or_joiner,
     escape_like,
     normalize_for_search_py,
     sqlite_norm_expr,
@@ -64,6 +65,11 @@ def _has_sql_function(conn: sqlite3.Connection, call: str) -> bool:
     try:
         conn.execute(f"EXPLAIN SELECT {call}").close()
     except sqlite3.OperationalError as exc:
+        # An authorizer may deny this function while allowing other searches.
+        # SQLite has resolved its name and arity. Let the actual query use the
+        # backend's usual error handling if it needs the denied function.
+        if str(exc).startswith("not authorized to use function:"):
+            return True
         if str(exc).startswith(("no such function:", "wrong number of arguments to function ")):
             return False
         raise
@@ -160,7 +166,7 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
     terms = _extract_query_terms(question)
 
     # Priority 1: digits or hyphens/underscores
-    primary = [t for t, _ in terms if any(ch.isdigit() for ch in t) or any(ch in "-_" for ch in t)]
+    primary = [t for t, _ in terms if _has_digit_or_joiner(t)]
     primary_set = set(primary)
 
     # Priority 3: 3-4 char all-uppercase acronyms not already in priority 1

@@ -118,6 +118,8 @@ def test_mixed_script_names_keep_acronyms_and_accented_words():
     ]
     assert query_terms("ÉPIDÉMIE") == ["épidémie"]
     assert find_rare_terms("β-catenin", LexicalConfig()) == ["β-catenin"]
+    assert find_rare_terms("β-catenin研究", LexicalConfig()) == ["β-catenin"]
+    assert find_rare_terms("NF-κB and α2β1", LexicalConfig()) == ["nf-κb", "α2β1"]
 
 
 def test_find_rare_terms_prefers_digits_and_hyphens():
@@ -339,6 +341,37 @@ def test_lexical_search_respects_limit_and_disable(lexical_db):
     assert len(backend.search(["il-6"], None, LexicalConfig(limit=2)).chunk_ids) == 2
     assert backend.search(["il-6"], None, LexicalConfig(enabled=False)).chunk_ids == []
     assert backend.search([], None, LexicalConfig()).chunk_ids == []
+
+
+@pytest.mark.parametrize(
+    ("question", "passage"),
+    [
+        ("BRCA1突变", "Pathogenic variants of BRCA1 increase susceptibility."),
+        ("SARS-CoV-2感染", "A study of SARS-CoV-2 transmission."),
+        ("PD-L1陽性", "PD-L1 staining in tissue."),
+        ("p53突变", "Loss of p53 activity."),
+        ("研究methyltransferase", "Characterizing a methyltransferase."),
+    ],
+)
+def test_mixed_script_query_frontloads_the_latin_term(lexical_db, question, passage):
+    lexical_db.execute("INSERT INTO chunks(id,paper_id,ord,text) VALUES (20,1,20,?)", (passage,))
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    config = LexicalConfig()
+    terms = find_rare_terms(question, config)
+    assert backend.search(terms, None, config).chunk_ids == [20]
+
+
+def test_unused_denied_sql_function_does_not_block_lexical_search(lexical_db):
+    def authorize(action, arg1, arg2, database, trigger):
+        if action == sqlite3.SQLITE_FUNCTION and arg2 == "litkit_word_match":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    lexical_db.set_authorizer(authorize)
+    for _ in range(2):
+        backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+        assert backend.search(["IL-6"], None, LexicalConfig()).chunk_ids == [12, 11, 10, 14, 15]
+        assert backend.search(["RNA"], None, LexicalConfig()).chunk_ids == []
 
 
 def test_unicode_match_and_title_order_on_client_connection(tmp_path):

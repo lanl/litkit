@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Iterator
-from itertools import groupby
+from itertools import groupby, pairwise
 from pathlib import Path
 
 from litkit.db.normalization import fold_search_dashes
@@ -37,7 +37,6 @@ _CAPS_PLURAL_S_RE = re.compile(r"(?<=[A-Z0-9])s\b")
 _PROSE_WORD_MIN_LEN = 6
 _VOWELS = frozenset("AEIOU")
 _TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*")
-_ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*")
 _EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[^\W_])[‒–](?=[^\W_])")
 # A signed exponent or ionic charge must not turn into a high-priority query
 # term ("10⁻³", "Ca²⁺") and displace the longer descriptive words.
@@ -90,17 +89,35 @@ def _non_latin_letter(ch: str) -> bool:
     return not ch.isascii() and ch.isalpha() and not unicodedata.name(ch, "").startswith("LATIN ")
 
 
+def _has_digit_or_joiner(term: str) -> bool:
+    return "-" in term or "_" in term or any(ch.isdigit() for ch in term)
+
+
+def _split_at_script_change(left: str, right: str) -> bool:
+    # A Latin run can stand on its own when pasted beside another script.
+    # Keep an explicit join in β-catenin, but retain the acronym in TNF-α.
+    latin = right if _non_latin_letter(left[0]) else left
+    term = latin.strip("-_")
+    if len(term) < 3:
+        return False
+    if _acronym_stem(term) or _has_digit_or_joiner(term):
+        return True
+    return len(term) >= 5 and left[-1] not in "-_" and right[0] not in "-_"
+
+
 def _query_words(text: str) -> Iterator[str]:
     for word in _TOKEN_RE.findall(text):
-        if word.isascii() or not any(_acronym_stem(t) for t in _ASCII_TOKEN_RE.findall(word)):
+        if word.isascii():
             yield word
             continue
-        # Keep an acronym searchable beside another script (αSMA, TNF-α,
-        # IFNγR, HIV感染). Accented Latin words such as ÉPIDÉMIE stay whole.
-        for _, chars in groupby(word, key=_non_latin_letter):
-            part = "".join(chars).strip("-_")
-            if part:
-                yield part
+        runs = ["".join(chars) for _, chars in groupby(word, key=_non_latin_letter)]
+        start = end = 0
+        for left, right in pairwise(runs):
+            end += len(left)
+            if _split_at_script_change(left, right):
+                yield word[start:end].strip("-_")
+                start = end
+        yield word[start:].strip("-_")
 
 
 def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
@@ -124,7 +141,7 @@ def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
         if term in _STOPWORDS or term in seen:
             continue
         is_acronym = stem is not None
-        if len(w) >= 5 or is_acronym or any(ch.isdigit() for ch in w) or "_" in w or "-" in w:
+        if len(w) >= 5 or is_acronym or _has_digit_or_joiner(w):
             seen.add(term)
             out.append((term, is_acronym))
     return out
