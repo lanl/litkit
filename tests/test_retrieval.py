@@ -548,6 +548,21 @@ def test_leading_isotope_mass_does_not_match_the_unlabelled_compound(lexical_db)
     ).chunk_ids == [21]
 
 
+def test_leading_footnote_preserves_query_and_stored_acronym_boundaries(lexical_db):
+    lexical_db.executemany(
+        "INSERT INTO papers(id,title) VALUES (?,?)", [(4, "Control"), (5, "¹EGFR")]
+    )
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,?,0,?)",
+        [(20, 4, "EGFR expression."), (21, 5, "¹EGFR was measured at baseline.")],
+    )
+    config = LexicalConfig()
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    for query in ("How was EGFR measured?", "How was ¹EGFR measured?"):
+        terms = find_rare_terms(query, config)
+        assert backend.search(terms, None, config).chunk_ids == [21, 20]
+
+
 @pytest.mark.parametrize("spelling", ["EGFRᵃ", "EGFR™", "ＥＧＦＲᵇ"])
 def test_alphabetic_superscripts_are_searchable_in_questions_bodies_and_titles(
     lexical_db, spelling

@@ -40,6 +40,9 @@ _TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*")
 _EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[^\W_])[‒–](?=[^\W_])")
 _SUPERSCRIPT_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
 _NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
+# One-letter element symbols include D and T in isotope notation. A two-letter
+# symbol uses a lowercase second letter, distinguishing a formula from EGFR.
+_FORMULA_RE = re.compile(r"(?:(?:[A-Z][a-z]|[BCDFHIKNOPSTUVWY])\d*)+(?!\w)")
 # Separate numerical powers from identifiers before NFKC flattens their
 # typography. A numeric exponent is not an ordinary integer (10⁶ ≠ 106).
 _DECIMAL = r"\d+(?:[.,]\d+)?"
@@ -64,7 +67,7 @@ def _superscript_pattern(s: str) -> str | None:
     return f"[{re.escape(''.join(sorted(marks)))}]+" if marks else None
 
 
-def _query_superscript(match: re.Match[str], *, as_citation: bool = False) -> str:
+def _query_superscript(match: re.Match[str]) -> str:
     if "⁺" in match[0] or "⁻" in match[0]:
         return " "
     # Standalone powers have been removed. After an identifier's final digit,
@@ -73,14 +76,25 @@ def _query_superscript(match: re.Match[str], *, as_citation: bool = False) -> st
     after = match.string[match.end() : match.end() + 1]
     if not after.isalnum() and (before.isdecimal() or not before.isalnum()):
         return " "
-    # A leading raised number is part of an isotope label such as ¹³CH₄.
-    if as_citation and (not after.isalnum() or (not before.isalnum() and not match[0].isdigit())):
-        return " "
     return unicodedata.normalize("NFKC", match[0])
 
 
-def _cited_reading(s: str, pattern: str) -> str:
-    return re.sub(pattern, lambda m: _query_superscript(m, as_citation=True), s)
+def _cited_reading(s: str, pattern: str, *, keep_isotope_labels: bool = False) -> str:
+    def replace(match: re.Match[str]) -> str:
+        before = s[match.start() - 1] if match.start() else ""
+        after = s[match.end() : match.end() + 1]
+        if before.isalnum() and after.isalnum():
+            return _query_superscript(match)
+        if (
+            keep_isotope_labels
+            and not before.isalnum()
+            and match[0].isdigit()
+            and _FORMULA_RE.match(s, match.end())
+        ):
+            return _query_superscript(match)
+        return " "
+
+    return re.sub(pattern, replace, s)
 
 
 def _query_spellings(s: str) -> tuple[str, ...]:
@@ -104,7 +118,7 @@ def _query_spellings(s: str) -> tuple[str, ...]:
     if not raised:
         return (s,)
     numbered = re.sub(raised, _query_superscript, s)
-    cited = _cited_reading(s, raised)
+    cited = _cited_reading(s, raised, keep_isotope_labels=True)
     return (numbered,) if numbered == cited else (numbered, cited)
 
 
