@@ -40,7 +40,6 @@ Notes:
 
 from __future__ import annotations
 
-import errno
 import io
 import logging
 import re
@@ -389,15 +388,16 @@ def iter_tar_paths(
     def _resolve_token(tok: str, base: Path) -> Path | None:
         candidate = base / tok
         extensions = ("",) if _is_tar_path(candidate) else _TAR_EXTS
+        error_detail = ""
         for ext in extensions:
             archive = Path(f"{candidate}{ext}")
             try:
                 if archive.is_file():
-                    return archive
+                    return archive.resolve()
             except OSError as e:
-                # A longer suffix may exceed the filesystem's filename limit.
-                if e.errno != errno.ENAMETOOLONG:
-                    raise
+                # Another suffix may be readable or short enough for this filesystem.
+                error_detail = f": {e}"
+        logger.warning("[manifest] skipping unresolved entry %r (base=%s)%s", tok, base, error_detail)
         return None
 
     if manifest is not None:
@@ -409,15 +409,9 @@ def iter_tar_paths(
             if not raw:
                 continue
             p = _resolve_token(raw, base)
-            if p:
-                rp = p.resolve(strict=False)      # normalize for de-duplication
-                if rp not in seen:
-                    seen.add(rp)
-                    yield rp                      # preserve manifest order
-            else:
-                logger.warning(
-                    "[manifest] skipping unresolved entry %r (base=%s)", raw, base
-                )
+            if p is not None and p not in seen:
+                seen.add(p)
+                yield p
         return
     
 

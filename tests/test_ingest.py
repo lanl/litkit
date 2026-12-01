@@ -383,6 +383,24 @@ def test_manifest_tries_shorter_suffix_after_overlong_candidate(tmp_path, monkey
     assert "missing.tar" in caplog.text
 
 
+def test_manifest_continues_after_inaccessible_entries_and_suffixes(tmp_path, monkeypatch, caplog):
+    archive = tmp_path / "baseline.2025.tgz"
+    archive.touch()
+    manifest = tmp_path / "m.manifest"
+    manifest.write_text("locked/shard.tar\nbaseline.2025\n")
+    is_file = Path.is_file
+
+    def check_path(path):
+        if path.name in {"shard.tar", "baseline.2025.tar"}:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", check_path)
+    assert list(iter_tar_paths(None, manifest)) == [archive.resolve()]
+    assert "locked/shard.tar" in caplog.text
+    assert "Permission denied" in caplog.text
+
+
 def test_no_dir_and_no_manifest_is_an_error():
     with pytest.raises(ValueError, match="--tar-dir or --tar-manifest"):
         list(iter_tar_paths(None))
