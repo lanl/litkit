@@ -1,7 +1,9 @@
 """Tests for retrieval helpers: query terms, text normalization, LIKE escaping,
 lexical search, ANN/lexical merging, the per-paper cap and nprobe selection."""
 
+import json
 import sqlite3
+from unittest.mock import Mock, patch
 
 import faiss
 import numpy as np
@@ -11,7 +13,7 @@ from litkit.db import chunk_ids_to_paper_ids, connect_db, init_db, load_temp_can
 from litkit.frontload.cap import cap_chunks_per_paper
 from litkit.index import flat_ip_index
 from litkit.index.search import pick_nprobe
-from litkit.retrieval import search_chunks_constrained
+from litkit.retrieval import faiss_search, search_chunks_constrained
 from litkit.retrieval.helpers import (
     escape_like,
     normalize_for_search_py,
@@ -67,7 +69,7 @@ def test_query_terms_handles_edge_cases_and_unicode():
     # All-caps prose does not turn ordinary 3-4 letter words into acronyms.
     assert query_terms("HOW DOES HIV AND EGFR ACT IN THE BODY?") == []
     assert query_terms("WHAT IS THE ROLE OF RNA IN CELL SIGNALING?") == ["signaling"]
-    # Punctuation-only sequences are ignored; trailing hyphens before non-ASCII are dropped.
+    # A Greek variant suffix preserves the underlying acronym.
     assert query_terms("--- ___ TNF-α") == ["tnf"]
     # Em dashes and spaced en dashes separate words; non-spaced en dashes join compounds.
     assert query_terms("What causes fibrosis\u2014specifically methyltransferase?") == [
@@ -82,7 +84,7 @@ def test_query_terms_handles_edge_cases_and_unicode():
         "cells",
         "specifically",
     ]
-    # SQLite-supported hyphens and subscripts normalize; superscripts (no NFKC in SQL) do not.
+    # Hyphens and subscripts normalize. Signed exponents and charges do not become rare terms.
     assert query_terms("Is IL\u20116 and IC\u2085\u2080 of CO\u2082 raised?") == [
         "il-6",
         "ic50",
@@ -91,6 +93,34 @@ def test_query_terms_handles_edge_cases_and_unicode():
     ]
     assert query_terms("concentration 10\u207b\u00b3 M") == ["concentration"]
     assert query_terms("Ca\u00b2\u207a signaling") == ["signaling"]
+
+
+def test_query_terms_normalize_unicode_before_selecting_rare_terms():
+    question = "Do ＥＧＦＲ and CD４ change ﬁbrosis-associated Épidémie markers?"
+    assert query_terms(question) == [
+        "egfr",
+        "cd4",
+        "change",
+        "fibrosis-associated",
+        "épidémie",
+        "markers",
+    ]
+    assert find_rare_terms(question, LexicalConfig()) == ["cd4", "fibrosis-associated", "egfr"]
+    assert find_rare_terms("Épide\u0301miologie", LexicalConfig()) == ["épidémiologie"]
+    assert find_rare_terms("marker²", LexicalConfig()) == ["marker2"]
+    assert query_terms("Michaelis\u00ad–Menten") == ["michaelis-menten"]
+
+
+def test_mixed_script_names_keep_acronyms_and_accented_words():
+    assert find_rare_terms("Does αSMA bind IFNγR in HIV感染?", LexicalConfig()) == [
+        "sma",
+        "ifn",
+        "hiv",
+    ]
+    assert query_terms("ÉPIDÉMIE") == ["épidémie"]
+    assert find_rare_terms("β-catenin", LexicalConfig()) == ["β-catenin"]
+    assert find_rare_terms("β-catenin研究", LexicalConfig()) == ["β-catenin"]
+    assert find_rare_terms("NF-κB and α2β1", LexicalConfig()) == ["nf-κb", "α2β1"]
 
 
 def test_find_rare_terms_prefers_digits_and_hyphens():
@@ -210,10 +240,35 @@ def test_normalization_expected_values():
     assert normalize_for_search_py("IL–6 CO₂ soft­hyphen") == "il-6 co2 softhyphen"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#20: no NFKC/Unicode lower in SQL")
-@pytest.mark.parametrize("s", ["ﬁbrosis", "CD４", "x²", "Épidémie"])
-def test_python_and_sql_normalization_agree_beyond_ascii(s, sql_norm):
-    assert normalize_for_search_py(s) == sql_norm(s)
+@pytest.mark.parametrize(
+    ("s", "expected"),
+    [
+        ("ﬁbrosis", "fibrosis"),
+        ("CD４", "cd4"),
+        ("x²", "x2"),
+        ("Épidémie", "épidémie"),
+    ],
+)
+def test_python_and_sql_normalization_agree_beyond_ascii(s, expected, sql_norm):
+    assert normalize_for_search_py(s=s) == sql_norm(s) == expected
+
+
+def test_sql_normalization_preserves_null_and_text_affinity(sql_norm):
+    assert sql_norm(None) is None
+    assert sql_norm(42) == "42"
+
+
+def test_register_search_normalizer_on_a_raw_connection():
+    from litkit.retrieval import register_search_normalizer
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        register_search_normalizer(conn)
+        assert conn.execute(f"SELECT {sqlite_norm_expr('?')}", ("ﬁbrosis",)).fetchone() == (
+            "fibrosis",
+        )
+    finally:
+        conn.close()
 
 
 @pytest.mark.parametrize(
@@ -287,6 +342,494 @@ def test_lexical_search_respects_limit_and_disable(lexical_db):
     assert len(backend.search(["il-6"], None, LexicalConfig(limit=2)).chunk_ids) == 2
     assert backend.search(["il-6"], None, LexicalConfig(enabled=False)).chunk_ids == []
     assert backend.search([], None, LexicalConfig()).chunk_ids == []
+
+
+@pytest.mark.parametrize(
+    ("question", "passage"),
+    [
+        ("BRCA1突变", "Pathogenic variants of BRCA1 increase susceptibility."),
+        ("SARS-CoV-2感染", "A study of SARS-CoV-2 transmission."),
+        ("PD-L1陽性", "PD-L1 staining in tissue."),
+        ("p53突变", "Loss of p53 activity."),
+        ("研究methyltransferase", "Characterizing a methyltransferase."),
+        ("研究β-galactosidase活性", "Assay of β-galactosidase activity."),
+        ("研究β-lactamase", "Expression of β-lactamase."),
+        ("研究α2β1活性", "Binding of integrin α2β1."),
+    ],
+)
+def test_mixed_script_query_frontloads_the_latin_term(lexical_db, question, passage):
+    lexical_db.execute("INSERT INTO chunks(id,paper_id,ord,text) VALUES (20,1,20,?)", (passage,))
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    config = LexicalConfig()
+    terms = find_rare_terms(question, config)
+    assert backend.search(terms, None, config).chunk_ids == [20]
+
+
+def test_measurements_do_not_displace_the_query_subject(lexical_db):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, "At 10 µM, methyltransferase activity doubled."), (21, 21, "A 10μm distance.")],
+    )
+    config = LexicalConfig()
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    terms = find_rare_terms("How does 10µM affect methyltransferase activity?", config)
+    assert backend.search(terms, None, config).chunk_ids == [20]
+    assert find_rare_terms("25㎎ of 5-FU", config) == ["5-fu"]
+    assert find_rare_terms("HIV at 10µM", config) == ["hiv"]
+    assert find_rare_terms("0.25µA stimulation", config) == ["stimulation"]
+    assert find_rare_terms("10µM", config) == ["10μm"]
+    assert find_rare_terms("100µM methyltransferase activity", config) == ["methyltransferase"]
+    assert find_rare_terms("100µM", config) == ["100μm"]
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "10⁶ cells",
+        "10⁶cells",
+        "3×10⁵ cells",
+        "1.25 × 10⁶ cells",
+        "5–10⁶ cells",
+        "10⁻³ M",
+        "10 cm²",
+        "2µm³",
+    ],
+)
+def test_numeric_powers_do_not_match_unrelated_integers(lexical_db, sample):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, "Methyltransferase expression increased."), (21, 21, "105 or 106 controls.")],
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms(f"How does methyltransferase expression change in {sample}?", config)
+    assert terms == ["methyltransferase", "expression"]
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    assert backend.search(terms, None, config).chunk_ids == [20]
+
+
+@pytest.mark.parametrize(
+    ("formatted", "plain"),
+    [("m⁶A", "m6A"), ("m¹A", "m1A"), ("m³C", "m3C"), ("m⁶Am", "m6Am"), ("H₂¹⁸O", "H218O")],
+)
+def test_internal_superscript_is_part_of_a_scientific_identifier(lexical_db, formatted, plain):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, f"Detection of {plain}."), (21, 21, f"Detection of {formatted}.")],
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms(f"What is {formatted}?", config)
+    assert terms == find_rare_terms(f"What is {plain}?", config) == [plain.lower()]
+    assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
+        terms, None, config
+    ).chunk_ids == [20, 21]
+
+
+def test_numbered_scientific_identifiers_keep_priority(lexical_db):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, "Comparisons of 16S rRNA amplicons."), (21, 21, "Whole-genome sequencing.")],
+    )
+    config = LexicalConfig()
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    for query in ("16S rRNA sequencing", "16s rRNA sequencing", "16S RRNA SEQUENCING"):
+        terms = find_rare_terms(query, config)
+        assert backend.search(terms, None, config).chunk_ids == [20]
+    assert find_rare_terms("2HG and mitochondrial metabolism", config) == ["2hg"]
+    assert find_rare_terms("137Cs accumulation", config) == ["137cs"]
+    assert find_rare_terms("25Mg accumulation", config) == ["25mg"]
+    assert find_rare_terms("25mg of 25Mg tracer, accumulation", config) == ["25mg"]
+    assert find_rare_terms("What is the role of 231Pa in sedimentation?", config) == ["231pa"]
+
+
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("How does IL-6¹ change?", "il-6"),
+        ("How does IL‑6¹ change?", "il-6"),
+        ("What about SARS-CoV-2¹?", "sars-cov-2"),
+        ("What about CD₄¹?", "cd4"),
+    ],
+)
+def test_superscript_reference_preserves_the_numbered_identifier(lexical_db, question, expected):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, "SARS-CoV-2 and CD4."), (21, 21, "SARS-CoV-1.")],
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms(question, config)
+    assert terms == [expected]
+    ids = (
+        SqliteLexicalBackend(lexical_db, load_temp_candidates).search(terms, None, config).chunk_ids
+    )
+    assert ids == ([12, 11, 10, 14, 15] if expected == "il-6" else [20])
+
+
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("Does EGFR¹–³ affect tumors?", "egfr"),
+        ("How is methyltransferase¹,² measured?", "methyltransferase"),
+        ("Does EGFR [¹, ²–⁴] affect tumors?", "egfr"),
+    ],
+)
+def test_superscript_citation_lists_keep_the_cited_term(lexical_db, question, expected):
+    lexical_db.execute(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (20,1,20,'EGFR and methyltransferase.')"
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms(question, config)
+    assert terms == [expected]
+    assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
+        terms, None, config
+    ).chunk_ids == [20]
+
+
+@pytest.mark.parametrize(
+    ("question", "ids"),
+    [
+        ("How is methyltransferase measured [¹²³]?", [20]),
+        ("What is known about methyltransferase in patients¹?", [20]),
+        ("Does EGFR¹ affect tumors?", [22, 23]),
+        ("What about marker²?", [24]),
+        ("What about marker² and EGFR?", [22, 23, 24]),
+        ("What about ¹⁴C?", [25]),
+    ],
+)
+def test_single_superscripts_preserve_query_subject_and_identifier(lexical_db, question, ids):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [
+            (20, 20, "Methyltransferase activity doubled."),
+            (21, 21, "The study enrolled 123 participants."),
+            (22, 22, "EGFR expression in tumors."),
+            (23, 23, "The numbered identifier EGFR1."),
+            (24, 24, "Expression of marker2."),
+            (25, 25, "We used a 14C tracer."),
+        ],
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms(question, config)
+    assert (
+        SqliteLexicalBackend(lexical_db, load_temp_candidates).search(terms, None, config).chunk_ids
+        == ids
+    )
+
+
+def test_number_query_does_not_retrieve_a_flattened_power_or_citation(lexical_db):
+    lexical_db.executemany(
+        "INSERT INTO papers(id,title) VALUES (?,?)", [(4, "10⁶ cells"), (5, "１０６ participants")]
+    )
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,?,0,?)",
+        [
+            (20, 4, "Aliquots contained 10⁶ cells."),
+            (21, 4, "Findings in 106 participants."),
+            (22, 5, "Results for １０６ subjects."),
+            (23, 4, "Gene expression [¹⁰⁶]."),
+        ],
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms("What are the findings in 106 participants?", config)
+    assert terms == ["106"]
+    assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
+        terms, None, config
+    ).chunk_ids == [22, 21]
+
+
+def test_leading_isotope_mass_does_not_match_the_unlabelled_compound(lexical_db):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, "Concentrations of CH4."), (21, 21, "We measured the rare isotope 13CH4.")],
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms("How is ¹³CH₄ detected?", config)
+    assert terms == find_rare_terms("How is 13CH4 detected?", config) == ["13ch4"]
+    assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
+        terms, None, config
+    ).chunk_ids == [21]
+
+
+def test_leading_footnote_preserves_query_and_stored_acronym_boundaries(lexical_db):
+    lexical_db.executemany(
+        "INSERT INTO papers(id,title) VALUES (?,?)", [(4, "Control"), (5, "¹EGFR")]
+    )
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,?,0,?)",
+        [(20, 4, "EGFR expression."), (21, 5, "¹EGFR was measured at baseline.")],
+    )
+    config = LexicalConfig()
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    for query in ("How was EGFR measured?", "How was ¹EGFR measured?"):
+        terms = find_rare_terms(query, config)
+        assert backend.search(terms, None, config).chunk_ids == [21, 20]
+
+
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("How was ¹HIV diagnosed?", 20),
+        ("How was ¹COPD diagnosed?", 21),
+        ("How was ²HIV diagnosed?", 20),
+        ("How was ¹³COPD diagnosed?", 21),
+        ("How was ²HPV diagnosed?", 27),
+        ("How were ¹CD4 counts measured?", 25),
+        ("What were ¹COVID-19 outcomes?", 26),
+        ("¹We studied methyltransferase activity.", 22),
+        ("¹In methyltransferase assays, what changed?", 22),
+        ("¹Methods to quantify methyltransferase activity.", 22),
+        ("How is ¹¹⁵In detected?", 23),
+    ],
+)
+@pytest.mark.parametrize("max_terms", [1, 8])
+def test_leading_notes_keep_acronyms_and_prose_subjects(lexical_db, question, expected, max_terms):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [
+            (20, 20, "HIV diagnosis."),
+            (21, 21, "COPD diagnosis."),
+            (22, 22, "Methyltransferase activity."),
+            (23, 23, "A rare 115In isotope."),
+            (24, 24, "Unrelated specimen codes 1we, 1methods and 1in."),
+            (25, 25, "We measured CD4 counts."),
+            (26, 26, "Long-term outcomes after COVID-19."),
+            (27, 27, "HPV diagnosis."),
+        ],
+    )
+    config = LexicalConfig(max_terms=max_terms)
+    terms = find_rare_terms(question, config)
+    result = SqliteLexicalBackend(lexical_db, load_temp_candidates).search(terms, None, config)
+    assert result.chunk_ids == [expected]
+
+
+def test_literal_numbered_acronym_keeps_its_priority():
+    config = LexicalConfig(max_terms=1)
+    assert find_rare_terms("How was 1HIV diagnosed in HIV cases with marker²?", config) == ["1hiv"]
+
+
+@pytest.mark.parametrize(
+    ("marked", "plain"), [("²HSV", "HSV"), ("³HSP", "HSP"), ("¹⁰CNS", "CNS"), ("⁷CKD", "CKD")]
+)
+def test_ambiguous_mass_uses_acronym_only_if_the_scope_lacks_a_label(lexical_db, marked, plain):
+    lexical_db.execute(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (20,1,20,?)", (f"{plain} testing.",)
+    )
+    config = LexicalConfig(max_terms=1, limit=1)
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    terms = find_rare_terms(f"How was {marked} measured?", config)
+    assert backend.search(terms, None, config).chunk_ids == [20]
+    literal = normalize_for_search_py(marked)
+    assert backend.search([literal], None, config).chunk_ids == []
+    lexical_db.execute(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (22,1,22,?)",
+        (f"A longer specimen identifier 1{literal}code.",),
+    )
+    assert backend.search(terms, None, config).chunk_ids == [20]
+    lexical_db.execute(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (21,2,21,?)", (f"Measured {literal}.",)
+    )
+    assert backend.search(terms, None, config).chunk_ids == [21]
+    assert backend.search(terms, {1}, config).chunk_ids == [20]
+    assert backend.search(terms, {2}, config).chunk_ids == [21]
+
+
+def test_ambiguous_acronyms_resolve_independently_in_one_question(lexical_db):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, "The 2HSV code."), (21, 21, "CNS function."), (22, 22, "HSV testing.")],
+    )
+    config = LexicalConfig(max_terms=2)
+    terms = find_rare_terms("How were ²HSV and ¹⁰CNS measured?", config)
+    assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
+        terms, None, config
+    ).chunk_ids == [20, 21]
+
+
+@pytest.mark.parametrize("limit", [1, 8])
+def test_labelled_group_inside_a_molecule_wins_over_plain_acronym(lexical_db, limit):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,?,0,?)",
+        [(20, 1, "A COOH molecule."), (21, 2, "We measured CH₃¹³COOH.")],
+    )
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    config = LexicalConfig(limit=limit)
+    for spelling in ("¹³COOH", "13COOH"):
+        assert backend.search(find_rare_terms(spelling, config), None, config).chunk_ids == [21]
+        terms = query_terms(spelling)
+        # The public helper exposes both normalized readings of a marked
+        # acronym. Asking SQLite for both readings retains both hits.
+        expected = [21, 20] if spelling == "¹³COOH" else [21]
+        for tokens in (terms, json.loads(json.dumps(terms))):
+            assert backend.search(tokens, None, config).chunk_ids == expected[:limit]
+            assert backend.search(tokens, {2}, config).chunk_ids == [21]
+
+
+def test_public_query_terms_expose_normalized_acronym_readings(lexical_db):
+    lexical_db.execute("INSERT INTO chunks(id,paper_id,ord,text) VALUES (20,1,20,'HSV testing.')")
+    terms = query_terms("How was ²HSV detected?")
+    assert "2hsv" in terms and "hsv" in terms
+    assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
+        list(terms), None, LexicalConfig()
+    ).chunk_ids == [20]
+    lexical_db.execute("INSERT INTO chunks(id,paper_id,ord,text) VALUES (21,2,21,'The 2HSV code.')")
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    assert backend.search(terms, None, LexicalConfig()).chunk_ids == [21, 20]
+    assert backend.search(["hsv"], None, LexicalConfig()).chunk_ids == [20]
+    for tokens in (query_terms("²HSV"), query_terms("²HSV and HSV"), ["2hsv", "hsv"]):
+        assert tokens == ["2hsv", "hsv"]
+        assert backend.search(tokens, None, LexicalConfig(limit=1)).chunk_ids == [21]
+
+
+@pytest.mark.parametrize(("formatted", "plain"), [("¹³CD₄", "13CD4"), ("¹⁸F-FDG", "18F-FDG")])
+def test_isotope_specificity_for_a_formula_or_named_tracer(lexical_db, formatted, plain):
+    unlabelled = plain.lstrip("0123456789")
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, f"Measured {plain} uptake."), (21, 21, f"Measured {unlabelled} uptake.")],
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms(f"How was {formatted} detected?", config)
+    assert terms == [plain.lower()]
+    assert SqliteLexicalBackend(lexical_db, load_temp_candidates).search(
+        terms, None, config
+    ).chunk_ids == [20]
+
+
+@pytest.mark.parametrize(
+    ("formatted", "plain", "other"),
+    [
+        ("¹³C¹⁸O₂", "13C18O2", "¹²C¹⁸O₂"),
+        ("¹³C₆¹⁵N₂-lysine", "13C615N2-lysine", "¹²C₆¹⁵N₂-lysine"),
+        (
+            "¹⁸F-2-fluoro-2-deoxy-D-glucose",
+            "18F-2-fluoro-2-deoxy-D-glucose",
+            "¹⁹F-2-fluoro-2-deoxy-D-glucose",
+        ),
+        ("⁹⁹ᵐTc-DTPA", "99mTc-DTPA", "99Tc-DTPA"),
+        ("¹³COOH", "13COOH", "COOH"),
+    ],
+)
+def test_labelled_compounds_distinguish_the_first_isotope(lexical_db, formatted, plain, other):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, f"We measured {other}."), (21, 21, f"We measured {formatted}.")],
+    )
+    config = LexicalConfig(limit=1)
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    for spelling in (formatted, plain):
+        terms = find_rare_terms(f"How was {spelling} detected?", config)
+        assert [normalize_for_search_py(term) for term in terms] == [plain.lower()]
+        assert backend.search(terms, None, config).chunk_ids == [21]
+
+
+@pytest.mark.parametrize("spelling", ["EGFRᵃ", "EGFR™", "ＥＧＦＲᵇ"])
+def test_alphabetic_superscripts_are_searchable_in_questions_bodies_and_titles(
+    lexical_db, spelling
+):
+    lexical_db.executemany(
+        "INSERT INTO papers(id,title) VALUES (?,?)", [(4, "Control"), (5, spelling)]
+    )
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,?,0,?)",
+        [
+            (20, 4, "EGFR signaling."),
+            (21, 5, f"We measured {spelling}."),
+            (22, 4, "EGFRactive is a longer word."),
+        ],
+    )
+    config = LexicalConfig()
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    for query in ("Does EGFR affect tumors?", f"Does {spelling} affect tumors?"):
+        terms = find_rare_terms(query, config)
+        assert backend.search(terms, None, config).chunk_ids == [21, 20]
+    assert "methyltransferase" in find_rare_terms("How is methyltransferaseᵇ measured?", config)
+
+
+@pytest.mark.parametrize(
+    ("question", "limit"),
+    [
+        ("marker² and EGFR", 1),
+        ("marker² and EGFR", 8),
+        ("marker² in TNF IFN VEGF EGFR KRAS BRAF PTEN MYC", 8),
+    ],
+)
+def test_ambiguous_superscript_respects_term_priority_across_readings(lexical_db, question, limit):
+    lexical_db.executemany(
+        "INSERT INTO papers(id,title) VALUES (?,?)", [(4, "marker2"), (5, "EGFR")]
+    )
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,?,0,?)",
+        [(20, 4, "marker2 was expressed."), (21, 5, "EGFR was expressed.")],
+    )
+    config = LexicalConfig(max_terms=limit)
+    terms = find_rare_terms(question, config)
+    assert terms == find_rare_terms(question.replace("²", "2"), config)
+    assert terms[0] == "marker2"
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    assert backend.search(terms, None, config).chunk_ids[0] == 20
+
+
+def test_unused_denied_sql_function_does_not_block_lexical_search(lexical_db):
+    def authorize(action, arg1, arg2, database, trigger):
+        if action == sqlite3.SQLITE_FUNCTION and arg2 == "litkit_word_match":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    lexical_db.set_authorizer(authorize)
+    for _ in range(2):
+        backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+        assert backend.search(["IL-6"], None, LexicalConfig()).chunk_ids == [12, 11, 10, 14, 15]
+        assert backend.search(["RNA"], None, LexicalConfig()).chunk_ids == []
+
+
+def test_locked_lexical_db_can_retry_after_unlock(lexical_db, tmp_path, caplog):
+    reader = connect_db(tmp_path / "lex.sqlite3", busy_timeout_ms=1)
+    try:
+        lexical_db.execute("BEGIN EXCLUSIVE")
+        backend = SqliteLexicalBackend(reader, load_temp_candidates)
+        assert backend.search(["IL-6"], None, LexicalConfig()).chunk_ids == []
+        assert "database is locked" in caplog.text
+        lexical_db.rollback()
+        assert backend.search(["IL-6"], None, LexicalConfig()).chunk_ids == [12, 11, 10, 14, 15]
+    finally:
+        reader.close()
+
+
+def test_unicode_match_and_title_order_on_client_connection(tmp_path):
+    # An existing database opened by a read-only client has no LitKit SQL functions.
+    path = tmp_path / "unicode.db"
+    with init_db(path) as writer:
+        writer.executemany(
+            "INSERT INTO papers(id,title) VALUES (?,?)",
+            [(1, None), (2, "ＨＩＶ screening"), (3, "Controls")],
+        )
+        writer.executemany(
+            "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,?,0,?)",
+            [
+                (1, 1, "HIV"),
+                (2, 2, "ＨＩＶs"),
+                (3, 3, "arcＨＩＶed"),
+                (4, 3, "HIV３alpha"),
+            ],
+        )
+    writer.close()
+    db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    try:
+        # A client may allow SELECTs and functions while denying PRAGMA introspection.
+        db.set_authorizer(
+            lambda action, *_: (
+                sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_PRAGMA else sqlite3.SQLITE_OK
+            )
+        )
+        db.create_function("litkit_word_match", 1, lambda text: 0)
+        backend = SqliteLexicalBackend(db, load_temp_candidates)
+        assert backend.search(["HIV"], None, LexicalConfig()).chunk_ids == [2, 1]
+        cursor = db.execute("SELECT id FROM chunks ORDER BY id")
+        assert cursor.fetchone() == (1,)
+        second = SqliteLexicalBackend(db, load_temp_candidates)
+        assert second.search(["ＨＩＶ"], {1, 3}, LexicalConfig()).chunk_ids == [1]
+        assert cursor.fetchall() == [(2,), (3,), (4,)]
+    finally:
+        db.close()
 
 
 def test_lexical_search_word_boundaries_for_short_acronyms(tmp_path):
@@ -398,6 +941,121 @@ def test_stage2_lexical_frontloads_uppercase_acronyms(tmp_path):
         min_chunks_per_paper=1.0,
     )
     assert rna_ids == [10]
+
+
+# ------------------------------------------------------------- Stage 2 scope
+
+
+def _search_widening_index(
+    tmp_path,
+    shortlist,
+    minimum,
+    global_lexical,
+    duplicate_window=False,
+    *,
+    chunk_mapper=chunk_ids_to_paper_ids,
+    index_prefix=(),
+):
+    db_path = tmp_path / "stage2.db"
+    db = init_db(db_path)
+    with db:
+        db.executemany("INSERT INTO papers(id) VALUES (?)", [(1,), (2,), (9,)])
+        db.executemany(
+            "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,?,?,?)",
+            [(1, 1, 0, "background"), (2, 9, -1, "fibrosis-associated")]
+            + [(i, 9, i, "outside shortlist") for i in range(3, 201)]
+            + [
+                (201, 2, 0, "first passage"),
+                (202, 2, 1, "second passage"),
+                (203, 1, 1, "ﬁbrosis-associated"),
+            ],
+        )
+    db.close()
+
+    # The first widening (ranks 101–200) sees only outsiders. The second
+    # reaches paper 2, including a repeated ID as can occur in older indexes.
+    index_ids = [*index_prefix, *range(1, 202), 201, 202, 203]
+    if duplicate_window:
+        index_ids[100:100] = range(1, 101)
+    scores = np.linspace(1.0, 0.0, len(index_ids), dtype=np.float32)
+    vectors = np.column_stack((scores, np.sqrt(1 - scores**2)))
+    index = faiss.IndexIDMap2(flat_ip_index(2))
+    index.add_with_ids(vectors, np.array(index_ids, dtype=np.int64))
+    index_path = tmp_path / "chunks.faiss"
+    with index_path.open("wb") as stream:
+        faiss.write_index(index, faiss.PyCallbackIOWriter(stream.write))
+
+    class QueryEmbedder:
+        def encode(self, texts):
+            return np.array([[1.0, 0.0]], dtype=np.float32)
+
+    return search_chunks_constrained(
+        "Is this fibrosis-associated?",
+        shortlist,
+        4,
+        chunk_index_path=index_path,
+        db_path=db_path,
+        embedder=QueryEmbedder(),
+        connect_db=connect_db,
+        load_temp_candidates=load_temp_candidates,
+        chunk_ids_to_paper_ids=chunk_mapper,
+        overshoot=1,
+        min_chunks_per_paper=minimum,
+        allow_global_lexical=global_lexical,
+        per_paper_cap=2,
+    )
+
+
+@pytest.mark.parametrize(
+    ("shortlist", "minimum", "global_lexical", "duplicate_window", "expected", "fallback"),
+    [
+        ([1, 2], 2.0, False, False, [203, 1, 201, 202], False),
+        ([1, 1, 2], 2.0, False, False, [203, 1, 201, 202], False),
+        ([1, 2], 2.0, False, True, [203, 1, 201, 202], False),
+        ([1, 2], 2.0, True, False, [2, 1, 203, 201], False),
+        ([1, 2], 2.1, False, False, [2, 1, 203, 3], True),
+    ],
+    ids=[
+        "constrained",
+        "duplicate-paper",
+        "duplicate-window",
+        "global-lexical-only",
+        "sparse-fallback",
+    ],
+)
+def test_stage2_unicode_frontload_and_widening(
+    tmp_path, capsys, shortlist, minimum, global_lexical, duplicate_window, expected, fallback
+):
+    ids, _ = _search_widening_index(tmp_path, shortlist, minimum, global_lexical, duplicate_window)
+    assert ids == expected
+    assert ("global Stage-2 fallback" in capsys.readouterr().err) == fallback
+
+
+@pytest.mark.parametrize(("global_lexical", "expected"), [(False, [203, 1]), (True, [2, 1, 203])])
+def test_saturated_shortlist_stops_ann_widening(tmp_path, global_lexical, expected):
+    # The initial results already fill paper 1's two slots. A global keyword hit
+    # can occupy a third slot, but a larger ANN window cannot supply a fourth.
+    with patch("litkit.retrieval.stages.faiss_search", wraps=faiss_search) as search:
+        ids, _ = _search_widening_index(tmp_path, [1], 2.0, global_lexical)
+    assert ids == expected
+    search.assert_called_once()
+
+
+def test_global_fallback_only_maps_the_needed_ann_prefix(tmp_path):
+    mapper = Mock(wraps=chunk_ids_to_paper_ids)
+    ids, _ = _search_widening_index(tmp_path, [1, 2], 2.1, False, chunk_mapper=mapper)
+    assert ids == [2, 1, 203, 3]
+    # Four ANN results plus the front-loaded keyword hit suffice to fill k.
+    looked_up = {cid for call in mapper.call_args_list for cid in call.args[1]}
+    assert looked_up <= {1, 2, 3, 4, 203}
+
+
+@pytest.mark.parametrize("prefix", [(2, 3, 4, 5), (999, 2, 2, 3, 4, 5)])
+def test_global_fallback_continues_past_capped_or_stale_prefix(tmp_path, prefix):
+    # Paper 9 fills its two slots before the ANN search reaches paper 1.
+    # 999 has no row, and repeated ID 2 must still occupy just one slot.
+    ids, _ = _search_widening_index(tmp_path, [1, 2], 2.1, False, index_prefix=prefix)
+    assert ids == [2, 203, 3, 1]
 
 
 # ------------------------------------------------------------------- merging

@@ -24,9 +24,17 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Protocol
 
+from litkit.db.normalization import register_search_normalizer
 from litkit.retrieval.helpers import (
     _ACRONYM_MAX_LEN,
+    _MEASUREMENT_RE,
+    _RAISED_ACRONYM_RE,
+    _RAISED_DIGITS_RE,
+    _cited_reading,
     _extract_query_terms,
+    _has_digit_or_joiner,
+    _query_spellings,
+    _superscript_pattern,
     escape_like,
     normalize_for_search_py,
     sqlite_norm_expr,
@@ -36,35 +44,79 @@ if TYPE_CHECKING:
     from sqlite3 import Connection
 
 
+_NUMBERED_ACRONYM_RE = re.compile(r"[0-9]+([a-z]{3,4})")
+
+
 @lru_cache(maxsize=256)
 def _word_boundary_re(term: str) -> re.Pattern[str]:
-    # ASCII alphanumeric boundaries (matching _TOKEN_RE), so 'rna' matches
-    # 'RNA-seq', '(RNA)' and 'TNFα' but not 'journal' or 'internal'. An
+    # ASCII alphanumeric boundaries allow matches in 'RNA-seq', '(RNA)' and
+    # 'TNFα' while excluding substrings in 'journal' or 'internal'. An
     # optional plural "s", inhibitor "i", or number (plus one letter) suffix keeps
     # forms such as 'RNAs', 'RNAi', 'ACEi', 'TLR4', 'JAK2/STAT3' and 'STAT5a'.
-    # IGNORECASE with ASCII mirrors SQLite's ASCII-only lower().
-    return re.compile(
-        rf"(?<![A-Za-z0-9]){re.escape(term)}(?:s|i|[0-9]+[A-Za-z]?)?(?![A-Za-z0-9])",
-        re.IGNORECASE | re.ASCII,
-    )
+    suffix = r"(?:s|i|[0-9]+[A-Za-z]?)?" if term.isalpha() else "s?"
+    return re.compile(rf"(?<![A-Za-z0-9]){re.escape(term)}{suffix}(?![A-Za-z0-9])")
 
 
 def _word_match(text: object, term: object) -> int:
-    """SQLite function: 1 if ``term`` occurs in ``text`` on word boundaries, else 0.
-
-    Takes the raw column so SQLite evaluates the sqlite_norm_expr() chain only
-    once per row (for the LIKE prefilter). Of that chain, only soft-hyphen
-    removal can change which characters are adjacent to a term, so it is the
-    only replacement repeated here; Unicode dashes and subscript digits act as
-    boundaries either way.
-    """
-    if not isinstance(text, str) or not isinstance(term, str) or not text or not term:
+    """Match a normalized acronym, including a word ending at a pasted footnote."""
+    if not isinstance(text, str) or not isinstance(term, str):
         return 0
-    return 1 if _word_boundary_re(term).search(text.replace("\u00ad", "")) else 0
+    normalized = normalize_for_search_py(text)
+    if term not in normalized:
+        return 0
+    boundary = _word_boundary_re(term)
+    if boundary.search(normalized):
+        return 1
+    if term[0:1].isdecimal() and not text.isascii():
+        # A raised mass starts a labelled group even inside another formula,
+        # as in CH₃¹³COOH. A longer ASCII specimen ID has no such boundary.
+        labelled = _RAISED_DIGITS_RE.sub(r" \g<0>", text)
+        if labelled != text and boundary.search(normalize_for_search_py(labelled)):
+            return 1
+    if not text.isascii() and (raised := _superscript_pattern(text)):
+        cited = normalize_for_search_py(_cited_reading(text, raised))
+        return int(boundary.search(cited) is not None)
+    return 0
 
 
 def _needs_word_boundary(norm_term: str) -> bool:
     return norm_term.isascii() and norm_term.isalpha() and len(norm_term) <= _ACRONYM_MAX_LEN
+
+
+def _number_match(text: object, term: object) -> int:
+    """Match literal or compatibility digits without joining a base to its exponent."""
+    if not isinstance(text, str) or not isinstance(term, str):
+        return 0
+    if term in text:
+        return 1
+    if text.isascii() or term not in normalize_for_search_py(text):
+        return 0
+    return int(term in normalize_for_search_py(_query_spellings(text)[0]))
+
+
+def _match_spec(term: str) -> tuple[str | None, str]:
+    if _needs_word_boundary(term):
+        return "litkit_word_match", term
+    if term.isdecimal():
+        return "litkit_number_match", term
+    return None, f"%{escape_like(term)}%"
+
+
+def _match_sql(field: str, function: str | None, argument: str) -> str:
+    if function is not None:
+        return f"{function}({field}, {argument})"
+    return f"{sqlite_norm_expr(field)} LIKE {argument} ESCAPE '\\'"
+
+
+def _has_sql_function(conn: sqlite3.Connection, call: str) -> bool:
+    """Check whether the connection can prepare a call with this name and arity."""
+    try:
+        conn.execute(f"EXPLAIN SELECT {call}").close()
+    except sqlite3.OperationalError as exc:
+        if str(exc).startswith(("no such function:", "wrong number of arguments to function ")):
+            return False
+        raise
+    return True
 
 
 @dataclass
@@ -145,33 +197,60 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
     2. Long terms (config.min_term_length+) as fallback when tier 1 is empty
     3. 3-4 character all-uppercase acronyms (HIV, EGFR; TLRs -> tlr), ordered after higher
        tiers so they never crowd out digit/hyphen terms or disable fallback
+    4. Numeric measurements (10µM, 25mg) when there are no more specific terms
 
     Args:
         question: The user's question
         config: LexicalConfig with min_term_length and max_terms
 
     Returns:
-        List of rare terms, capped at config.max_terms
+        List of rare terms, capped at config.max_terms. An ambiguous leading
+        superscript stays attached so a backend can resolve it within the search scope.
     """
-    # Use shared extraction so acronym flags are preserved before lowercasing
-    terms = _extract_query_terms(question)
+    primary = []
+    long_terms = []
+    acronyms = []
+    measurements = []
+    for index, spelling in enumerate(_query_spellings(question)):
+        # A possible citation on “patients¹” must leave the long-term fallback
+        # available in the citation reading of “methyltransferase in patients¹”.
+        technical = []
+        descriptive = []
+        spelling_acronyms = []
+        for term, acronym in _extract_query_terms(spelling):
+            lowered = term.lower()
+            if _MEASUREMENT_RE.fullmatch(term):
+                measurements.append(lowered)
+            elif _has_digit_or_joiner(term):
+                technical.append(lowered)
+            else:
+                if len(lowered) >= config.min_term_length:
+                    descriptive.append(lowered)
+                if acronym:
+                    spelling_acronyms.append(lowered)
+        if index:
+            # For a leading note on an acronym (¹HIV), search HIV before the
+            # possible numbered alias. A literal 1HIV is present in both views.
+            preferred = []
+            for term in primary:
+                plain = term.lstrip("0123456789")
+                if plain != term and term not in technical:
+                    if plain.endswith("s") and plain[:-1] in spelling_acronyms:
+                        plain = plain[:-1]
+                    if plain in spelling_acronyms:
+                        preferred.append(plain)
+                preferred.append(term)
+            primary = preferred
+        acronyms.extend(spelling_acronyms)
+        if technical:
+            primary.extend(technical)
+        else:
+            long_terms.extend(descriptive)
 
-    # Priority 1: digits or hyphens/underscores
-    primary = [t for t, _ in terms if any(ch.isdigit() for ch in t) or any(ch in "-_" for ch in t)]
-    primary_set = set(primary)
-
-    # Priority 3: 3-4 char all-uppercase acronyms not already in priority 1
-    acronyms = [t for t, is_acronym in terms if is_acronym and t not in primary_set]
-
-    if primary:
-        rare = primary + acronyms
-    else:
-        # Priority 2 fallback: long terms still run even when acronyms are present
-        long_terms = [t for t, _ in terms if len(t) >= config.min_term_length]
-        long_set = set(long_terms)
-        rare = long_terms + [t for t in acronyms if t not in long_set]
-
-    return rare[: config.max_terms]
+    # Apply priority and the term budget once, across all readings. A numbered
+    # identifier such as marker² keeps its place ahead of short acronyms.
+    ranked = primary + long_terms + acronyms or measurements
+    return list(dict.fromkeys(ranked))[: config.max_terms]
 
 
 class SqliteLexicalBackend:
@@ -197,7 +276,6 @@ class SqliteLexicalBackend:
         self.db_conn = db_conn
         self.load_temp_candidates = load_temp_candidates
         self._warn_once = False
-        self.db_conn.create_function("litkit_word_match", 2, _word_match, deterministic=True)
     
     def search(
         self,
@@ -212,83 +290,83 @@ class SqliteLexicalBackend:
         2. Title matches
         3. PMID presence (indexed in PubMed)
         4. PMCID presence
-        5. Chunk ID (stable ordering)
+        5. Matching a numbered acronym when its bare form was also requested
+        6. Chunk ID (stable ordering)
         """
         if not terms or not config.enabled:
             return LexicalResult(scope="global" if candidate_papers is None else "candidates")
         
         scope = "global" if candidate_papers is None else "candidates"
         
-        # Build LIKE clause with normalization; short alphabetic terms (such as
-        # 3-4 char acronyms) also require word boundaries so 'rna' does not
-        # match 'journal' or 'internal'.
-        norm = sqlite_norm_expr("c.text")
-        like_parts: list[str] = []
-        params: list[object] = []
-        for t in terms:
-            nt = normalize_for_search_py(t)
-            like_param = f"%{escape_like(nt)}%"
-            if _needs_word_boundary(nt):
-                like_parts.append(
-                    f"({norm} LIKE ? ESCAPE '\\' AND litkit_word_match(c.text, ?))"
+        source = "FROM chunks c JOIN papers p ON p.id = c.paper_id"
+        scope_clause = (
+            "" if candidate_papers is None else "AND c.paper_id IN (SELECT id FROM cand_papers)"
+        )
+        params: dict[str, str | int] = {"limit": config.limit}
+        choices = []
+        specs = []
+        specific_matches = []
+        normalized_terms = [normalize_for_search_py(term) for term in terms]
+        for i, (term, normalized) in enumerate(zip(terms, normalized_terms, strict=True)):
+            parameter = f"term{i}"
+            argument = f":{parameter}"
+            if marked := _RAISED_ACRONYM_RE.fullmatch(term):
+                # A mass on a short acronym may be a table note. Resolve that
+                # term once in the same scope and snapshot as the ranked hits.
+                name, value = "litkit_word_match", normalized
+                exact = _match_sql("c.text", name, argument)
+                choices.append(
+                    f"CASE WHEN EXISTS (SELECT 1 {source} WHERE {exact} {scope_clause}) "
+                    f"THEN {argument} ELSE :plain{i} END AS {parameter}"
                 )
-                params.extend([like_param, nt])
+                params[f"plain{i}"] = marked[2].lower()
+                argument = f"chosen.{parameter}"
             else:
-                like_parts.append(f"{norm} LIKE ? ESCAPE '\\'")
-                params.append(like_param)
-        like_clause = " OR ".join(like_parts)
-
-        # Title hint for sorting (prefer chunks from papers with matching title)
-        title_hint = normalize_for_search_py(terms[0] if terms else "")
-        title_norm = sqlite_norm_expr("p.title")
-        if title_hint and _needs_word_boundary(title_hint):
-            title_expr = (
-                f"({title_norm} LIKE ? ESCAPE '\\' AND litkit_word_match(p.title, ?))"
-            )
-            title_params: list[object] = [f"%{escape_like(title_hint)}%", title_hint]
-        else:
-            title_expr = f"{title_norm} LIKE ? ESCAPE '\\'"
-            title_params = [f"%{escape_like(title_hint)}%" if title_hint else "%"]
-
+                name, value = _match_spec(normalized)
+                numbered = _NUMBERED_ACRONYM_RE.fullmatch(normalized)
+                if numbered and numbered[1] in normalized_terms:
+                    # Explicit plain-string alternatives request both. Break
+                    # otherwise equal ranks in favor of the exact numbered hit.
+                    params[f"label{i}"] = normalized
+                    specific_matches.append(_match_sql("c.text", "litkit_word_match", f":label{i}"))
+            params[parameter] = value
+            specs.append((name, argument))
+        with_clause = ""
+        if choices:
+            with_clause = f"WITH chosen AS (SELECT {', '.join(choices)})"
+            source += " CROSS JOIN chosen"
+        like_clause = " OR ".join(_match_sql("c.text", *spec) for spec in specs)
+        title_expr = _match_sql("p.title", *specs[0])
+        specific_order = f"({' OR '.join(specific_matches)}) DESC," if specific_matches else ""
         cur = self.db_conn.cursor()
         chunk_ids: list[int] = []
 
         try:
-            if scope == "global":
-                cur.execute(
-                    f"""
-                    SELECT c.id
-                    FROM chunks c
-                    JOIN papers p ON p.id = c.paper_id
-                    WHERE ({like_clause})
-                    ORDER BY (c.ord = -1) DESC,
-                            ({title_expr}) DESC,
-                            (p.pmid IS NOT NULL) DESC,
-                            (p.pmcid IS NOT NULL) DESC,
-                            c.id ASC
-                    LIMIT ?
-                    """,
-                    params + title_params + [config.limit],
-                )
-            else:
-                # Scope to candidate papers
+            # Probe only functions this query needs. Replacing an existing one
+            # can fail while a client cursor is active, and a locked database
+            # must follow the same lexical fallback as the SELECT below.
+            required = {name for name, _ in specs}
+            if None in required and not _has_sql_function(self.db_conn, "litkit_normalize(NULL)"):
+                register_search_normalizer(self.db_conn)
+            for name, matcher in (("litkit_word_match", _word_match), ("litkit_number_match", _number_match)):
+                if name in required and not _has_sql_function(self.db_conn, f"{name}(NULL, NULL)"):
+                    self.db_conn.create_function(name, 2, matcher, deterministic=True)
+            if candidate_papers is not None:
                 self.load_temp_candidates(self.db_conn, list(candidate_papers))
-                cur.execute(
-                    f"""
-                    SELECT c.id
-                    FROM chunks c
-                    JOIN papers p ON p.id = c.paper_id
-                    WHERE ({like_clause})
-                    AND c.paper_id IN (SELECT id FROM cand_papers)
-                    ORDER BY (c.ord = -1) DESC,
-                            ({title_expr}) DESC,
-                            (p.pmid IS NOT NULL) DESC,
-                            (p.pmcid IS NOT NULL) DESC,
-                            c.id ASC
-                    LIMIT ?
-                    """,
-                    params + title_params + [config.limit],
-                )
+
+            cur.execute(
+                f"""
+                {with_clause} SELECT c.id {source}
+                WHERE ({like_clause}) {scope_clause}
+                ORDER BY (c.ord = -1) DESC,
+                         ({title_expr}) DESC,
+                         (p.pmid IS NOT NULL) DESC,
+                         (p.pmcid IS NOT NULL) DESC,
+                         {specific_order} c.id ASC
+                LIMIT :limit
+                """,
+                params,
+            )
             chunk_ids = [row[0] for row in cur.fetchall()]
             
         except sqlite3.OperationalError as e:

@@ -9,6 +9,7 @@ Functions are designed for library use - they accept explicit paths rather
 than relying on cli.py globals.
 """
 
+from litkit.db.normalization import register_search_normalizer
 from litkit.retrieval.stages import (
     shortlist_papers,
     search_chunks_constrained,
@@ -45,6 +46,7 @@ __all__ = [
     "sqlite_norm_expr",
     "escape_like",
     "normalize_for_search_py",
+    "register_search_normalizer",
     "avg_chunks_for_papers",
     # FAISS search
     "faiss_search",

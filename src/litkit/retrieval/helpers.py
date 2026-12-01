@@ -7,7 +7,13 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterator
+from itertools import groupby, pairwise
 from pathlib import Path
+
+from litkit.db.normalization import fold_search_dashes
+from litkit.db.normalization import normalize_for_search_py as normalize_for_search_py
+from litkit.db.normalization import sqlite_norm_expr as sqlite_norm_expr
 
 # Stopwords for query term filtering
 _STOPWORDS = {
@@ -30,42 +36,134 @@ _CAPS_PLURAL_S_RE = re.compile(r"(?<=[A-Z0-9])s\b")
 # they are not evidence either way.
 _PROSE_WORD_MIN_LEN = 6
 _VOWELS = frozenset("AEIOU")
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*")
-_EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[A-Za-z0-9])[\u2012\u2013](?=[A-Za-z0-9])")
-
-# Single source of truth shared by sqlite_norm_expr() and normalize_for_search_py().
-_SQLITE_NORM_REPLACEMENTS: tuple[tuple[str, str], ...] = (
-    ("\u00ad", ""),   # soft hyphen (strip)
-    ("\u2010", "-"),  # hyphen
-    ("\u2011", "-"),  # non-breaking hyphen
-    ("\u2012", "-"),  # figure dash
-    ("\u2013", "-"),  # en dash
-    ("\u2014", "-"),  # em dash
-    ("\u2212", "-"),  # minus sign
-    *zip("₀₁₂₃₄₅₆₇₈₉", "0123456789", strict=True),
+_TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*")
+_EN_FIGURE_DASH_BETWEEN_ALNUM_RE = re.compile(r"(?<=[^\W_])[‒–](?=[^\W_])")
+_SUPERSCRIPT_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
+_RAISED_DIGITS_RE = re.compile(rf"[{_SUPERSCRIPT_DIGITS}]+")
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
+_ELEMENT_RE = re.compile(r"[A-Z][a-z]?")
+_FORMULA_RE = re.compile(r"(?:[A-Z][a-z]?\d*)+")
+_ISOTOPE_MASS_RE = re.compile(r"([0-9]{1,3})(?:m[0-9]*)?")
+_RAISED_ACRONYM_RE = re.compile(
+    rf"([{_SUPERSCRIPT_DIGITS}]+)([A-Z]{{3,4}})", re.ASCII | re.IGNORECASE
 )
-_SQLITE_NORM_TRANS = str.maketrans(dict(_SQLITE_NORM_REPLACEMENTS))
+_ATOMIC_NUMBERS = {
+    symbol: number
+    for number, symbol in enumerate(
+        (
+            "H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn "
+            "Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce "
+            "Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At "
+            "Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr Rf Db Sg Bh Hs Mt Ds Rg Cn "
+            "Nh Fl Mc Lv Ts Og"
+        ).split(),
+        start=1,
+    )
+}
+_ATOMIC_NUMBERS.update(D=1, T=1)
+# Separate numerical powers from identifiers before NFKC flattens their
+# typography. A numeric exponent is not an ordinary integer (10⁶ ≠ 106).
+_DECIMAL = r"\d+(?:[.,]\d+)?"
+_LENGTH_UNIT = r"[fpnuµμmck]?m"
+_EXPONENT = rf"[⁺⁻]?[{_SUPERSCRIPT_DIGITS}]+"
+_QUANTITY_POWER_RE = re.compile(
+    rf"(?<!\w)(?<!\w-)(?:{_DECIMAL}\s*[×·⋅xX-]\s*)?"
+    rf"(?:{_DECIMAL}{_EXPONENT}|(?:{_DECIMAL}\s*)?{_LENGTH_UNIT}{_EXPONENT}(?!\w))"
+)
+# Both micromolar (µM) and micrometres (µm) become μm in a search. Recognize
+# common units before lowercasing. A bare letter is ambiguous (16S rRNA, 14C).
+_MEASUREMENT_RE = re.compile(
+    r"\d+(?:-\d+)?(?:μ[^\W\d_]*|[fpnumk][mglLMs]|cm|[fpnumk](?:mol|Hz|Pa|Gy|Sv|Da)|mol|Å)"
+)
 
-# Tokenization mapping derived from _SQLITE_NORM_REPLACEMENTS (no NFKC until #20):
-# em dashes separate words instead of joining them, and en/figure dashes are handled
-# contextually so "Michaelis–Menten" joins while "cells – specifically" splits.
-_TOKENIZE_TRANS = str.maketrans(
-    {
-        **{
-            ch: repl
-            for ch, repl in _SQLITE_NORM_REPLACEMENTS
-            if ch not in ("\u2012", "\u2013", "\u2014")
-        },
-        "\u2014": " ",
+
+def _superscript_pattern(s: str) -> str | None:
+    """Match runs of characters present in this text with Unicode's <super> decomposition."""
+    marks = {
+        ch for ch in _NON_ASCII_RE.findall(s) if unicodedata.decomposition(ch).startswith("<super>")
     }
-)
+    return f"[{re.escape(''.join(sorted(marks)))}]+" if marks else None
 
 
-def _normalize_for_tokenize(s: str) -> str:
-    """Normalize SQLite-compatible dashes/subscripts without fusing prose."""
-    out = s.translate(_TOKENIZE_TRANS)
-    out = _EN_FIGURE_DASH_BETWEEN_ALNUM_RE.sub("-", out)
-    return out.replace("\u2012", " ").replace("\u2013", " ")
+def _leading_number(match: re.Match[str], *, cited: bool) -> str:
+    """Interpret a leading note or mass, preserving typography for ambiguous acronyms."""
+    following = _TOKEN_RE.match(match.string, match.end())
+    if not following:
+        return " "
+    word = unicodedata.normalize("NFKC", following[0])
+    acronym = word.isalpha() and word.lower() not in _STOPWORDS and bool(_acronym_stem(word))
+    normalized = unicodedata.normalize("NFKC", match[0])
+    mass = _ISOTOPE_MASS_RE.fullmatch(normalized)
+    if not mass:
+        return " "
+    # A mass can prefix a formula or a named tracer such as ¹⁸F-FDG. For
+    # ¹CD4 the mass is below carbon's atomic number, so it is a table note.
+    formula, _, suffix = word.partition("-")
+    if _FORMULA_RE.fullmatch(formula) and (not suffix.isdecimal() or formula in _ATOMIC_NUMBERS):
+        elements = _ELEMENT_RE.findall(formula)
+        number = int(mass[1])
+        if all(symbol in _ATOMIC_NUMBERS for symbol in elements) and (
+            number >= _ATOMIC_NUMBERS[elements[0]]
+        ):
+            # Keep the distinction between ²HSV and literal 2HSV until the
+            # lexical backend can check for the labelled form inside the scope.
+            if acronym and number > 1 and match[0].isdigit():
+                return match[0]
+            if not acronym or number > 1:
+                return normalized
+    return normalized if acronym and not cited else " "
+
+
+def _query_superscript(match: re.Match[str]) -> str:
+    if "⁺" in match[0] or "⁻" in match[0]:
+        return " "
+    # Standalone powers have been removed. After an identifier's final digit,
+    # a pasted citation (IL-6¹, CD4¹) must leave the identifier searchable.
+    before = match.string[match.start() - 1] if match.start() else ""
+    after = match.string[match.end() : match.end() + 1]
+    if not after.isalnum() and (before.isdecimal() or not before.isalnum()):
+        return " "
+    if not before.isalnum() and match[0][0].isdigit():
+        return _leading_number(match, cited=False)
+    return unicodedata.normalize("NFKC", match[0])
+
+
+def _cited_reading(s: str, pattern: str, *, keep_isotope_labels: bool = False) -> str:
+    def replace(match: re.Match[str]) -> str:
+        before = s[match.start() - 1] if match.start() else ""
+        after = s[match.end() : match.end() + 1]
+        if before.isalnum() and after.isalnum():
+            return _query_superscript(match)
+        if keep_isotope_labels and not before.isalnum() and match[0][0].isdigit():
+            return _leading_number(match, cited=True)
+        return " "
+
+    return re.sub(pattern, replace, s)
+
+
+def _query_spellings(s: str) -> tuple[str, ...]:
+    """Normalize a query, retaining both readings of an ambiguous superscript."""
+    if s.isascii():
+        return (s,)
+    # Normalize the context first so e.g. IL‑6 and CD₄ are recognizable while
+    # the superscript itself still carries its typographic information.
+    raised = _superscript_pattern(s)
+    if raised:
+        parts = re.split(f"({raised})", s)
+        parts[::2] = [unicodedata.normalize("NFKC", part) for part in parts[::2]]
+        s = "".join(parts)
+        s = re.sub(rf"{raised}(?:\s*[,;‐‒–—−⁻-]\s*{raised})+", " ", s)
+    else:
+        s = unicodedata.normalize("NFKC", s)
+    s = s.replace("\u00ad", "")
+    s = _EN_FIGURE_DASH_BETWEEN_ALNUM_RE.sub("-", s)
+    s = fold_search_dashes(s.replace("‒", " ").replace("–", " ").replace("—", " "))
+    s = _QUANTITY_POWER_RE.sub(" ", s)
+    if not raised:
+        return (s,)
+    numbered = re.sub(raised, _query_superscript, s)
+    cited = _cited_reading(s, raised, keep_isotope_labels=True)
+    return (numbered,) if numbered == cited else (numbered, cited)
 
 
 def _is_prose_word(word: str) -> bool:
@@ -95,44 +193,97 @@ def _acronym_stem(token: str) -> str | None:
     A lowercase plural "s" is dropped ("TLRs" -> "TLR") so the term also matches
     the singular and numbered forms in the corpus.
     """
-    stem = token[:-1] if len(token) > 3 and token.endswith("s") else token
-    if 3 <= len(stem) <= _ACRONYM_MAX_LEN and stem.isupper():
+    # A mass number and element symbol (137Cs, 75As) is not a plural acronym.
+    stem = token
+    if len(token) > 3 and token.endswith("s") and not token[:-2].isdigit():
+        stem = token[:-1]
+    if 3 <= len(stem) <= _ACRONYM_MAX_LEN and stem.isascii() and stem.isupper():
         return stem
     return None
 
 
-def _extract_query_terms(s: str) -> list[tuple[str, bool]]:
-    """Extract normalized query terms paired with an acronym flag.
+def _non_latin_letter(ch: str) -> bool:
+    return not ch.isascii() and ch.isalpha() and not unicodedata.name(ch, "").startswith("LATIN ")
 
-    Applies SQLite-compatible dash and subscript normalization (without NFKC)
-    before tokenizing ASCII alphanumeric/hyphen/underscore words of at least 3
+
+def _identifier_character(ch: str) -> bool:
+    return ch.isascii() or not ch.isalpha() or unicodedata.name(ch, "").startswith(("LATIN ", "GREEK "))
+
+
+def _identifier_spans(word: str) -> Iterator[str]:
+    # Latin and Greek letters can belong to the same scientific name, as in
+    # β-galactosidase and α2β1. Unspaced prose can occur on either side.
+    if not any(ch.isalpha() and _identifier_character(ch) for ch in word):
+        yield word
+        return
+    for _, chars in groupby(word, key=_identifier_character):
+        if span := "".join(chars).strip("-_"):
+            yield span
+
+
+def _has_digit_or_joiner(term: str) -> bool:
+    return "-" in term or "_" in term or any(ch.isdigit() for ch in term)
+
+
+def _split_at_script_change(left: str, right: str) -> bool:
+    # A Latin run can stand on its own when pasted beside another script.
+    # Keep an explicit join in β-catenin, but retain the acronym in TNF-α.
+    latin = right if _non_latin_letter(left[0]) else left
+    term = latin.strip("-_")
+    if len(term) < 3:
+        return False
+    if _acronym_stem(term) or _has_digit_or_joiner(term):
+        return True
+    return len(term) >= 5 and left[-1] not in "-_" and right[0] not in "-_"
+
+
+def _query_words(text: str) -> Iterator[str]:
+    for word in _TOKEN_RE.findall(text):
+        if word.isascii():
+            yield word
+            continue
+        for span in _identifier_spans(word):
+            if span.isascii() or _MEASUREMENT_RE.fullmatch(span):
+                yield span
+                continue
+            runs = ["".join(chars) for _, chars in groupby(span, key=_non_latin_letter)]
+            start = end = 0
+            for left, right in pairwise(runs):
+                end += len(left)
+                if _split_at_script_change(left, right):
+                    yield span[start:end].strip("-_")
+                    start = end
+            yield span[start:].strip("-_")
+
+
+def _extract_query_terms(normalized: str) -> Iterator[tuple[str, bool]]:
+    """Extract case-preserved query terms and acronym flags from a normalized spelling.
+
+    Tokenize alphanumeric/hyphen/underscore words of at least 3
     characters, checking uppercase status before lowercasing. All-uppercase
     3-4 character tokens, and their lowercase-"s" plurals, are flagged as
     acronyms unless the input is all-caps prose.
     """
-    normalized = _normalize_for_tokenize(s)
     allow_acronyms = not _is_all_caps_prose(normalized)
-    out: list[tuple[str, bool]] = []
-    seen: set[str] = set()
-    for w in _TOKEN_RE.findall(normalized):
+    for w in _query_words(normalized):
         if len(w) < 3:
             continue
+        if w.endswith("s") and not w.isascii() and _RAISED_ACRONYM_RE.fullmatch(w[:-1]):
+            w = w[:-1]
         stem = _acronym_stem(w) if allow_acronyms else None
-        term = (stem or w).lower()
-        if term in _STOPWORDS or term in seen:
+        term = stem or w
+        if term.lower() in _STOPWORDS:
             continue
         is_acronym = stem is not None
-        if len(w) >= 5 or is_acronym or any(ch.isdigit() for ch in w) or "_" in w or "-" in w:
-            seen.add(term)
-            out.append((term, is_acronym))
-    return out
+        if len(w) >= 5 or is_acronym or _has_digit_or_joiner(w):
+            yield term, is_acronym
 
 
 def query_terms(s: str) -> list[str]:
     """Extract meaningful query terms from a string.
 
-    Normalizes SQLite-compatible dashes and subscript digits, extracts
-    hyphen/underscore-joined ASCII alphanumeric tokens of 3+ characters,
+    Applies NFKC and dash normalization, extracts hyphen/underscore-joined
+    alphanumeric tokens of 3+ characters,
     filters out stopwords, and lowercases kept terms while preserving order.
     Keeps tokens that are:
     - 5+ characters long
@@ -145,29 +296,18 @@ def query_terms(s: str) -> list[str]:
         s: Input string (typically a question)
 
     Returns:
-        List of unique query terms in original order
+        Unique normalized strings in original order, followed by alternate
+        readings of ambiguous superscripts. Searches using this list can
+        match either reading.
     """
-    return [term for term, _ in _extract_query_terms(s)]
-
-
-def sqlite_norm_expr(field: str = "text") -> str:
-    """Build a SQL expression that normalizes unicode variants.
-    
-    Normalizes:
-    - Hyphen/minus variants to ASCII '-'
-    - Subscript digits to ASCII digits
-    - Lowercase
-    
-    Args:
-        field: SQL column name to wrap
-    
-    Returns:
-        SQL expression string
-    """
-    f = f"lower({field})"
-    for ch, repl in _SQLITE_NORM_REPLACEMENTS:
-        f = f"replace({f}, '{ch}', '{repl}')"
-    return f
+    terms = []
+    alternate_acronyms = []
+    for spelling in _query_spellings(s):
+        for term, _ in _extract_query_terms(spelling):
+            terms.append(normalize_for_search_py(term))
+            if marked := _RAISED_ACRONYM_RE.fullmatch(term):
+                alternate_acronyms.append(marked[2].lower())
+    return list(dict.fromkeys(terms + alternate_acronyms))
 
 
 def escape_like(s: str, esc: str = "\\") -> str:
@@ -185,21 +325,6 @@ def escape_like(s: str, esc: str = "\\") -> str:
     s = s.replace("%", esc + "%")
     s = s.replace("_", esc + "_")
     return s
-
-
-def normalize_for_search_py(s: str) -> str:
-    """Python-side text normalization matching SQLite normalization.
-    
-    Applies the same transformations as sqlite_norm_expr() but in Python,
-    ensuring query terms match what's in the database.
-    
-    Args:
-        s: Input string
-    
-    Returns:
-        Normalized string
-    """
-    return unicodedata.normalize("NFKC", s).lower().translate(_SQLITE_NORM_TRANS)
 
 
 def avg_chunks_for_papers(
@@ -233,6 +358,6 @@ def avg_chunks_for_papers(
             GROUP BY cp.id
             """
         ).fetchall()
-        return 0.0 if not rows else (sum(n for _, n in rows) / float(len(pids)))
+        return sum(n for _, n in rows) / len(rows) if rows else 0.0
     finally:
         conn.close()
