@@ -37,9 +37,12 @@ def test_query_terms_keeps_short_hyphen_and_underscore_terms():
     assert query_terms("Does P-gp efflux a_b drugs?") == ["p-gp", "efflux", "a_b", "drugs"]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#9: acronyms are dropped")
 def test_query_terms_keeps_uppercase_acronyms():
-    assert "hiv" in query_terms("Does HIV bind CD4?")
+    assert query_terms("Does HIV bind CD4 via EGFR?") == ["hiv", "cd4", "egfr"]
+    # Uppercase stopwords are still filtered; title/lowercase short words are dropped;
+    # uppercase acronyms are lowercased and deduplicated.
+    assert query_terms("HOW DOES HIV AND EGFR act in the body?") == ["hiv", "egfr"]
+    assert query_terms("Can hiv and HIV bind RNA or rna?") == ["hiv", "rna"]
 
 
 def test_find_rare_terms_prefers_digits_and_hyphens():

@@ -37,10 +37,12 @@ def query_terms(s: str) -> list[str]:
     Returns:
         List of unique query terms in original order
     """
-    words = re.findall(r"[A-Za-z0-9_-]{3,}", s.lower())
+    words = re.findall(r"[A-Za-z0-9_-]{3,}", s)
     out = []
+    seen = set()
     for w in words:
-        if w in _STOPWORDS:
+        lowered = w.lower()
+        if lowered in _STOPWORDS or lowered in seen:
             continue
         if (
             len(w) >= 5
@@ -49,15 +51,9 @@ def query_terms(s: str) -> list[str]:
             or "_" in w
             or "-" in w
         ):
-            out.append(w)
-    # Dedupe while preserving order
-    seen = set()
-    uniq = []
-    for w in out:
-        if w not in seen:
-            seen.add(w)
-            uniq.append(w)
-    return uniq
+            seen.add(lowered)
+            out.append(lowered)
+    return out
 
 
 def sqlite_norm_expr(field: str = "text") -> str:
