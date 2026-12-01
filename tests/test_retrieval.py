@@ -457,6 +457,37 @@ def test_superscript_citation_lists_keep_the_cited_term(lexical_db, question, ex
     ).chunk_ids == [20]
 
 
+@pytest.mark.parametrize(
+    ("question", "ids"),
+    [
+        ("How is methyltransferase measured [¹²³]?", [20]),
+        ("What is known about methyltransferase in patients¹?", [20]),
+        ("Does EGFR¹ affect tumors?", [22, 23]),
+        ("What about marker²?", [24]),
+        ("What about marker² and EGFR?", [22, 23, 24]),
+        ("What about ¹⁴C?", [25]),
+    ],
+)
+def test_single_superscripts_preserve_query_subject_and_identifier(lexical_db, question, ids):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [
+            (20, 20, "Methyltransferase activity doubled."),
+            (21, 21, "The study enrolled 123 participants."),
+            (22, 22, "EGFR expression in tumors."),
+            (23, 23, "The numbered identifier EGFR1."),
+            (24, 24, "Expression of marker2."),
+            (25, 25, "We used a 14C tracer."),
+        ],
+    )
+    config = LexicalConfig()
+    terms = find_rare_terms(question, config)
+    assert (
+        SqliteLexicalBackend(lexical_db, load_temp_candidates).search(terms, None, config).chunk_ids
+        == ids
+    )
+
+
 def test_unused_denied_sql_function_does_not_block_lexical_search(lexical_db):
     def authorize(action, arg1, arg2, database, trigger):
         if action == sqlite3.SQLITE_FUNCTION and arg2 == "litkit_word_match":

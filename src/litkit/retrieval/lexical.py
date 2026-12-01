@@ -30,6 +30,7 @@ from litkit.retrieval.helpers import (
     _MEASUREMENT_RE,
     _extract_query_terms,
     _has_digit_or_joiner,
+    _query_spellings,
     escape_like,
     normalize_for_search_py,
     sqlite_norm_expr,
@@ -159,9 +160,21 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
     Returns:
         List of rare terms, capped at config.max_terms
     """
+    # A pasted superscript can label an identifier or cite the preceding word.
+    # Rank each reading separately so a possible citation on “patients¹” cannot
+    # displace “methyltransferase” from the long-term fallback. Search once.
+    ranked = dict.fromkeys(
+        term
+        for spelling in reversed(_query_spellings(question))
+        for term in _rank_rare_terms(spelling, config)
+    )
+    return list(ranked)[: config.max_terms]
+
+
+def _rank_rare_terms(spelling: str, config: LexicalConfig) -> list[str]:
     terms: dict[str, bool] = {}
     measurements: dict[str, None] = {}
-    for term, acronym in _extract_query_terms(question):
+    for term, acronym in _extract_query_terms(spelling):
         lowered = term.lower()
         if _MEASUREMENT_RE.fullmatch(term):
             measurements[lowered] = None
@@ -183,7 +196,7 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
         long_set = set(long_terms)
         rare = long_terms + [t for t in acronyms if t not in long_set]
 
-    return (rare or list(measurements))[: config.max_terms]
+    return rare or list(measurements)
 
 
 class SqliteLexicalBackend:

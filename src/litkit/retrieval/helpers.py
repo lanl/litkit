@@ -59,20 +59,24 @@ _MEASUREMENT_RE = re.compile(
 )
 
 
-def _query_superscript(match: re.Match[str]) -> str:
+def _query_superscript(match: re.Match[str], *, as_citation: bool = False) -> str:
     if "⁺" in match[0] or "⁻" in match[0]:
         return " "
     # Standalone powers have been removed. After an identifier's final digit,
     # a pasted citation (IL-6¹, CD4¹) must leave the identifier searchable.
-    if match.start() and match.string[match.start() - 1].isdecimal():
+    before = match.string[match.start() - 1] if match.start() else ""
+    after = match.string[match.end() : match.end() + 1]
+    if before.isdecimal() or (not before.isalnum() and not after.isalnum()):
+        return " "
+    if as_citation and before.isalpha() and not after.isalnum():
         return " "
     return unicodedata.normalize("NFKC", match[0])
 
 
-def _normalize_for_tokenize(s: str) -> str:
-    """Normalize compatibility characters while preserving acronym case and prose boundaries."""
+def _query_spellings(s: str) -> tuple[str, ...]:
+    """Normalize a query, retaining both readings of an ambiguous superscript suffix."""
     if s.isascii():
-        return s
+        return (s,)
     # Normalize the context first so e.g. IL‑6 and CD₄ are recognizable while
     # the superscript itself still carries its typographic information.
     s = _NON_SUPERSCRIPT_RE.sub(lambda m: unicodedata.normalize("NFKC", m[0]), s)
@@ -80,7 +84,12 @@ def _normalize_for_tokenize(s: str) -> str:
     s = _CITATION_LIST_RE.sub(" ", s)
     s = _EN_FIGURE_DASH_BETWEEN_ALNUM_RE.sub("-", s)
     s = fold_search_dashes(s.replace("‒", " ").replace("–", " ").replace("—", " "))
-    return _SUPERSCRIPTS_RE.sub(_query_superscript, _QUANTITY_POWER_RE.sub(" ", s))
+    s = _QUANTITY_POWER_RE.sub(" ", s)
+    if not _SUPERSCRIPTS_RE.search(s):
+        return (s,)
+    numbered = _SUPERSCRIPTS_RE.sub(_query_superscript, s)
+    cited = _SUPERSCRIPTS_RE.sub(lambda m: _query_superscript(m, as_citation=True), s)
+    return (numbered,) if numbered == cited else (numbered, cited)
 
 
 def _is_prose_word(word: str) -> bool:
@@ -173,16 +182,14 @@ def _query_words(text: str) -> Iterator[str]:
             yield span[start:].strip("-_")
 
 
-def _extract_query_terms(s: str) -> Iterator[tuple[str, bool]]:
-    """Extract case-preserved query terms paired with an acronym flag.
+def _extract_query_terms(normalized: str) -> Iterator[tuple[str, bool]]:
+    """Extract case-preserved query terms and acronym flags from a normalized spelling.
 
-    Applies Unicode and dash normalization before tokenizing
-    alphanumeric/hyphen/underscore words of at least 3
+    Tokenize alphanumeric/hyphen/underscore words of at least 3
     characters, checking uppercase status before lowercasing. All-uppercase
     3-4 character tokens, and their lowercase-"s" plurals, are flagged as
     acronyms unless the input is all-caps prose.
     """
-    normalized = _normalize_for_tokenize(s)
     allow_acronyms = not _is_all_caps_prose(normalized)
     for w in _query_words(normalized):
         if len(w) < 3:
@@ -213,9 +220,15 @@ def query_terms(s: str) -> list[str]:
         s: Input string (typically a question)
 
     Returns:
-        List of unique query terms in original order
+        Unique query terms in original order, followed by alternate readings of
+        ambiguous superscripts
     """
-    return list(dict.fromkeys(term.lower() for term, _ in _extract_query_terms(s)))
+    terms = (
+        term.lower()
+        for spelling in _query_spellings(s)
+        for term, _ in _extract_query_terms(spelling)
+    )
+    return list(dict.fromkeys(terms))
 
 
 def escape_like(s: str, esc: str = "\\") -> str:
