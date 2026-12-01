@@ -2,7 +2,7 @@
 lexical search, ANN/lexical merging, the per-paper cap and nprobe selection."""
 
 import sqlite3
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import faiss
 import numpy as np
@@ -364,6 +364,21 @@ def test_mixed_script_query_frontloads_the_latin_term(lexical_db, question, pass
     assert backend.search(terms, None, config).chunk_ids == [20]
 
 
+def test_measurements_do_not_displace_the_query_subject(lexical_db):
+    lexical_db.executemany(
+        "INSERT INTO chunks(id,paper_id,ord,text) VALUES (?,1,?,?)",
+        [(20, 20, "At 10 µM, methyltransferase activity doubled."), (21, 21, "A 10μm distance.")],
+    )
+    config = LexicalConfig()
+    backend = SqliteLexicalBackend(lexical_db, load_temp_candidates)
+    terms = find_rare_terms("How does 10µM affect methyltransferase activity?", config)
+    assert backend.search(terms, None, config).chunk_ids == [20]
+    assert find_rare_terms("25㎎ of 5-FU", config) == ["5-fu"]
+    assert find_rare_terms("HIV at 10µM", config) == ["hiv"]
+    assert find_rare_terms("0.25µA stimulation", config) == ["stimulation"]
+    assert find_rare_terms("10µM", config) == ["10μm"]
+
+
 def test_unused_denied_sql_function_does_not_block_lexical_search(lexical_db):
     def authorize(action, arg1, arg2, database, trigger):
         if action == sqlite3.SQLITE_FUNCTION and arg2 == "litkit_word_match":
@@ -542,7 +557,16 @@ def test_stage2_lexical_frontloads_uppercase_acronyms(tmp_path):
 # ------------------------------------------------------------- Stage 2 scope
 
 
-def _search_widening_index(tmp_path, shortlist, minimum, global_lexical, duplicate_window=False):
+def _search_widening_index(
+    tmp_path,
+    shortlist,
+    minimum,
+    global_lexical,
+    duplicate_window=False,
+    *,
+    chunk_mapper=chunk_ids_to_paper_ids,
+    index_prefix=(),
+):
     db_path = tmp_path / "stage2.db"
     db = init_db(db_path)
     with db:
@@ -561,7 +585,7 @@ def _search_widening_index(tmp_path, shortlist, minimum, global_lexical, duplica
 
     # The first widening (ranks 101–200) sees only outsiders. The second
     # reaches paper 2, including a repeated ID as can occur in older indexes.
-    index_ids = [*range(1, 202), 201, 202, 203]
+    index_ids = [*index_prefix, *range(1, 202), 201, 202, 203]
     if duplicate_window:
         index_ids[100:100] = range(1, 101)
     scores = np.linspace(1.0, 0.0, len(index_ids), dtype=np.float32)
@@ -585,7 +609,7 @@ def _search_widening_index(tmp_path, shortlist, minimum, global_lexical, duplica
         embedder=QueryEmbedder(),
         connect_db=connect_db,
         load_temp_candidates=load_temp_candidates,
-        chunk_ids_to_paper_ids=chunk_ids_to_paper_ids,
+        chunk_ids_to_paper_ids=chunk_mapper,
         overshoot=1,
         min_chunks_per_paper=minimum,
         allow_global_lexical=global_lexical,
@@ -626,6 +650,23 @@ def test_saturated_shortlist_stops_ann_widening(tmp_path, global_lexical, expect
         ids, _ = _search_widening_index(tmp_path, [1], 2.0, global_lexical)
     assert ids == expected
     search.assert_called_once()
+
+
+def test_global_fallback_only_maps_the_needed_ann_prefix(tmp_path):
+    mapper = Mock(wraps=chunk_ids_to_paper_ids)
+    ids, _ = _search_widening_index(tmp_path, [1, 2], 2.1, False, chunk_mapper=mapper)
+    assert ids == [2, 1, 203, 3]
+    # Four ANN results plus the front-loaded keyword hit suffice to fill k.
+    looked_up = {cid for call in mapper.call_args_list for cid in call.args[1]}
+    assert looked_up <= {1, 2, 3, 4, 203}
+
+
+@pytest.mark.parametrize("prefix", [(2, 3, 4, 5), (999, 2, 2, 3, 4, 5)])
+def test_global_fallback_continues_past_capped_or_stale_prefix(tmp_path, prefix):
+    # Paper 9 fills its two slots before the ANN search reaches paper 1.
+    # 999 has no row, and repeated ID 2 must still occupy just one slot.
+    ids, _ = _search_widening_index(tmp_path, [1, 2], 2.1, False, index_prefix=prefix)
+    assert ids == [2, 203, 3, 1]
 
 
 # ------------------------------------------------------------------- merging

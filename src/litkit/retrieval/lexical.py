@@ -38,6 +38,13 @@ if TYPE_CHECKING:
     from sqlite3 import Connection
 
 
+# Normalized quantities can be ambiguous: both micromolar (µM) and
+# micrometres (µm) become μm. Use these common measurements as a last resort.
+_MEASUREMENT_RE = re.compile(
+    r"\d+(?:-\d+)?(?:μ[^\W\d_]*|[fpnumcdhk]?(?:mol|hz|pa|gy|sv|da|m|g|l|s)|å)"
+)
+
+
 @lru_cache(maxsize=256)
 def _word_boundary_re(term: str) -> re.Pattern[str]:
     # ASCII alphanumeric boundaries allow matches in 'RNA-seq', '(RNA)' and
@@ -149,6 +156,7 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
     2. Long terms (config.min_term_length+) as fallback when tier 1 is empty
     3. 3-4 character all-uppercase acronyms (HIV, EGFR; TLRs -> tlr), ordered after higher
        tiers so they never crowd out digit/hyphen terms or disable fallback
+    4. Numeric measurements (10µM, 25mg) when there are no more specific terms
 
     Args:
         question: The user's question
@@ -159,6 +167,9 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
     """
     # Use shared extraction so acronym flags are preserved before lowercasing
     terms = _extract_query_terms(question)
+    measurements = [t for t, _ in terms if _MEASUREMENT_RE.fullmatch(t)]
+    if measurements:
+        terms = [(t, acronym) for t, acronym in terms if t not in measurements]
 
     # Priority 1: digits or hyphens/underscores
     primary = [t for t, _ in terms if _has_digit_or_joiner(t)]
@@ -175,7 +186,7 @@ def find_rare_terms(question: str, config: LexicalConfig) -> list[str]:
         long_set = set(long_terms)
         rare = long_terms + [t for t in acronyms if t not in long_set]
 
-    return rare[: config.max_terms]
+    return (rare or measurements)[: config.max_terms]
 
 
 class SqliteLexicalBackend:

@@ -170,7 +170,19 @@ def search_chunks_constrained(
                 if cid in paper_by_chunk and (cand is None or paper_by_chunk[cid] in cand)
             ]
 
-        ranked = scoped_ann_hits(list(zip(ids, dists, strict=True)))
+        ann_hits = list(zip(ids, dists, strict=True))
+        pending_hits = []
+        if cand is None and per_paper_cap and 0 < k < len(ann_hits):
+            # With global scope, k distinct database-backed ANN hits suffice
+            # for the merge. Resolve the rest only if the paper cap binds.
+            ranked = scoped_ann_hits(ann_hits[:k])
+            pending_hits = ann_hits[k:]
+            if len({cid for cid, _ in ranked}) < k:
+                # Missing or duplicate IDs can change the initial interleaving.
+                ranked.extend(scoped_ann_hits(pending_hits))
+                pending_hits = []
+        else:
+            ranked = scoped_ann_hits(ann_hits)
 
         # Lexical front-loading via modular lexical module
         force_global = (
@@ -235,6 +247,8 @@ def search_chunks_constrained(
                         counts[pid] += 1
 
             top_up(ranked)
+            if len(out) < k and pending_hits:
+                top_up(scoped_ann_hits(pending_hits))
             seen_ann = set(ids)
             for _ in range(2):
                 if len(out) >= k or K >= 10000:
