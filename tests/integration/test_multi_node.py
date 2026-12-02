@@ -5,6 +5,7 @@ Runs the real CLI in subprocesses with the fake embedders of run_litkit_fake.py.
 """
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -83,7 +84,14 @@ def test_multi_node_build_indexes_every_shard_and_removes_markers(isolated_env, 
     assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == n_papers
     assert faiss.read_index(str(ws / "indices" / "chunks.faiss")).ntotal == 2 * n_papers
     # Every segment and marker is consumed (#5), and the shard databases are merged.
-    assert sorted(p.name for p in seg_dir.iterdir()) == ["build_meta.json"]
+    from litkit.db.handoff import output_markers
+    from litkit.segments.checkpoint import load_checkpoint
+
+    remaining = {seg_dir / "build_meta.json"}
+    for shard in range(NUM_SHARDS):
+        checkpoint = load_checkpoint(ws / "sqlite" / "build_checkpoint.json", shard_id=shard)
+        remaining.update(output_markers(checkpoint, seg_dir, seg_dir))
+    assert set(seg_dir.iterdir()) == remaining
     assert list((ws / "sqlite").glob("litkit_shard_*.sqlite3")) == []
 
     # Leftover markers blocked this as "Prior multi-node run (not consumed)" (#5).
@@ -126,18 +134,660 @@ def test_multi_node_script_clears_markers_before_starting_producers():
     assert clear and clear[0] < start
 
 
-@pytest.mark.skipif(os.name == "nt", reason="runs the script's POSIX find command")
-def test_resume_script_counts_claimed_segments(tmp_path):
-    """#2: a consumer stopped before a save keeps the segments it claimed as
-    *.npz.ingesting. The resume script must count them, or it exits with "Nothing to do"."""
-    (line,) = [s for s in _script_lines("vector_resume_consumer.sbatch") if s.startswith("n_segs=")]
-    for name in ("paper_seg_0_0_aaaa.npz", "chunk_seg_0_0_bbbb.npz.ingesting"):
-        (tmp_path / name).touch()
+@pytest.mark.skipif(os.name == "nt", reason="runs the resume script's shell commands")
+def test_resume_script_detects_claimed_segments(tmp_path):
+    """#2: a claimed segment alone must still cause the script to start the consumer."""
+    lines = _script_lines("vector_resume_consumer.sbatch")
+    commands = [
+        next(line for line in lines if line.startswith(prefix))
+        for prefix in ("discovery=", "n_shards=")
+    ]
+    (tmp_path / "chunk_seg_3_0_bbbb.npz.ingesting").touch()
     count = subprocess.run(
-        ["bash", "-c", f'{line}\necho "$n_segs"'],
-        env=dict(os.environ, SEG_DIR=str(tmp_path)),
+        ["bash", "-c", "\n".join([*commands, 'echo "$n_shards"'])],
+        env=dict(os.environ, SEG_DIR=str(tmp_path), LITKIT_REPO=str(REPO)),
         capture_output=True,
         text=True,
         check=True,
     )
-    assert int(count.stdout) == 2
+    assert int(count.stdout) == 4
+
+
+def _one_shard_producer(ws, tar_dir, seg_dir):
+    return litkit(
+        ws,
+        "--embed-producer",
+        "--build-only",
+        "--shard-id",
+        "0",
+        "--num-shards",
+        "1",
+        "--embed-outdir",
+        str(seg_dir),
+        "--tar-dir",
+        str(tar_dir),
+    )
+
+
+def _clean_up(seg_dir, how):
+    """Remove the directory, start a new one, or copy its files as `cp dir/* new/` does,
+    which leaves out the dotfiles that mark it as the producer's output."""
+    if how == "removed":
+        shutil.rmtree(seg_dir)
+        return seg_dir
+    new = seg_dir.with_name("emb_segments_new")
+    if how == "copied":
+        new.mkdir()
+        for path in seg_dir.iterdir():
+            if not path.name.startswith("."):
+                shutil.copy2(path, new / path.name)
+    return new
+
+
+@pytest.mark.parametrize("how", ["removed", "moved", "copied"])
+def test_producer_adds_archives_after_its_consumed_segment_directory_is_cleaned_up(
+    isolated_env, tars, tmp_path, how
+):
+    """Once the consumer has indexed every segment and row, nothing depends on the segment
+    directory any more. A producer refused every later run of the shard ("The checkpoint
+    does not belong to the segment directory") until a full rebuild."""
+    ws = isolated_env
+    seg_dir = ws / "emb_segments"
+    tar_dir = tmp_path / "incoming"
+    tar_dir.mkdir()
+    (tars / "a.tar").rename(tar_dir / "a.tar")
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *INDEXES))
+    consume = ["--faiss-writer", "--num-shards", "1", "--consume-only", *INDEXES]
+    _ok(_one_shard_producer(ws, tar_dir, seg_dir))
+    _ok(litkit(ws, *consume, "--embed-outdir", str(seg_dir)))
+
+    seg_dir = _clean_up(seg_dir, how)
+    (tars / "b.tar").rename(tar_dir / "b.tar")
+    _ok(_one_shard_producer(ws, tar_dir, seg_dir))
+    _ok(litkit(ws, *consume, "--embed-outdir", str(seg_dir)))
+    assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == len(CORPUS)
+    assert faiss.read_index(str(ws / "indices" / "chunks.faiss")).ntotal == 2 * len(CORPUS)
+
+
+@pytest.mark.parametrize("how", ["removed", "moved", "copied"])
+def test_producer_refuses_a_new_segment_directory_before_its_segments_are_consumed(
+    isolated_env, tars, how
+):
+    """Control: segments not yet consumed would be stranded in the old directory, or
+    consumed twice from a copy."""
+    ws = isolated_env
+    seg_dir = ws / "emb_segments"
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *INDEXES))
+    (tars / "b.tar").unlink()
+    _ok(_one_shard_producer(ws, tars, seg_dir))
+    proc = _one_shard_producer(ws, tars, _clean_up(seg_dir, how))
+    assert proc.returncode != 0
+    assert "does not belong to the segment directory" in proc.stderr
+
+
+@pytest.mark.parametrize("retained", [False, True], ids=["shard deleted", "shard retained"])
+@pytest.mark.parametrize("how", ["removed", "moved", "copied"])
+def test_producer_and_consumer_rerun_after_the_consumed_segment_directory_is_cleaned_up(
+    isolated_env, tars, tmp_path, how, retained
+):
+    """With nothing new to embed, a producer whose shard database survived (a failed
+    delete) skips every archive and writes no markers, so the consumer's merge, too, must
+    accept the cleaned-up directory."""
+    ws = isolated_env
+    seg_dir = ws / "emb_segments"
+    consume = ["--faiss-writer", "--num-shards", "1", "--consume-only", *INDEXES]
+    shard = ws / "sqlite" / "litkit_shard_00.sqlite3"
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *INDEXES))
+    _ok(_one_shard_producer(ws, tars, seg_dir))
+    shutil.copy2(shard, tmp_path / shard.name)
+    _ok(litkit(ws, *consume, "--embed-outdir", str(seg_dir)))
+    if retained:
+        shutil.copy2(tmp_path / shard.name, shard)
+
+    seg_dir = _clean_up(seg_dir, how)
+    _ok(_one_shard_producer(ws, tars, seg_dir))
+    _ok(litkit(ws, *consume, "--embed-outdir", str(seg_dir)))
+    assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == len(CORPUS)
+    assert faiss.read_index(str(ws / "indices" / "chunks.faiss")).ntotal == 2 * len(CORPUS)
+
+
+@pytest.mark.parametrize("table", ["papers", "chunks"])
+def test_producer_refuses_a_new_segment_directory_while_merged_rows_wait_for_vectors(
+    isolated_env, tars, table
+):
+    """Control: a consumer that merged the shard database but stopped before indexing
+    its segments leaves rows at in_index=0. Their vectors are still in the old directory."""
+    import sqlite3
+
+    ws = isolated_env
+    seg_dir = ws / "emb_segments"
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *INDEXES))
+    _ok(_one_shard_producer(ws, tars, seg_dir))
+    _ok(
+        litkit(
+            ws,
+            "--faiss-writer",
+            "--num-shards",
+            "1",
+            "--consume-only",
+            *INDEXES,
+            "--embed-outdir",
+            str(seg_dir),
+        )
+    )
+    with sqlite3.connect(ws / "sqlite" / "litkit.sqlite3") as db:
+        db.execute(f"UPDATE {table} SET in_index=0 WHERE id=(SELECT MIN(id) FROM {table})")
+    proc = _one_shard_producer(ws, tars, _clean_up(seg_dir, "removed"))
+    assert proc.returncode != 0
+    assert "does not belong to the segment directory" in proc.stderr
+
+
+@pytest.mark.parametrize("how", ["removed", "moved", "copied"])
+def test_producer_refuses_a_new_segment_directory_after_a_batch_the_consumer_has_not_merged(
+    isolated_env, tars, tmp_path, how
+):
+    """Control: after a consumed run, the producer publishes another archive into the
+    same directory. Every merged row is indexed, but the new batch's segments are only in
+    the old directory."""
+    ws = isolated_env
+    seg_dir = ws / "emb_segments"
+    tar_dir = tmp_path / "incoming"
+    tar_dir.mkdir()
+    (tars / "a.tar").rename(tar_dir / "a.tar")
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *INDEXES))
+    _ok(_one_shard_producer(ws, tar_dir, seg_dir))
+    _ok(
+        litkit(
+            ws,
+            "--faiss-writer",
+            "--num-shards",
+            "1",
+            "--consume-only",
+            *INDEXES,
+            "--embed-outdir",
+            str(seg_dir),
+        )
+    )
+    (tars / "b.tar").rename(tar_dir / "b.tar")
+    _ok(_one_shard_producer(ws, tar_dir, seg_dir))
+    proc = _one_shard_producer(ws, tar_dir, _clean_up(seg_dir, how))
+    assert proc.returncode != 0
+    assert "does not belong to the segment directory" in proc.stderr
+
+
+STOP_AFTER_COMMIT = """
+import runpy, sys
+from litkit.build.publication import BatchPublication
+
+def stop(*args):
+    raise SystemExit("stopped after the commit")
+
+BatchPublication._finish = stop
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def test_producer_refuses_a_new_segment_directory_while_a_committed_batch_is_unpublished(
+    isolated_env, tars, tmp_path
+):
+    """Control: a producer stopped between committing a batch and moving its staged files
+    into place must finish in the directory that holds them."""
+    ws = isolated_env
+    seg_dir = ws / "emb_segments"
+    tar_dir = tmp_path / "incoming"
+    tar_dir.mkdir()
+    (tars / "a.tar").rename(tar_dir / "a.tar")
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *INDEXES))
+    _ok(_one_shard_producer(ws, tar_dir, seg_dir))
+    _ok(
+        litkit(
+            ws,
+            "--faiss-writer",
+            "--num-shards",
+            "1",
+            "--consume-only",
+            *INDEXES,
+            "--embed-outdir",
+            str(seg_dir),
+        )
+    )
+    (tars / "b.tar").rename(tar_dir / "b.tar")
+    args = [
+        "--embed-producer",
+        "--build-only",
+        "--shard-id",
+        "0",
+        "--num-shards",
+        "1",
+        "--tar-dir",
+        str(tar_dir),
+    ]
+    env = dict(os.environ, LITKIT_WORKSPACE=str(ws), FAKE_EMBED_DIM=FAKE_DIM)
+    stopped = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            STOP_AFTER_COMMIT,
+            str(RUNNER),
+            *args,
+            "--embed-outdir",
+            str(seg_dir),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert "stopped after the commit" in stopped.stderr, stopped.stderr[-2000:]
+    proc = _one_shard_producer(ws, tar_dir, _clean_up(seg_dir, "copied"))
+    assert proc.returncode != 0
+    assert "does not belong to the segment directory" in proc.stderr
+
+
+@pytest.mark.parametrize("retained", [False, True], ids=["shard deleted", "shard retained"])
+def test_node_local_producer_continues_after_shared_segment_directory_is_cleaned_up(
+    isolated_env, tars, tmp_path, monkeypatch, retained
+):
+    """The node-local handoff checks the shared directory when it seeds a node and
+    again when it copies the shard back. Seeded from a retained shard database, a node
+    with nothing new skips every archive and writes no markers."""
+    from litkit.db import handoff
+
+    shared = isolated_env
+    tar_dir = tmp_path / "incoming"
+    tar_dir.mkdir()
+    (tars / "a.tar").rename(tar_dir / "a.tar")
+    consume = ["--faiss-writer", "--num-shards", "1", "--consume-only", *INDEXES]
+    _ok(litkit(shared, "--faiss-writer", "--init-indices-only", *INDEXES))
+    monkeypatch.setenv("LITKIT_MERGED_DB", str(shared / "sqlite" / "litkit.sqlite3"))
+    for run in range(3):
+        if run == 1:  # cleaned up; nothing new to embed
+            shutil.rmtree(shared / "emb_segments")
+            (shared / "emb_segments").mkdir()
+        if run == 2:
+            (tars / "b.tar").rename(tar_dir / "b.tar")
+        local = tmp_path / f"node-{run}"
+        (local / "sqlite").mkdir(parents=True)
+        (local / "emb_segments").mkdir()
+        assert handoff.prepare_local_shard(local, shared, 0)
+        _ok(_one_shard_producer(local, tar_dir, local / "emb_segments"))
+        handoff.copy_handoff(local, shared, 0)
+        shard = shared / "sqlite" / "litkit_shard_00.sqlite3"
+        if retained:
+            shutil.copy2(shard, tmp_path / shard.name)
+        _ok(litkit(shared, *consume))
+        if retained:
+            shutil.copy2(tmp_path / shard.name, shard)
+    assert faiss.read_index(str(shared / "indices" / "papers.faiss")).ntotal == len(CORPUS)
+    assert faiss.read_index(str(shared / "indices" / "chunks.faiss")).ntotal == 2 * len(CORPUS)
+
+
+def _revise(tar_dir, name="c.tar"):
+    """The first CORPUS article again, under a new archive path, with new text but the
+    same number of passages, so that the merge updates its rows in place."""
+    key, fields = next(iter(CORPUS.items()))
+    revised = dict(
+        fields,
+        title=fields["title"] + " revised",
+        paragraphs=[p.replace(" ", " revised ", 1) for p in fields["paragraphs"]],
+    )
+    write_tar(tar_dir / name, {f"{key}/{fields['pmcid']}.v2.nxml": jats(**revised)})
+    return fields["pmcid"]
+
+
+def _vectors_match_text(ws, *, duplicates=False):
+    """Every stored vector is the fake embedding of its row's current text. With
+    duplicates, an ID stored more than once needs only one current vector (#7)."""
+    import sqlite3
+
+    import numpy as np
+
+    from conftest import FakeEmbedder
+
+    embedder = FakeEmbedder(int(FAKE_DIM))
+    bad = {}
+    with sqlite3.connect(ws / "sqlite" / "litkit.sqlite3") as db:
+        for table, column in (("papers", "embedding_text"), ("chunks", "text")):
+            index = faiss.read_index(str(ws / "indices" / f"{table}.faiss"))
+            ids = faiss.vector_to_array(index.id_map)
+            texts = dict(db.execute(f"SELECT id, {column} FROM {table}"))
+            core = faiss.downcast_index(index.index)
+            stored = core.reconstruct_n(0, index.ntotal)
+            # A paper's input is embedding_text when the producer recorded it.
+            known = [n for n, i in enumerate(ids) if texts[int(i)] is not None]
+            expected = embedder.encode([texts[int(ids[n])] for n in known]).astype("float32")
+            faiss.normalize_L2(expected)
+            matches = {}
+            for n, b in zip(known, expected, strict=True):
+                matches.setdefault(int(ids[n]), []).append(np.allclose(stored[n], b, atol=1e-3))
+            test = any if duplicates else all
+            bad[table] = sorted(i for i, found in matches.items() if not test(found))
+    return bad
+
+
+@pytest.mark.parametrize("damage", ["lost", "unverified"])
+@pytest.mark.parametrize("papers_index", ["flat", "hnsw"])
+def test_consumer_never_keeps_an_old_vector_under_revised_text(
+    isolated_env, tars, tmp_path, damage, papers_index
+):
+    """A revision's merge rewrites the paper and its passages in place. If the revision's
+    segments are lost, or carry no evidence of the text they embed, the old vectors must
+    not keep answering queries under the new text, and the consumer must not report
+    success."""
+    import sqlite3
+
+    import numpy as np
+
+    ws = isolated_env
+    seg_dir = ws / "emb_segments"
+    indexes = ["--chunks-index", "flat", "--papers-index", papers_index]
+    consume = [
+        "--faiss-writer",
+        "--num-shards",
+        "1",
+        "--consume-only",
+        *indexes,
+        "--embed-outdir",
+        str(seg_dir),
+    ]
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *indexes))
+    _ok(_one_shard_producer(ws, tars, seg_dir))
+    _ok(litkit(ws, *consume))
+    pmcid = _revise(tars)
+    _ok(_one_shard_producer(ws, tars, seg_dir))
+    for path in seg_dir.glob("*_seg_*.npz"):
+        if damage == "lost":
+            path.unlink()
+        else:
+            with np.load(path, allow_pickle=True) as segment:
+                fields = {k: segment[k] for k in segment.files if k != "text_hashes"}
+            np.savez(path.with_name("stripped.npz"), **fields)
+            path.with_name("stripped.npz").replace(path)
+
+    proc = litkit(ws, *consume)
+    assert proc.returncode != 0
+    assert "1 papers and 2 passages have no vector" in proc.stderr
+    assert _vectors_match_text(ws) == {"papers": [], "chunks": []}
+    with sqlite3.connect(ws / "sqlite" / "litkit.sqlite3") as db:
+        (paper,) = db.execute("SELECT id FROM papers WHERE pmcid=?", (pmcid,)).fetchone()
+        passages = [r[0] for r in db.execute("SELECT id FROM chunks WHERE paper_id=?", (paper,))]
+    for table, revised in (("papers", [paper]), ("chunks", passages)):
+        index = faiss.read_index(str(ws / "indices" / f"{table}.faiss"))
+        assert not set(revised) & set(faiss.vector_to_array(index.id_map).tolist())
+    _ok(litkit(ws, "--faiss-writer", "--reconcile-only", *indexes))
+    assert _vectors_match_text(ws) == {"papers": [], "chunks": []}
+    assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == len(CORPUS)
+    assert faiss.read_index(str(ws / "indices" / "chunks.faiss")).ntotal == 2 * len(CORPUS)
+
+
+COUNT_CALLS = """
+import importlib, runpy, sys
+module, name = sys.argv[1].rsplit(".", 1)
+module = importlib.import_module(module)
+original = getattr(module, name)
+
+def counted(*args, **kwargs):
+    print("CALLED", name, file=sys.stderr, flush=True)
+    return original(*args, **kwargs)
+
+setattr(module, name, counted)
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def _counting(ws, target, *args):
+    """Run the CLI and count the calls to the function at the dotted path target."""
+    env = dict(os.environ, LITKIT_WORKSPACE=str(ws), FAKE_EMBED_DIM=FAKE_DIM)
+    proc = _ok(
+        subprocess.run(
+            [sys.executable, "-c", COUNT_CALLS, target, str(RUNNER), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    )
+    return proc.stderr.count("CALLED " + target.rsplit(".", 1)[1])
+
+
+def test_consumer_rebuilds_the_hnsw_paper_index_once_for_revisions_in_many_segments(
+    isolated_env, tmp_path
+):
+    """Each archive becomes its own segment. Rebuilding the graph for every segment that
+    revises a paper took 105 s per segment at 20k papers."""
+    ws = isolated_env
+    seg_dir = ws / "emb_segments"
+    tar_dir = tmp_path / "incoming"
+    tar_dir.mkdir()
+    members = [(f"{k}/{v['pmcid']}.nxml", jats(**v)) for k, v in CORPUS.items()]
+    for n, (name, text) in enumerate(members):
+        write_tar(tar_dir / f"{n}.tar", {name: text})
+    consume = [
+        "--faiss-writer",
+        "--num-shards",
+        "1",
+        "--consume-only",
+        *INDEXES,
+        "--embed-outdir",
+        str(seg_dir),
+    ]
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *INDEXES))
+    _ok(_one_shard_producer(ws, tar_dir, seg_dir))
+    _ok(litkit(ws, *consume))
+    for n, (key, fields) in enumerate(CORPUS.items()):
+        revised = dict(fields, title=fields["title"] + " revised")
+        write_tar(tar_dir / f"r{n}.tar", {f"{key}/{fields['pmcid']}.v2.nxml": jats(**revised)})
+    _ok(_one_shard_producer(ws, tar_dir, seg_dir))
+    assert len(list(seg_dir.glob("paper_seg_*.npz"))) == len(CORPUS)
+    assert _counting(ws, "litkit.segments.ingest.copy_hnsw_without_ids", *consume) == 1
+    assert _vectors_match_text(ws) == {"papers": [], "chunks": []}
+    assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == len(CORPUS)
+
+
+STOP_BEFORE_RECONCILE = """
+import os, runpy, sys
+import litkit.cli as cli
+
+def stop(*args, **kwargs):
+    print("stopped before the final save", file=sys.stderr, flush=True)
+    os._exit(1)
+
+cli.reconcile_sqlite_flags_with_faiss = stop
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("papers_index", ["flat", "hnsw"])
+def test_writer_killed_before_its_throttled_save_keeps_a_revision_vector(
+    isolated_env, tmp_path, papers_index
+):
+    """A writer batch that revises a paper commits its rows with the save that holds the
+    new vector, past the save throttle. Killed before the next throttled save (a time
+    limit, an out-of-memory kill), the restart otherwise finds the row marked indexed
+    beside only the old vector, which nothing replaces."""
+    ws = isolated_env
+    tar_dir = tmp_path / "incoming"
+    tar_dir.mkdir()
+    items = list(CORPUS.items())
+    write_tar(tar_dir / "a.tar", {f"{k}/{v['pmcid']}.nxml": jats(**v) for k, v in items[:2]})
+    indexes = ["--chunks-index", "flat", "--papers-index", papers_index]
+    build = [
+        "--faiss-writer",
+        "--tar-dir",
+        str(tar_dir),
+        "--paper-batch",
+        "1",
+        "--chunk-batch",
+        "1",
+        *indexes,
+    ]
+    _ok(litkit(ws, "--rebuild", *build))
+    key, fields = items[2]
+    write_tar(
+        tar_dir / "b.tar", {f"{key}/{fields['pmcid']}.nxml": jats(**fields)}
+    )  # takes the first save
+    key, fields = items[0]
+    revised = dict(fields, title=fields["title"] + " revised")
+    write_tar(tar_dir / "r.tar", {f"{key}/{fields['pmcid']}.v2.nxml": jats(**revised)})
+    env = dict(os.environ, LITKIT_WORKSPACE=str(ws), FAKE_EMBED_DIM=FAKE_DIM)
+    stopped = subprocess.run(
+        [sys.executable, "-c", STOP_BEFORE_RECONCILE, str(RUNNER), "--update", *build],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert "stopped before the final save" in stopped.stderr, stopped.stderr[-2000:]
+    (ws / "sqlite" / "faiss_writer.guard").unlink(missing_ok=True)
+    _ok(litkit(ws, "--faiss-writer", "--reconcile-only", *indexes))
+    # HNSW also keeps the old vector beside the new one (#7).
+    assert _vectors_match_text(ws, duplicates=papers_index == "hnsw") == {
+        "papers": [],
+        "chunks": [],
+    }
+
+
+def _encoded(ws, *args):
+    """Run the CLI and count the texts the fake embedders encode."""
+    counting = """
+import runpy, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[1]))
+import conftest
+encode = conftest.FakeEmbedder.encode
+
+def counted(self, texts, *args, **kwargs):
+    print("ENCODED", len(texts), file=sys.stderr, flush=True)
+    return encode(self, texts, *args, **kwargs)
+
+conftest.FakeEmbedder.encode = counted
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    env = dict(os.environ, LITKIT_WORKSPACE=str(ws), FAKE_EMBED_DIM=FAKE_DIM)
+    proc = _ok(
+        subprocess.run(
+            [sys.executable, "-c", counting, str(RUNNER), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    )
+    return sum(
+        int(line.split()[1]) for line in proc.stderr.splitlines() if line.startswith("ENCODED")
+    )
+
+
+@pytest.mark.parametrize("papers_index", ["flat", "hnsw"])
+def test_writer_consuming_segments_keeps_its_own_unsaved_vectors(
+    isolated_env, tmp_path, papers_index
+):
+    """A writer's new rows stay at in_index=0 until a throttled save covers their vectors.
+    Ingesting segments in the same run must not mistake them for stale vectors, drop
+    them and embed the papers again. Each new paper is embedded once with its 2 passages.
+    The workspace has had a merge that revised its first paper, as any workspace that
+    consumed segments may have."""
+    import sqlite3
+
+    ws = isolated_env
+    tar_dir = tmp_path / "incoming"
+    tar_dir.mkdir()
+    items = list(CORPUS.items())
+    key, fields = items[0]
+    write_tar(tar_dir / "a.tar", {f"{key}/{fields['pmcid']}.nxml": jats(**fields)})
+    indexes = ["--chunks-index", "flat", "--papers-index", papers_index]
+    build = [
+        "--faiss-writer",
+        "--tar-dir",
+        str(tar_dir),
+        "--paper-batch",
+        "1",
+        "--chunk-batch",
+        "1",
+        *indexes,
+    ]
+    _ok(litkit(ws, "--rebuild", *build))
+    with sqlite3.connect(ws / "sqlite" / "litkit.sqlite3") as db:
+        db.execute("CREATE TABLE merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
+        db.execute("INSERT INTO merged_paper_revisions SELECT id FROM papers")
+    db.close()
+    for n, (key, fields) in enumerate(items[1:]):
+        write_tar(tar_dir / f"b{n}.tar", {f"{key}/{fields['pmcid']}.nxml": jats(**fields)})
+    seg_dir = ws / "emb_segments"
+    seg_dir.mkdir(exist_ok=True)
+    consume = ["--consume-segments", "--embed-outdir", str(seg_dir)]
+    assert _encoded(ws, "--update", *build, *consume) == 3 * (len(CORPUS) - 1)
+    assert _vectors_match_text(ws) == {"papers": [], "chunks": []}
+
+
+@pytest.mark.parametrize("how", ["removed", "emptied"])
+def test_consumer_accepts_fewer_shards_after_the_consumed_directory_is_cleaned_up(
+    isolated_env, tmp_path, how
+):
+    """Shard 1 of the first job never runs again, so only its receipt in the main database
+    names its old directory."""
+    ws = isolated_env
+    seg_dir = ws / "emb_segments"
+    tar_dir = tmp_path / "incoming"
+    tar_dir.mkdir()
+    members = [(f"{k}/{v['pmcid']}.nxml", jats(**v)) for k, v in CORPUS.items()]
+    write_tar(tar_dir / "a.tar", dict([members[0]]))
+    write_tar(tar_dir / "b.tar", dict([members[1]]))
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *INDEXES))
+    for shard in ("0", "1"):
+        _ok(
+            litkit(
+                ws,
+                "--embed-producer",
+                "--build-only",
+                "--shard-id",
+                shard,
+                "--num-shards",
+                "2",
+                "--embed-outdir",
+                str(seg_dir),
+                "--tar-dir",
+                str(tar_dir),
+            )
+        )
+    consume = ["--faiss-writer", "--consume-only", *INDEXES, "--embed-outdir", str(seg_dir)]
+    _ok(litkit(ws, *consume, "--num-shards", "2"))
+    shutil.rmtree(seg_dir)
+    if how == "emptied":
+        seg_dir.mkdir()
+    write_tar(tar_dir / "c.tar", dict([members[2]]))
+    _ok(_one_shard_producer(ws, tar_dir, seg_dir))
+    _ok(litkit(ws, *consume, "--num-shards", "1"))
+    assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == len(CORPUS)
+    assert _vectors_match_text(ws) == {"papers": [], "chunks": []}
+
+
+def test_consumer_skips_unchanged_papers_after_the_archives_move(isolated_env, tars, tmp_path):
+    """Moving the archives makes the producer embed every paper again under new member
+    paths, with unchanged text. The HNSW paper index already holds those vectors: the
+    consumer must neither add them twice nor rebuild the graph for them."""
+    ws = isolated_env
+    seg_dir = ws / "emb_segments"
+    consume = [
+        "--faiss-writer",
+        "--num-shards",
+        "1",
+        "--consume-only",
+        *INDEXES,
+        "--embed-outdir",
+        str(seg_dir),
+    ]
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *INDEXES))
+    _ok(_one_shard_producer(ws, tars, seg_dir))
+    _ok(litkit(ws, *consume))
+    moved = tmp_path / "moved"
+    tars.rename(moved)
+    _ok(_one_shard_producer(ws, moved, seg_dir))
+    assert list(seg_dir.glob("paper_seg_*.npz"))
+    assert _counting(ws, "litkit.segments.ingest.copy_hnsw_without_ids", *consume) == 0
+    assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == len(CORPUS)
+    assert _vectors_match_text(ws) == {"papers": [], "chunks": []}

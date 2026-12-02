@@ -35,7 +35,6 @@ from litkit.build.consume import (
 from litkit.build.ingest_loop import (
     iter_tar_articles,
     process_tar_files,
-    flush_final_buffers,
 )
 
 __all__ = [
@@ -63,5 +62,4 @@ __all__ = [
     # ingest_loop
     "iter_tar_articles",
     "process_tar_files",
-    "flush_final_buffers",
 ]

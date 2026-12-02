@@ -18,6 +18,7 @@ import litkit.segments.ingest as ingest_mod
 from conftest import CORPUS, FakeEmbedder, jats, write_tar
 from litkit.build.consume import run_consume_only_mode
 from litkit.build.ingest_loop import process_tar_files
+from litkit.build.publication import BatchPublication
 from litkit.concurrent.locking import FileLock
 from litkit.db import init_db, init_shard_db, shard_db_path
 from litkit.index import faiss_load, faiss_save_force, flat_ip_index, hnsw_index, kind_and_core
@@ -95,6 +96,24 @@ def test_add_flushes_every_segment_size(seg_dir):
     assert sorted(counts) == [1, 3, 3]
 
 
+@pytest.mark.parametrize("kind", ["papers", "chunks"])
+def test_consumer_reads_double_digit_writer_counters_in_order(seg_dir, kind):
+    w = (
+        SegmentWriter(seg_dir, dtype="fp32")
+        if kind == "papers"
+        else ChunkSegmentWriter(seg_dir, dtype="fp32")
+    )
+    keys = {"doc_ids": ["d"]} if kind == "papers" else {"paper_doc_ids": ["d"], "ords": [0]}
+    for revision in range(12):
+        w.write(**keys, vecs=np.array([[revision]], dtype=np.float32))
+    assert w.finalize() == 12
+    revisions = []
+    for path in _glob_segment_files(seg_dir, kind):
+        with np.load(path) as segment:
+            revisions.append(segment["vecs"].item())
+    assert revisions == list(range(12))
+
+
 def test_empty_write_writes_nothing(seg_dir):
     w = ChunkSegmentWriter(seg_dir)
     assert w.write(paper_doc_ids=[], ords=[], vecs=np.zeros((0, 4))) is None
@@ -124,6 +143,127 @@ def test_cleanup_orphan_pending_files(seg_dir, unit_vectors):
     assert cleanup_orphan_pending_files(seg_dir / "missing") == 0
 
 
+@pytest.mark.parametrize("kind", ["papers", "chunks"])
+def test_segment_writer_keeps_failed_rename_for_retry(seg_dir, unit_vectors, monkeypatch, kind):
+    from pathlib import Path
+
+    writer = _write_one(kind, seg_dir, unit_vectors(1, 4))
+    with monkeypatch.context() as fault:
+
+        def fail_replace(*args):
+            raise OSError("rename failed")
+
+        fault.setattr(Path, "replace", fail_replace)
+        with pytest.raises(OSError, match="rename failed"):
+            writer.finalize()
+    assert writer.pending_count == 1
+    assert not has_segment_files(seg_dir)
+    assert writer.finalize() == 1
+
+
+@pytest.mark.parametrize("kind", ["papers", "chunks"])
+def test_segment_writer_rejects_incomplete_embedding_batch(seg_dir, unit_vectors, kind):
+    if kind == "papers":
+        writer = SegmentWriter(seg_dir)
+        keys = dict(doc_ids=["a", "b"])
+    else:
+        writer = ChunkSegmentWriter(seg_dir)
+        keys = dict(paper_doc_ids=["a", "b"], ords=[0, 1])
+    with pytest.raises(ValueError, match="same length"):
+        writer.write(**keys, vecs=unit_vectors(1, 4))
+    assert writer.flush() is None
+    assert list(seg_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["papers", "chunks"])
+def test_retry_after_disk_error_keeps_buffered_vectors_once(
+    seg_dir, unit_vectors, monkeypatch, kind
+):
+    vectors = unit_vectors(2, 4)
+    if kind == "papers":
+        writer = SegmentWriter(seg_dir, segment_size=2)
+        writer.add("first", vectors[0])
+        args = ("second", vectors[1])
+        key = "doc_ids"
+    else:
+        writer = ChunkSegmentWriter(seg_dir, segment_size=2)
+        writer.add("first", 0, vectors[0])
+        args = ("second", 1, vectors[1])
+        key = "paper_doc_ids"
+
+    def full_disk(*args, **kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(np, "savez_compressed", full_disk)
+        with pytest.raises(OSError, match="disk full"):
+            writer.add(*args)
+    assert list(seg_dir.iterdir()) == []
+    writer.add(*args)
+    assert writer.finalize() == 1
+    with np.load(next(seg_dir.iterdir()), allow_pickle=True) as segment:
+        assert segment[key].tolist() == ["first", "second"]
+        np.testing.assert_array_equal(segment["vecs"], vectors.astype("float16"))
+
+
+@pytest.mark.parametrize("kind", ["papers", "chunks"])
+def test_retry_finishes_other_segments_after_successful_rename_raises(
+    seg_dir, unit_vectors, monkeypatch, kind
+):
+    from pathlib import Path
+
+    vectors = unit_vectors(2, 4)
+    w = _write_one(kind, seg_dir, vectors[:1])
+    if kind == "papers":
+        w.write(doc_ids=["d"], vecs=vectors[1:])
+    else:
+        w.write(paper_doc_ids=["d"], ords=[0], vecs=vectors[1:])
+    replace = Path.replace
+    with monkeypatch.context() as fault:
+
+        def exit_after_rename(path, target):
+            replace(path, target)
+            raise KeyboardInterrupt
+
+        fault.setattr(Path, "replace", exit_after_rename)
+        with pytest.raises(KeyboardInterrupt):
+            w.finalize()
+    [first] = _glob_segment_files(seg_dir, kind)
+    with np.load(first) as segment:
+        np.testing.assert_array_equal(segment["vecs"], vectors[:1])
+    first.unlink()  # A consumer can finish the first segment before retry.
+    assert w.finalize() == 1
+    [second] = _glob_segment_files(seg_dir, kind)
+    with np.load(second) as segment:
+        np.testing.assert_array_equal(segment["vecs"], vectors[1:])
+
+
+def test_cluster_segment_commands_use_consumer_discovery(seg_dir):
+    import subprocess
+    import sys
+
+    from litkit.segments import discovery
+
+    def run(command):
+        return subprocess.check_output(
+            [sys.executable, "-I", discovery.__file__, command, str(seg_dir)], text=True
+        ).strip()
+
+    stage = seg_dir / ".litkit-batch-hidden"
+    stage.mkdir()
+    (stage / "paper_seg_0_0_x.npz").touch()
+    (seg_dir / "paper_seg_0_0_x_pending.npz").touch()
+    (seg_dir / "unrelated.npz").touch()
+    assert run("count") == "0"
+    claim = seg_dir / "chunk_seg_3_0_x.npz.ingesting"
+    claim.touch()
+    assert run("count") == "1"
+    assert run("sample") == str(claim)
+    assert run("shards") == "4"
+    (seg_dir / "build_meta.json").write_text('{"num_shards": 8}')
+    assert run("shards") == "8"
+
+
 def _write_one(kind, seg_dir, vec):
     if kind == "papers":
         w = SegmentWriter(seg_dir, dtype="fp32")
@@ -137,6 +277,9 @@ def _write_one(kind, seg_dir, vec):
 @pytest.mark.parametrize("kind", ["papers", "chunks"])
 def test_consumer_does_not_see_pending_segments(seg_dir, unit_vectors, kind):
     _write_one(kind, seg_dir, unit_vectors(1, 4))  # pending, not finalized
+    prefix = "paper_seg" if kind == "papers" else "chunk_seg"
+    for suffix in (".npz.pending", ".npz.pending.npz", ".npz.pending.npz.ingesting"):
+        (seg_dir / f"{prefix}_0_0_legacy{suffix}").touch()
     assert _glob_segment_files(seg_dir, kind) == []
     assert has_segment_files(seg_dir) is False
 
@@ -147,6 +290,17 @@ def test_consumer_sees_finalized_segments(seg_dir, unit_vectors, kind):
     _write_one(kind, seg_dir, unit_vectors(1, 4)).finalize()
     assert len(_glob_segment_files(seg_dir, kind)) == 1
     assert has_segment_files(seg_dir) is True
+
+
+@pytest.mark.parametrize("kind,prefix", [("papers", "papers.seg."), ("chunks", "chunks_")])
+def test_legacy_segments_and_interrupted_claims_remain_discoverable(seg_dir, kind, prefix):
+    ready = seg_dir / f"{prefix}old.npz.ingesting"
+    pending = seg_dir / f"{prefix}new_pending.npz.ingesting"
+    pending.touch()
+    assert not has_segment_files(seg_dir)
+    ready.touch()
+    assert _glob_segment_files(seg_dir, kind) == [ready]
+    assert has_segment_files(seg_dir)
 
 
 # -------------------------------------------------------------- consumer ingest
@@ -400,6 +554,92 @@ def test_clear_shard_checkpoints_removes_stale_higher_shards(sqlite_dir):
 
 
 class OutOfMemoryOnce(FakeEmbedder):
+    """Fail the final chunk embedding after one completed batch."""
+
+    def __init__(self):
+        super().__init__(DIM)
+        self.failed = False
+
+    def encode(self, texts, **kwargs):
+        if self.calls and not self.failed:
+            self.failed = True
+            raise RuntimeError("CUDA out of memory")
+        return super().encode(texts, **kwargs)
+
+
+def _produce(tmp_path, tar, conn, paper_embedder, chunk_embedder, *, rebuild=False):
+    """Run producer shard 0 with unequal paper and chunk batch thresholds."""
+    sqlite_dir = tmp_path / "sqlite"
+    seg_dir = tmp_path / "emb_segments"
+    return process_tar_files(
+        tar_paths=[tar],
+        conn=conn,
+        paper_embedder=paper_embedder,
+        chunk_embedder=chunk_embedder,
+        paper_index=None,
+        chunk_index=None,
+        paper_seg_writer=SegmentWriter(seg_dir, dtype="fp32"),
+        chunk_seg_writer=ChunkSegmentWriter(seg_dir, dtype="fp32"),
+        ckpt_path=sqlite_dir / "build_checkpoint.json",
+        ckpt_lock=sqlite_dir / "ckpt.writer.lock",
+        faiss_lock=sqlite_dir / "faiss.writer.lock",
+        db_lock=sqlite_dir / "db.writer.lock",
+        paper_index_path=tmp_path / "indices" / "papers.faiss",
+        chunk_index_path=tmp_path / "indices" / "chunks.faiss",
+        sqlite_dir=sqlite_dir,
+        FileLock=FileLock,
+        rebuild=rebuild,
+        embed_producer=True,
+        faiss_writer=False,
+        strict_ingest=True,
+        paper_batch=2,
+        chunk_batch=10_000,
+        ckpt_every=1,
+        paper_embed_bs=8,
+        chunk_embed_bs=8,
+        chunk_target_chars=1200,
+        chunk_min_chars=0,
+        chunk_overlap=0,
+        ckpt_shard_id=0,
+        parse_workers=1,
+    )
+
+
+def test_producer_checkpoint_counts_no_article_whose_segment_is_deleted(tmp_path, seg_dir):
+    """#3: a failing tar-boundary flush preserves both segments of the checkpointed batch."""
+    tar = write_tar(tmp_path / "a.tar", {f"{v['pmcid']}.nxml": jats(**v) for v in CORPUS.values()})
+    doc_ids = {f"tar://{tar}!/{v['pmcid']}.nxml" for v in CORPUS.values()}
+    ckpt = tmp_path / "sqlite" / "build_checkpoint.json"
+    conn = init_shard_db(shard_db_path(tmp_path / "sqlite", 0), 0)
+    try:
+        papers = FakeEmbedder(DIM)
+        with pytest.raises(RuntimeError, match="out of memory"):
+            _produce(tmp_path, tar, conn, papers, OutOfMemoryOnce())
+        assert [len(batch) for batch in papers.calls] == [2, 1]  # one mid-tar flush
+        assert load_checkpoint(ckpt, shard_id=0)["build_stream"][str(tar)] == 2
+        stored = {row[0] for row in conn.execute("SELECT doc_id FROM papers")}
+        assert len(stored) == 2
+        for kind, key in [("papers", "doc_ids"), ("chunks", "paper_doc_ids")]:
+            [path] = _glob_segment_files(seg_dir, kind)
+            with np.load(path, allow_pickle=True) as segment:
+                assert set(segment[key]) == stored
+
+        # The normal incremental restart must recover even with the file table enabled.
+        _produce(tmp_path, tar, conn, FakeEmbedder(DIM), FakeEmbedder(DIM))
+    finally:
+        conn.close()
+    produced = set()
+    for path in seg_dir.glob("paper_seg_*.npz"):
+        with np.load(path, allow_pickle=True) as z:
+            produced.update(str(d) for d in z["doc_ids"])
+    assert produced == doc_ids
+    assert load_checkpoint(ckpt, shard_id=0)["build_stream"][str(tar)] == len(CORPUS)
+
+
+# Batch transactions (#13), from #44.
+
+
+class OutOfMemoryFirst(FakeEmbedder):
     """Fails its first batch, as a CUDA out-of-memory error would."""
 
     def __init__(self):
@@ -416,12 +656,11 @@ class OutOfMemoryOnce(FakeEmbedder):
 def _build(
     tmp_path, tar, conn, paper_embedder, chunk_embedder, *, writer=False, rebuild=False, strict=True
 ):
-    """Run one build over one tar, flushing papers every 2 articles. Chunks are flushed only
-    at the tar boundary by the producer (shard 0, writing segments), and only after the tar
-    loop by the writer, which adds to the indices it saved before, if any, as a restart
-    does. The producer is asked to checkpoint after every article, which it must not do
-    before the tar boundary (#3); the writer isn't asked to checkpoint before the tar
-    boundary, so it commits only at its flushes and there."""
+    """Run one build over one tar as shard 0's producer (writing segments) or as the writer,
+    which adds to the indices it saved before, if any, as a restart does. Every 2 articles,
+    and at the tar boundary, a batch's papers and chunks are embedded and published with
+    its rows. The producer is asked to checkpoint after every article, which it must not do
+    mid-batch (#3); the writer isn't asked to checkpoint before the tar boundary."""
     sqlite_dir = tmp_path / "sqlite"
     seg_dir = tmp_path / "emb_segments"
     indices = tmp_path / "indices"
@@ -481,40 +720,6 @@ def _row_counts(conn):
     return {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in tables}
 
 
-@pytest.mark.parametrize("rebuild", [True, False], ids=["rebuild", "update"])
-def test_producer_checkpoint_counts_no_article_whose_segment_is_deleted(tmp_path, seg_dir, rebuild):
-    """#3: a mid-tar flush leaves its segment pending until the tar boundary, and
-    cleanup_pending() deletes it if the tar-boundary flush fails. A checkpoint that
-    counted those articles made the restart skip them: no vectors, ever.
-
-    #13: so did the files table, on a restart without --rebuild, when each article was
-    committed on its own. The producer commits only at the tar boundary, before finalize(),
-    so the failed flush rolls back every article whose segment cleanup_pending() deletes."""
-    tar = _corpus_tar(tmp_path)
-    doc_ids = {f"tar://{tar}!/{v['pmcid']}.nxml" for v in CORPUS.values()}
-    ckpt = tmp_path / "sqlite" / "build_checkpoint.json"
-    conn = _open_db(tmp_path, writer=False)
-    try:
-        papers = FakeEmbedder(DIM)
-        with pytest.raises(RuntimeError, match="out of memory"):
-            _build(tmp_path, tar, conn, papers, OutOfMemoryOnce())
-        assert [len(batch) for batch in papers.calls] == [2, 1]  # one mid-tar flush
-        assert _names(seg_dir) == []  # cleanup_pending() deleted the mid-tar segment too
-        assert load_checkpoint(ckpt, shard_id=0).get("build_stream", {}).get(str(tar), 0) == 0
-        assert _row_counts(conn) == {"papers": 0, "chunks": 0, "files": 0}
-
-        _build(tmp_path, tar, conn, FakeEmbedder(DIM), FakeEmbedder(DIM), rebuild=rebuild)
-    finally:
-        conn.close()
-    for kind, key in (("paper", "doc_ids"), ("chunk", "paper_doc_ids")):
-        produced = set()
-        for path in seg_dir.glob(f"{kind}_seg_*.npz"):
-            with np.load(path, allow_pickle=True) as z:
-                produced.update(str(d) for d in z[key])
-        assert produced == doc_ids, kind
-    assert load_checkpoint(ckpt, shard_id=0)["build_stream"][str(tar)] == len(CORPUS)
-
-
 def test_writer_restart_indexes_every_article_after_a_failed_flush(tmp_path, monkeypatch):
     """#13: a failed embedding rolls back every row since the last commit. When each
     article was committed on its own, the rows stayed at in_index=0 with no vectors, and a
@@ -525,7 +730,7 @@ def test_writer_restart_indexes_every_article_after_a_failed_flush(tmp_path, mon
     conn = _open_db(tmp_path, writer=True)
     try:
         with pytest.raises(RuntimeError, match="out of memory"):
-            _build(tmp_path, tar, conn, OutOfMemoryOnce(), FakeEmbedder(DIM), writer=True)
+            _build(tmp_path, tar, conn, OutOfMemoryFirst(), FakeEmbedder(DIM), writer=True)
         assert _row_counts(conn) == {"papers": 0, "chunks": 0, "files": 0}
 
         _build(tmp_path, tar, conn, FakeEmbedder(DIM), FakeEmbedder(DIM), writer=True)
@@ -539,35 +744,42 @@ def test_writer_restart_indexes_every_article_after_a_failed_flush(tmp_path, mon
         conn.close()
 
 
-def test_writer_restart_after_a_failure_past_the_save_adds_no_second_vector(tmp_path, monkeypatch):
-    """#13: a writer commits a batch's rows once they are embedded, before a save can write
-    their vectors. Rolled back after the save, by an error or SIGTERM before the commit,
-    the rows would come back on the restart under the same ids, and the HNSW paper index,
-    which can't remove vectors, would hold two of each."""
+@pytest.mark.parametrize(
+    "killed_in", ["_finish", "checkpoint_tar"], ids=["before the move", "after the move"]
+)
+def test_writer_restart_after_a_failure_past_the_commit_finishes_the_batch(
+    tmp_path, monkeypatch, killed_in
+):
+    """#13: a writer commits a batch's rows, marked in_index, with the names of its staged
+    index files, then moves the files into place and checkpoints. Killed in between, by an
+    error or SIGTERM, the restart must finish that batch: its rows would otherwise have no
+    vectors, or be added again, and the HNSW paper index can't remove the extra vectors."""
     monkeypatch.setattr(index_io, "_SAVE_MIN_SEC", 0)  # no throttle
-    flush_marks = ingest_loop.db_flush_pending_marks
+    original = getattr(BatchPublication, killed_in)
     failed = []
 
-    def fail_after_the_first_save(cur):
+    def fail_once(publication, *args):
         if not failed:
             failed.append(True)
-            raise RuntimeError("killed after the save")
-        return flush_marks(cur)
+            raise RuntimeError("killed after the commit")
+        return original(publication, *args)
 
-    monkeypatch.setattr(ingest_loop, "db_flush_pending_marks", fail_after_the_first_save)
+    monkeypatch.setattr(BatchPublication, killed_in, fail_once)
     tar = _corpus_tar(tmp_path)
+    saved = tmp_path / "indices" / "papers.faiss"
     conn = _open_db(tmp_path, writer=True)
     try:
-        with pytest.raises(RuntimeError, match="after the save"):
+        with pytest.raises(RuntimeError, match="after the commit"):
             _build(tmp_path, tar, conn, FakeEmbedder(DIM), FakeEmbedder(DIM), writer=True)
-        assert _saved_ids(faiss_load(tmp_path / "indices" / "papers.faiss")) == [1, 2]
+        moved = _saved_ids(faiss_load(saved)) if saved.exists() else []
+        assert moved == ([] if killed_in == "_finish" else [1, 2])
 
         _build(tmp_path, tar, conn, FakeEmbedder(DIM), FakeEmbedder(DIM), writer=True)
         ids = [r[0] for r in conn.execute("SELECT id FROM papers ORDER BY id")]
     finally:
         conn.close()
     assert ids == [1, 2, 3]
-    assert _saved_ids(faiss_load(tmp_path / "indices" / "papers.faiss")) == ids
+    assert _saved_ids(faiss_load(saved)) == ids
 
 
 class Peeking(FakeEmbedder):
@@ -587,27 +799,14 @@ class Peeking(FakeEmbedder):
         return super().encode(texts, **kwargs)
 
 
-@pytest.mark.parametrize(
-    "writer, seen",
-    [
-        # Papers mid-tar after articles 2, 4 and 6, then the 7th paper and all the chunks
-        # at the tar boundary: all before the tar boundary's commit.
-        (False, [0, 0, 0, 0, 0]),
-        # Papers after articles 2, 4 and 6, each flush committing its batch once it is
-        # embedded, then the 7th paper and all the chunks after the tar boundary's commit.
-        # Only the first save runs (it is forced): the commits don't wait for a save.
-        (True, [0, 2, 4, 7, 7]),
-    ],
-    ids=["producer", "writer"],
-)
-def test_other_connections_see_no_article_before_its_batch_commits(
-    tmp_path, monkeypatch, writer, seen
-):
+@pytest.mark.parametrize("writer", [False, True], ids=["producer", "writer"])
+def test_other_connections_see_no_article_before_its_batch_commits(tmp_path, monkeypatch, writer):
     """#13: each article's SAVEPOINT was the outermost transaction, so its RELEASE
     committed it; the articles of a batch now share one transaction. Searches still read
     the database while the writer embeds a batch: its page cache is tiny here, so the batch
     outgrows it, as a large batch outgrows the default 2 MB, and must not spill to the file
     and lock them out. Producers may spill: no one else reads their shard databases."""
+    # Only the first save runs (it is forced): the batches don't wait for a save to commit.
     monkeypatch.setattr(ingest_loop, "faiss_save", lambda index, path: False)  # throttled
     tar = write_tar(
         tmp_path / "a.tar",
@@ -630,7 +829,9 @@ def test_other_connections_see_no_article_before_its_batch_commits(
         _build(tmp_path, tar, conn, papers, chunks, writer=writer)
     finally:
         conn.close()
-    assert papers.seen + chunks.seen == seen
+    # Papers and chunks are embedded after articles 2, 4 and 6 and at the tar boundary,
+    # each time with only the batches before committed.
+    assert papers.seen == chunks.seen == [0, 2, 4, 6]
 
 
 def test_error_that_ends_the_batch_transaction_stops_the_build(tmp_path, monkeypatch):

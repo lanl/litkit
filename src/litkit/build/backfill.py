@@ -20,11 +20,13 @@ from litkit.index import (
     faiss_present_ids,
     faiss_save,
     faiss_save_force,
-    make_id_selector,
+    kind_and_core,
     report_faiss_index,
-    safe_remove_ids,
 )
+from litkit.index.ids import copy_hnsw_without_ids
+from litkit.segments.ingest import remove_obsolete_chunks
 from litkit.db import mark_in_index, flush_pending_marks
+from litkit.db.schema import paper_embedding_column
 from litkit.progress import eprint
 
 if TYPE_CHECKING:
@@ -66,85 +68,57 @@ def backfill_unindexed_vectors(
         chunk_bs: Batch size for chunk embedding
     """
     cur = conn.cursor()
-
-    # Papers
-    while True:
-        rows = cur.execute(
-            "SELECT id, (COALESCE(title,'') || ' ' || COALESCE(abstract,'')) "
-            "AS txt FROM papers WHERE in_index=0 LIMIT ?",
-            (batch,),
-        ).fetchall()
+    recorded_text = paper_embedding_column(conn)
+    paper_rows = (
+        f"SELECT p.id, COALESCE({recorded_text}, ("
+        "SELECT c.text FROM chunks c WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id DESC LIMIT 1"
+        "), TRIM(COALESCE(p.title,'') || ' ' || COALESCE(p.abstract,''))) FROM papers p"
+    )
+    remove_obsolete_chunks(conn, chunk_index, chunk_index_path, faiss_lock_path, db_lock_path, FileLock)
+    for table, select, index, path, embedder, bs in (
+        ("papers", paper_rows, paper_index, paper_index_path, paper_embedder, paper_bs),
+        ("chunks", "SELECT id, text FROM chunks", chunk_index, chunk_index_path, chunk_embedder, chunk_bs),
+    ):
+        query = f"{select} WHERE in_index=0"
+        rows = cur.execute(query + " ORDER BY id LIMIT ?", (batch,)).fetchall()
         if not rows:
-            break
-        ids = [r[0] for r in rows]
-        texts = [(r[1] or "untitled").strip() for r in rows]
-        Xp = paper_embedder.encode(
-            texts,
-            progress_label=f"Embedding papers (backfill, {len(texts)})",
-            batch_size=paper_bs,
-            progress_done_summary=False,
-        )
-
-        if not isinstance(paper_index, faiss.IndexIDMap2):
-            paper_index = faiss.IndexIDMap2(paper_index)
-
-        prior_ntotal = int(getattr(paper_index, "ntotal", 0) or 0)
-        with FileLock(faiss_lock_path):
-            # add_with_ids_dedup handles removal internally - no explicit safe_remove_ids needed
-            added, ids_added = add_with_ids_dedup(paper_index, ids, Xp)
-            saved = False
-            if added:
-                if prior_ntotal == 0:
-                    saved = faiss_save_force(paper_index, paper_index_path)
-                else:
-                    saved = faiss_save(paper_index, paper_index_path)
-        if added and saved:
-            with FileLock(db_lock_path):
-                mark_in_index(cur, "papers", [int(i) for i in ids_added])
-                flush_pending_marks(cur)
-                conn.commit()
-        else:
-            # Save failed - vectors are in FAISS but not marked in DB.
-            # reconcile_sqlite_flags_with_faiss() will fix this on next run.
-            conn.commit()
-
-    # Chunks
-    while True:
-        rows = cur.execute(
-            "SELECT id, text FROM chunks WHERE in_index=0 LIMIT ?", (batch,)
-        ).fetchall()
-        if not rows:
-            break
-        ids = [r[0] for r in rows]
-        texts = [r[1] for r in rows]
-        Xc = chunk_embedder.encode(
-            texts,
-            progress_label=f"Embedding chunks (backfill, {len(texts)})",
-            batch_size=chunk_bs,
-            progress_done_summary=False,
-        )
-        if not isinstance(chunk_index, faiss.IndexIDMap2):
-            chunk_index = faiss.IndexIDMap2(chunk_index)
-
-        prior_ntotal = int(getattr(chunk_index, "ntotal", 0) or 0)
-        with FileLock(faiss_lock_path):
-            # add_with_ids_dedup handles removal internally - no explicit safe_remove_ids needed
-            added, ids_added = add_with_ids_dedup(chunk_index, ids, Xc)
-            saved = False
-            if added:
-                if prior_ntotal == 0:
-                    saved = faiss_save_force(chunk_index, chunk_index_path)
-                else:
-                    saved = faiss_save(chunk_index, chunk_index_path)
-        if added and saved:
-            with FileLock(db_lock_path):
-                mark_in_index(cur, "chunks", [int(i) for i in ids_added])
-                flush_pending_marks(cur)
-                conn.commit()
-        else:
-            # Save failed - vectors are in FAISS but not marked in DB.
-            # reconcile_sqlite_flags_with_faiss() will fix this on next run.
-            conn.commit()
+            continue
+        if not isinstance(index, faiss.IndexIDMap2):
+            index = faiss.IndexIDMap2(index)
+        if kind_and_core(index)[0] == "hnsw" and index.ntotal:
+            present = faiss_present_ids(index) or set()
+            replacing = present.intersection(row[0] for row in cur.execute(f"SELECT id FROM {table} WHERE in_index=0"))
+            if replacing:
+                with FileLock(faiss_lock_path):
+                    copy_hnsw_without_ids(faiss.clone_index(index), index, replacing)
+        pending = []
+        while rows:
+            ids = [row[0] for row in rows]
+            texts = [row[1] for row in rows]
+            if table == "papers":
+                texts = [(text or "untitled").strip() for text in texts]
+            vectors = embedder.encode(texts, batch_size=bs,
+                                      progress_label=f"Embedding {table} (backfill, {len(texts)})")
+            with FileLock(faiss_lock_path):
+                first = not index.ntotal
+                added, ids_added = add_with_ids_dedup(index, ids, vectors)
+                if added != len(ids):
+                    raise RuntimeError(f"Unable to replace every {table} vector in this backfill batch.")
+                pending.extend(int(i) for i in ids_added)
+                saved = faiss_save_force(index, path) if first else faiss_save(index, path)
+            # Advance past unsaved IDs. They stay at zero in SQLite until a
+            # durable snapshot includes them, so a restart can repeat the work.
+            rows = cur.execute(query + " AND id>? ORDER BY id LIMIT ?", (ids[-1], batch)).fetchall()
+            if not rows and not saved:
+                with FileLock(faiss_lock_path):
+                    faiss_save_force(index, path)
+                saved = True
+            if saved:
+                with FileLock(db_lock_path):
+                    mark_in_index(cur, table, pending)
+                    flush_pending_marks(cur)
+                    conn.commit()
+                pending.clear()
 
 
 def reconcile_sqlite_flags_with_faiss(
@@ -158,64 +132,25 @@ def reconcile_sqlite_flags_with_faiss(
         Tuple of (papers_reset, chunks_reset)
     """
     cur = conn.cursor()
-    reset_p = reset_c = 0
-
-    # Papers
-    ids_present = faiss_present_ids(paper_index)
-    if ids_present is not None:
-        cur.execute("SELECT id, in_index FROM papers")
-        bad = [
-            row[0]
-            for row in cur.fetchall()
-            if row[0] not in ids_present and row[1] == 1
-        ]
-        good_missing_flag = [
-            row[0]
-            for row in cur.execute(
-                "SELECT id FROM papers WHERE in_index=0"
-            ).fetchall()
-            if row[0] in ids_present
-        ]
-        if bad:
-            cur.executemany(
-                "UPDATE papers SET in_index=0 WHERE id=?", [(i,) for i in bad]
-            )
-            reset_p = len(bad)
-        if good_missing_flag:
-            cur.executemany(
-                "UPDATE papers SET in_index=1 WHERE id=?",
-                [(i,) for i in good_missing_flag],
-            )
-
-    # Chunks
-    ids_present = faiss_present_ids(chunk_index)
-    if ids_present is not None:
-        cur.execute("SELECT id, in_index FROM chunks")
-        bad = [
-            row[0]
-            for row in cur.fetchall()
-            if row[0] not in ids_present and row[1] == 1
-        ]
-        good_missing_flag = [
-            row[0]
-            for row in cur.execute(
-                "SELECT id FROM chunks WHERE in_index=0"
-            ).fetchall()
-            if row[0] in ids_present
-        ]
-        if bad:
-            cur.executemany(
-                "UPDATE chunks SET in_index=0 WHERE id=?", [(i,) for i in bad]
-            )
-            reset_c = len(bad)
-        if good_missing_flag:
-            cur.executemany(
-                "UPDATE chunks SET in_index=1 WHERE id=?",
-                [(i,) for i in good_missing_flag],
-            )
-
+    revised = conn.execute("SELECT 1 FROM sqlite_master WHERE name='merged_paper_revisions'").fetchone()
+    resets = []
+    for table, index, paper_key in (("papers", paper_index, "id"), ("chunks", chunk_index, "paper_id")):
+        present = faiss_present_ids(index)
+        if present is None:
+            resets.append(0)
+            continue
+        missing = [i for i, in cur.execute(f"SELECT id FROM {table} WHERE in_index=1") if i not in present]
+        # After merging a revision, the numeric ID can still refer to the
+        # previous vector. Only a saved replacement may mark these rows.
+        query = f"SELECT id FROM {table} WHERE in_index=0"
+        if revised:
+            query += f" AND {paper_key} NOT IN (SELECT paper_id FROM merged_paper_revisions)"
+        saved = [i for i, in cur.execute(query) if i in present]
+        cur.executemany(f"UPDATE {table} SET in_index=0 WHERE id=?", ((i,) for i in missing))
+        cur.executemany(f"UPDATE {table} SET in_index=1 WHERE id=?", ((i,) for i in saved))
+        resets.append(len(missing))
     conn.commit()
-    return reset_p, reset_c
+    return resets[0], resets[1]
 
 
 def post_build_sanity_check(

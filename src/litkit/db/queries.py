@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sqlite3
 from typing import TYPE_CHECKING
+from litkit.progress import eprint
 
 if TYPE_CHECKING:
     import os
@@ -18,6 +19,8 @@ def already_processed(
     cur: sqlite3.Cursor,
     fpath: str,
     st,
+    *,
+    require_indexed: bool = False,
 ) -> bool:
     """Check if file at `fpath` with current stat `st` was already ingested.
     
@@ -32,10 +35,16 @@ def already_processed(
     Returns:
         True if file was already processed with same size/mtime
     """
-    cur.execute(
-        "SELECT size, mtime FROM files WHERE path = ?",
-        (fpath,)
-    )
+    if require_indexed:
+        # A SQLite-only worker can register files without ever writing vectors.
+        cur.execute("""
+            SELECT f.size, f.mtime FROM files f JOIN papers p ON p.id=f.paper_id
+            WHERE f.path=? AND p.in_index=1
+              AND EXISTS (SELECT 1 FROM chunks c WHERE c.paper_id=p.id)
+              AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.paper_id=p.id AND c.in_index IS NOT 1)
+        """, (fpath,))
+    else:
+        cur.execute("SELECT size, mtime FROM files WHERE path=?", (fpath,))
     row = cur.fetchone()
     if row is None:
         return False
@@ -64,6 +73,27 @@ def register_file(
     )
 
 
+def available_citation_ids(doc_id, pmid, pmcid, *readers):
+    """Keep an established identifier with its owner when an archive links two records."""
+    def available(column, value):
+        if value:
+            for reader in readers:
+                if reader is None:
+                    continue
+                owner = reader.execute(
+                    f"SELECT doc_id FROM papers p WHERE {column}=? AND {column}<>'' AND doc_id IS NOT ? "
+                    "AND NOT EXISTS (SELECT 1 FROM files f WHERE f.path=? AND f.paper_id=p.id)",
+                    (value, doc_id, doc_id),
+                ).fetchone()
+                if owner:
+                    eprint(f"[ingest] {column.upper()} {value} is already assigned to {owner[0]}. "
+                           f"Keeping its existing association while updating {doc_id}.")
+                    return ""
+        return value
+
+    return available("pmid", pmid), available("pmcid", pmcid)
+
+
 # ---------------------------------------------------------------------------
 # Paper/Chunk ID Map Preloading
 # ---------------------------------------------------------------------------
@@ -82,8 +112,13 @@ def preload_paper_id_map(conn: sqlite3.Connection) -> dict[str, int]:
         Dictionary mapping doc_id strings to paper_id integers
     """
     cur = conn.cursor()
-    cur.execute("SELECT doc_id, id FROM papers")
-    return {row[0]: row[1] for row in cur.fetchall()}
+    # A producer's original doc_id may be an alternate archive path after two
+    # shards independently encounter the same PMID or PMCID. Canonical IDs win.
+    cur.execute("""
+        SELECT f.path, f.paper_id FROM files f JOIN papers p ON p.id=f.paper_id WHERE f.path<>p.doc_id
+        UNION ALL SELECT doc_id, id FROM papers
+    """)
+    return dict(cur)
 
 
 def preload_chunk_id_map(conn: sqlite3.Connection) -> dict[tuple[int, int], int]:

@@ -20,9 +20,8 @@
 #   - validate_build.sh shows "unconsumed segment files"
 #
 # This script:
-#   1. Creates fake producer completion markers
-#   2. Runs the consumer in consume-only mode
-#   3. Ingests all remaining .npz segment files
+#   1. Reads the producer shard count and checks for remaining segments
+#   2. Runs the consumer using the producers' completion markers
 # ============================================================================
 
 set -euo pipefail
@@ -63,22 +62,17 @@ SEG_DIR="${LITKIT_WORKSPACE}/emb_segments"
 # Debug mode for parallelism verification (set to 0 for quiet production runs)
 export LITKIT_DEBUG="${LITKIT_DEBUG:-1}"
 
-# Count remaining segment files, including *.npz.ingesting ones that a stopped
-# consumer claimed and kept because no save covered them yet (#2)
-n_segs=$(find "$SEG_DIR" \( -name '*.npz' -o -name '*.npz.ingesting' \) 2>/dev/null | wc -l)
-echo "[resume] Found $n_segs segment files to ingest"
+# Include committed transfers that the consumer can finish publishing under lock.
+discovery="${LITKIT_REPO}/src/litkit/segments/discovery.py"
+n_shards=$(python3 "$discovery" resume "$SEG_DIR")
 
-if [[ "$n_segs" -eq 0 ]]; then
-    echo "[resume] No segment files found. Nothing to do."
+if [[ "$n_shards" -eq 0 ]]; then
+    echo "[resume] No shard databases, committed transfers or finalized segments to consume."
     echo "[resume] Run ./validate_build.sh to check status."
     exit 0
 fi
 
-# Detect how many shards were used (from segment filenames)
-n_shards=$(find "$SEG_DIR" -name '*.npz' -exec basename {} \; 2>/dev/null \
-           | sed -n 's/.*_sh\([0-9]\+\)_.*/\1/p' | sort -u | wc -l)
-[[ "$n_shards" -ge 1 ]] || n_shards=2
-echo "[resume] Detected $n_shards shard(s) from segment filenames"
+echo "[resume] Resuming $n_shards producer shard(s)"
 
 ### ----- CLEAN STALE WRITER GUARD (SLURM RESTART SAFE) ------------------------
 # If a prior job crashed on a different node, the guard file may persist.
@@ -89,21 +83,8 @@ echo "[resume] Detected $n_shards shard(s) from segment filenames"
 # WARNING: Do NOT add this mid-job or if running concurrent writers.
 rm -f "${LITKIT_WORKSPACE}/sqlite/faiss_writer.guard" 2>/dev/null || true
 
-# Create fake completion markers so consume-only doesn't wait
-echo "[resume] Creating producer completion markers..."
-for ((i=0; i<n_shards; i++)); do
-    marker="$SEG_DIR/.shard_$(printf '%02d' $i)_complete"
-    if [[ ! -f "$marker" ]]; then
-        echo "{\"shard_id\": $i, \"num_shards\": $n_shards, \"resumed\": true}" > "$marker"
-        echo "[resume] Created $marker"
-    else
-        echo "[resume] Marker already exists: $marker"
-    fi
-done
-
 echo ""
 echo "=== Resume Consumer Starting ==="
-echo "Segments to ingest: $n_segs"
 echo "Shards: $n_shards"
 echo "Workspace: $LITKIT_WORKSPACE"
 echo "================================"

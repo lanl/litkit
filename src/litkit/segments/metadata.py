@@ -4,16 +4,16 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
+from contextlib import nullcontext
+from itertools import chain
 from pathlib import Path
 
-from litkit.segments.constants import (
-    BUILD_META_FILENAME,
-    PAPER_SEGMENT_PREFIX,
-    CHUNK_SEGMENT_PREFIX,
-    SEGMENT_EXTENSION,
-)
-from litkit.segments.writer import PENDING_SUFFIX
+from litkit.db.handoff import completed_checkpoint, readable_database
+from litkit.db.publication import read_publication
+from litkit.segments.constants import BUILD_META_FILENAME
+from litkit.segments.discovery import is_pending_segment, iter_segment_files, iter_shard_segment_files
 
 
 def _eprint(msg: str = "", *, end: str = "\n") -> None:
@@ -26,26 +26,96 @@ def _eprint(msg: str = "", *, end: str = "\n") -> None:
 
 
 def has_segment_files(seg_dir: Path) -> bool:
-    """Check if directory contains any segment files.
-    
-    Args:
-        seg_dir: Directory to check
-    
-    Returns:
-        True if any finalized paper or chunk segment files exist
-    """
-    seg_dir = Path(seg_dir)
-    if not seg_dir.exists():
-        return False
-    
-    # Unfinished *_pending.npz files also match the globs, but aren't segments yet (#4)
-    pending = f"{PENDING_SUFFIX}{SEGMENT_EXTENSION}"
-    for prefix in (PAPER_SEGMENT_PREFIX, CHUNK_SEGMENT_PREFIX):
-        for p in seg_dir.glob(f"{prefix}_*{SEGMENT_EXTENSION}"):
-            if not p.name.endswith(pending):
-                return True
-    
-    return False
+    """Whether the consumer has any segments to ingest or finish."""
+    return any(path for kind in ("papers", "chunks") for path in iter_segment_files(Path(seg_dir), kind))
+
+
+def verify_legacy_shard(
+    conn: sqlite3.Connection, shard_id: int, paper_dir: Path, chunk_dir: Path,
+    *, merged_db: sqlite3.Connection | None = None, before_rebuild: bool = False,
+) -> None:
+    """Account for old producer rows, including rows committed before the first checkpoint."""
+    if not before_rebuild and completed_checkpoint(conn):
+        return
+    if not conn.execute("SELECT 1 FROM files LIMIT 1").fetchone():
+        return
+    journal = read_publication(conn)
+    if not before_rebuild and journal and journal.tar is not None:
+        # The first verified modern batch has committed but still needs its
+        # two staged outputs. Publication recovery checks their recorded roots.
+        return
+
+    import numpy as np
+
+    message = (
+        f"Cannot verify the embeddings for legacy producer shard {shard_id}. "
+        "Use its original segment directory. If the producer was interrupted, "
+        "rebuild from the original archives in a fresh workspace."
+    )
+    if before_rebuild:
+        message = (
+            f"Retained shard {shard_id} still depends on vectors in the current indices. "
+            "Finish the previous --consume-only run to merge and detach it, or rebuild in a fresh workspace."
+        )
+    # Old files carry only (doc_id, ord). They cannot identify which text was
+    # embedded after a replacement deleted chunk rows or an alias reused an ordinal.
+    replaced = conn.execute("SELECT MAX(id) > COUNT(*) FROM chunks").fetchone()[0]
+    different_texts = conn.execute(
+        "SELECT 1 FROM chunks GROUP BY paper_id, ord HAVING MIN(text) <> MAX(text) LIMIT 1"
+    ).fetchone()
+    for kind, directory, prefix, query in (
+        ("papers", paper_dir, "paper_seg", "SELECT id, doc_id FROM papers WHERE in_index=0 OR ?"),
+        ("chunks", chunk_dir, "chunk_seg", "SELECT c.id, p.doc_id, c.ord FROM chunks c "
+         "JOIN papers p ON p.id=c.paper_id WHERE c.in_index=0 OR ?"),
+    ):
+        if any(is_pending_segment(path.name) and path.is_file()
+               for path in directory.glob(f"{prefix}_{shard_id}_*")):
+            raise RuntimeError(message)
+        # Healthy completed shards can be upgraded. The old checkpoint alone
+        # cannot distinguish a completed archive from a batch whose files were deleted.
+        ready_keys = set()
+        for path in iter_shard_segment_files(directory, kind, shard_id):
+            if replaced or different_texts:
+                if before_rebuild:
+                    raise RuntimeError(message)
+                raise RuntimeError(f"Legacy segment files do not identify the stored revision. {message}")
+            with np.load(path, allow_pickle=True) as segment:
+                if "vecs" not in segment.files and "emb" not in segment.files:
+                    continue
+                if kind == "papers" and "doc_ids" in segment.files:
+                    ready_keys.update((str(doc),) for doc in segment["doc_ids"])
+                elif kind == "chunks" and {"paper_doc_ids", "ords"} <= set(segment.files):
+                    ready_keys.update(zip(segment["paper_doc_ids"], segment["ords"], strict=True))
+                elif "ids" in segment.files:
+                    # The consumer interprets these IDs in the main database.
+                    # A shard-local integer can refer to a different main row.
+                    raise RuntimeError(f"{path.name} has only numeric IDs and cannot verify a shard merge. {message}")
+        missing = (row for row in conn.execute(query, (before_rebuild,)) if tuple(row[1:]) not in ready_keys)
+        first = next(missing, None)
+        if first is None:
+            continue
+        if before_rebuild:
+            raise RuntimeError(message)
+        # A retained shard may have already been merged and its segments
+        # consumed. Verify the indexed content before accepting that history.
+        target = nullcontext(merged_db)
+        if merged_db is None:
+            source_path = Path(conn.execute("PRAGMA database_list").fetchone()[2])
+            main_path = source_path.with_name("litkit.sqlite3") if source_path.name else None
+            if main_path is None or not main_path.is_file() or main_path == source_path:
+                raise RuntimeError(message)
+            target = readable_database(main_path)
+        with target as main:
+            for row in chain([first], missing):
+                if kind == "papers":
+                    expected = conn.execute("SELECT title, abstract FROM papers WHERE id=?", (row[0],)).fetchone()
+                    saved = main.execute("SELECT title, abstract FROM papers WHERE doc_id=? AND in_index=1", row[1:])
+                else:
+                    expected = conn.execute("SELECT text FROM chunks WHERE id=?", (row[0],)).fetchone()
+                    saved = main.execute("SELECT c.text FROM chunks c JOIN papers p ON p.id=c.paper_id "
+                                         "WHERE p.doc_id=? AND c.ord=? AND c.in_index=1", row[1:])
+                if tuple(expected) not in (tuple(values) for values in saved):
+                    raise RuntimeError(message)
 
 
 def write_build_meta(

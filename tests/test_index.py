@@ -117,6 +117,51 @@ def test_safe_remove_ids(unit_vectors, capsys):
     assert capsys.readouterr().err == ""  # and silent
 
 
+def test_ivfpq_removal_and_replacement_preserve_surviving_search_results(tmp_path, unit_vectors):
+    import sqlite3
+    from contextlib import closing
+
+    from litkit.segments.ingest import ingest_chunk_segments
+
+    core = ivfpq_index(DIM, nlist=4, m=4, bits=4)
+    core.train(unit_vectors(960, DIM))
+    core.nprobe = core.nlist
+    index = faiss.IndexIDMap2(core)
+    vectors = unit_vectors(8, DIM)
+    ids = [101, 202, 303, 404, 505, 606, 707]
+    index.add_with_ids(vectors[:7], np.array(ids, dtype=np.int64))
+    scores, matches = index.search(vectors, len(ids))
+    path = tmp_path / "chunks.faiss"
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE obsolete_chunk_vectors(id INTEGER PRIMARY KEY)")
+        db.executemany("INSERT INTO obsolete_chunk_vectors VALUES (?)", [(202,), (404,)])
+        ingest_chunk_segments(db, index, tmp_path, tmp_path / "faiss.lock", path)
+        assert db.execute("SELECT COUNT(*) FROM obsolete_chunk_vectors").fetchone() == (0,)
+    saved = faiss.read_index(str(path))
+    keep = ~np.isin(matches, [202, 404])
+    after_scores, after_matches = saved.search(vectors, 5)
+    np.testing.assert_array_equal(after_matches, matches[keep].reshape(-1, 5))
+    np.testing.assert_array_equal(after_scores, scores[keep].reshape(-1, 5))
+
+    add_with_ids_dedup(saved, [303], vectors[7:])
+    expected = faiss.clone_index(index)
+    expected.reset()
+    expected.add_with_ids(
+        vectors[[0, 4, 5, 6, 7]], np.array([101, 505, 606, 707, 303], dtype=np.int64)
+    )
+    faiss.write_index(saved, str(path))
+    for actual, reference in zip(
+        faiss.read_index(str(path)).search(vectors, 5), expected.search(vectors, 5), strict=True
+    ):
+        np.testing.assert_array_equal(actual, reference)
+
+    # An index saved after the historical native removal has already lost
+    # part of its label mapping. Detect that damage before publishing a change.
+    saved.remove_ids(np.array([505], dtype=np.int64))
+    with pytest.raises(ValueError, match="IVF labels do not match"):
+        safe_remove_ids(saved, make_id_selector([101]))
+
+
 @pytest.mark.parametrize("kind", ["flat", "ivfpq"])
 @pytest.mark.parametrize(
     "remove",
@@ -136,6 +181,22 @@ def test_make_id_selector_removes_exactly_the_given_ids(unit_vectors, make_index
     expected = set(ids.tolist()) - set(remove)
     assert safe_remove_ids(index, make_id_selector(remove)) == len(ids) - len(expected)
     assert faiss_present_ids(index) == expected
+
+
+def test_ivf_removal_reads_the_ids_instead_of_testing_each_stored_id(unit_vectors, make_index):
+    """IVF removal compacts the inverted lists itself, so it needs the IDs, not only a
+    selector. Given only is_member(), it calls it from Python for every stored ID: 0.11 s
+    per dedup at 1M vectors, even when nothing is removed."""
+    ids = np.arange(400, dtype="int64")
+    index = make_index("ivfpq", unit_vectors(len(ids), DIM), ids)
+    selector = make_id_selector([3, 5])
+
+    def per_stored_id(i):
+        raise AssertionError("tested a stored ID in Python")
+
+    selector.is_member = per_stored_id
+    assert safe_remove_ids(index, selector) == 2
+    assert faiss_present_ids(index) == set(ids.tolist()) - {3, 5}
 
 
 def test_removing_many_ids_costs_about_as_much_as_removing_few(rng):

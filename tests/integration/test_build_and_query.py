@@ -5,7 +5,9 @@ handlers and creates a writer guard), with fake embedders patched in by
 run_litkit_fake.py, so no model, GPU or network is needed.
 """
 
+import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -568,3 +570,847 @@ def test_rebuild_without_yes_refuses_noninteractively(isolated_env, corpus_dir):
     )
     assert proc.returncode == 2
     assert "Refusing to proceed non-interactively" in proc.stderr
+
+
+def test_writer_consume_segments_reports_partial_pass_and_retries_in_order(isolated_env, corpus_dir):
+    import numpy as np
+
+    from litkit.segments import SegmentWriter
+    from litkit.segments.ingest import _glob_segment_files
+
+    ws = isolated_env
+    args = ["--build-only", "--faiss-writer", "--tar-dir", str(corpus_dir), *FLAT]
+    _ok(litkit(ws, *args, "--rebuild"))
+    with _db(ws) as db:
+        pid, doc = db.execute("SELECT id, doc_id FROM papers ORDER BY id LIMIT 1").fetchone()
+    path = ws / "indices" / "papers.faiss"
+    vectors = np.eye(3, faiss_load(path).d, dtype=np.float32)
+    segments = ws / "emb_segments"
+    writer = SegmentWriter(segments, dtype="fp32")
+    for vector in vectors:
+        writer.write(doc_ids=[doc], vecs=vector.reshape(1, -1))
+    writer.finalize()
+    first, damaged, last = _glob_segment_files(segments, "papers")
+    payload = damaged.read_bytes()
+    damaged.write_bytes(b"incomplete")
+    failed = litkit(ws, *args, "--consume-segments")
+    assert failed.returncode != 0
+    assert "Segment ingestion stopped before completion" in failed.stderr
+    assert damaged.name in failed.stderr
+    assert not first.exists() and last.exists()
+    np.testing.assert_array_equal(faiss_load(path).reconstruct(pid), vectors[0])
+    damaged.write_bytes(payload)
+    _ok(litkit(ws, *args, "--consume-segments"))
+    np.testing.assert_array_equal(faiss_load(path).reconstruct(pid), vectors[2])
+
+
+@pytest.mark.parametrize("interruption", ["copy", "ready", "publish"])
+def test_local_shard_transfer_survives_interruption(isolated_env, corpus_dir, monkeypatch, interruption):
+    from litkit.db import handoff
+    from litkit.segments import discovery
+
+    shared = isolated_env
+    local = shared.parent / "node-local"
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(shared, "--init-indices-only", "--faiss-writer", *FLAT))
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(corpus_dir)]
+    consume = ["--build-only", "--consume-only", "--faiss-writer"]
+    _ok(litkit(local, *produce))
+
+    copy = handoff._copy_file
+    rename = Path.replace
+    with monkeypatch.context() as fault:
+        def fail_copy(path, dest):
+            if path.suffix == ".npz":
+                raise OSError("transfer interrupted")
+            return copy(path, dest)
+
+        def fail_publish(path, dest):
+            if interruption == "ready" and dest.name == "READY":
+                rename(path, dest)
+                raise OSError("transfer interrupted")
+            if interruption == "publish" and path.suffix == ".done":
+                raise OSError("transfer interrupted")
+            return rename(path, dest)
+
+        if interruption == "copy":
+            fault.setattr(handoff, "_copy_file", fail_copy)
+        else:
+            fault.setattr(Path, "replace", fail_publish)
+        with pytest.raises(OSError, match="transfer interrupted"):
+            handoff.copy_handoff(local, shared, 0)
+
+    assert not (shared / "emb_segments" / "producer_0.done").exists()
+    if interruption == "ready":
+        assert not list((shared / "emb_segments").glob("*.npz"))
+        result = subprocess.check_output(
+            [sys.executable, "-I", discovery.__file__, "resume", str(shared / "emb_segments")], text=True
+        )
+        assert result.strip() == "1"
+    if interruption == "copy":
+        assert not (shared / "sqlite" / "litkit_shard_00.sqlite3").exists()
+        assert not list((shared / "emb_segments").glob("*.npz"))
+        _ok(litkit(shared, *produce))  # Supported fallback to direct shared storage
+    _ok(litkit(shared, *consume))
+    assert not list(shared.glob("*/.litkit-handoff-*"))
+    with _db(shared) as db:
+        for table in ("papers", "chunks"):
+            rows = db.execute(f"SELECT id, in_index FROM {table} ORDER BY id").fetchall()
+            assert rows and all(flag == 1 for _, flag in rows)
+            index = faiss_load(shared / "indices" / f"{table}.faiss")
+            assert sorted(faiss.vector_to_array(index.id_map)) == [pid for pid, _ in rows]
+    if interruption == "publish":
+        assert not (shared / "emb_segments" / "producer_0.done").exists()
+        handoff.copy_handoff(local, shared, 0)  # Retrying the same transfer after consumption is harmless.
+        assert not (shared / "emb_segments" / "producer_0.done").exists()
+        assert not list((shared / "emb_segments").glob("*.npz"))
+        fresh = shared.parent / "next-node"
+        (fresh / "sqlite").mkdir(parents=True)
+        (fresh / "emb_segments").mkdir()
+        assert handoff.prepare_local_shard(fresh, shared, 0)
+        monkeypatch.setenv("LITKIT_MERGED_DB", str(shared / "sqlite" / "litkit.sqlite3"))
+        _ok(litkit(fresh, *produce))
+        assert not list((fresh / "emb_segments").glob("*.npz"))
+        handoff.copy_handoff(fresh, shared, 0)
+        assert (shared / "emb_segments" / "producer_0.done").is_file()
+        _ok(litkit(shared, *consume))
+        assert not (shared / "emb_segments" / "producer_0.done").exists()
+
+
+@pytest.mark.parametrize("node_local", [False, True])
+@pytest.mark.parametrize("paper_index", ["flat", "hnsw"])
+def test_detached_checkpoint_and_incremental_alias(isolated_env, tmp_path, monkeypatch, node_local, paper_index):
+    import numpy as np
+
+    from conftest import FakeEmbedder
+    from litkit.db import handoff
+
+    shared = isolated_env
+    tars = tmp_path / "archives"
+    tars.mkdir()
+    original = tars / "a.tar"
+    write_tar(original, {
+        "original.xml": jats(title="Original", pmcid="PMC42", paragraphs=["Original body."]),
+        "control.xml": jats(title="Unchanged", pmcid="PMC43"),
+    })
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(shared, "--init-indices-only", "--faiss-writer", *_index_args(paper_index)))
+    # Older rsync jobs could install this checkpoint before installing the shard.
+    checkpoint = shared / "sqlite" / "build_checkpoint_shard_00.json"
+    checkpoint.write_text(json.dumps({"build_stream": {str(original): 1}}))
+    monkeypatch.setenv("LITKIT_MERGED_DB", str(shared / "sqlite" / "litkit.sqlite3"))
+
+    for run, title in enumerate(("Original", "Revision", "Title only")):
+        if run == 1:
+            revision = jats(title="Revision", pmcid="PMC42", paragraphs=["New body."]).replace(
+                "<article-meta>", '<article-meta><article-id pub-id-type="publisher-id" '
+                'specific-use="corpus-source">revised.pdf</article-id>'
+            ).replace("<body><sec>", '<body><sec sec-type="page"><label>6</label>')
+            write_tar(tars / "b.tar", {"alias.xml": revision})
+        if run == 2:
+            write_tar(tars / "c.tar", {"short.xml": jats(title="Title only", pmcid="PMC42")})
+        workspace = tmp_path / f"job-{run}" if node_local else shared
+        if node_local:
+            (workspace / "sqlite").mkdir(parents=True)
+            (workspace / "emb_segments").mkdir()
+            assert handoff.prepare_local_shard(workspace, shared, 0)
+        _ok(litkit(workspace, "--build-only", "--embed-producer", "--tar-dir", str(tars)))
+        if node_local:
+            handoff.copy_handoff(workspace, shared, 0)
+        _ok(litkit(shared, "--consume-only", "--faiss-writer"))
+        with _db(shared) as db:
+            assert db.execute("SELECT doc_id FROM papers WHERE pmcid='PMC42' AND in_index=1").fetchall() == [
+                (f"tar://{original}!/original.xml",)
+            ]
+            assert db.execute("SELECT count(*) FROM files").fetchone() == (run + 2,)
+            expected = [[title, "Original body."], [title, "New body."], [title]][run]
+            assert db.execute("SELECT title, source_path FROM papers WHERE pmcid='PMC42'").fetchone() == (
+                title, "revised.pdf" if run == 1 else None
+            )
+            assert db.execute("SELECT c.page FROM chunks c JOIN papers p ON p.id=c.paper_id "
+                              "WHERE p.pmcid='PMC42' AND c.ord=0").fetchall() == [[(None,)], [(6,)], []][run]
+            paper = faiss_load(shared / "indices" / "papers.faiss")
+            papers = db.execute("SELECT id, COALESCE(embedding_text, title) FROM papers WHERE in_index=1 ORDER BY id").fetchall()
+            assert sorted(faiss.vector_to_array(paper.id_map)) == [pid for pid, _ in papers]
+            assert len(papers) == 2
+            for pid, text in papers:
+                np.testing.assert_allclose(paper.reconstruct(pid), FakeEmbedder(768).encode([text])[0], atol=3e-4)
+            rows = db.execute("SELECT c.id, c.text, c.in_index FROM chunks c JOIN papers p ON p.id=c.paper_id "
+                              "ORDER BY p.pmcid, c.ord").fetchall()
+            assert [text for _, text, flag in rows if flag] == [*expected, "Unchanged"]
+            index = faiss_load(shared / "indices" / "chunks.faiss")
+            assert sorted(faiss.vector_to_array(index.id_map)) == sorted(cid for cid, _, _ in rows)
+            for cid, text, _ in rows:
+                np.testing.assert_allclose(index.reconstruct(cid), FakeEmbedder(768).encode([text])[0], atol=3e-4)
+        assert not list((shared / "emb_segments").glob("*.unresolved.*"))
+
+
+@pytest.mark.parametrize("paper_index,numeric", [("flat", False), ("hnsw", True)])
+def test_reconcile_and_hashless_segments_preserve_revised_vectors(
+    isolated_env, tmp_path, monkeypatch, paper_index, numeric
+):
+    from contextlib import closing
+
+    import numpy as np
+
+    from conftest import FakeEmbedder
+    from litkit.db import merge_shard_databases
+    from litkit.segments import ChunkSegmentWriter, SegmentWriter
+
+    ws = isolated_env
+    tars = tmp_path / "tars"
+    tars.mkdir()
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(ws, "--init-indices-only", "--faiss-writer", *_index_args(paper_index)))
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(tars)]
+    consume = ["--consume-only", "--faiss-writer"]
+    write_tar(tars / "a.tar", {
+        "a.xml": jats(pmcid="PMC1", title="Original", paragraphs=["Removed passage."]),
+        "b.xml": jats(pmcid="PMC2", title="Control"),
+    })
+    _ok(litkit(ws, *produce))
+    _ok(litkit(ws, *consume))
+    with closing(_db(ws)) as db:
+        removed = db.execute("SELECT id FROM chunks WHERE ord=0").fetchone()[0]
+    write_tar(tars / "b.tar", {"alias.xml": jats(pmcid="PMC1", title="Revision")})
+    _ok(litkit(ws, *produce))
+    segments = ws / "emb_segments"
+    with closing(_db(ws)) as db:
+        merge_shard_databases(db, segment_dir=segments)
+        assert db.execute("SELECT in_index FROM papers WHERE pmcid='PMC1'").fetchone() == (0,)
+
+    embedder = FakeEmbedder(768)
+    for step in ("reconcile", "consume", "legacy"):
+        if step == "reconcile":
+            _ok(litkit(ws, "--reconcile-only"))
+        else:
+            _ok(litkit(ws, *consume))
+        with closing(_db(ws)) as db:
+            papers = db.execute("SELECT id, doc_id, title, in_index FROM papers ORDER BY pmcid").fetchall()
+            chunks = db.execute("SELECT c.id, p.doc_id, c.text, c.in_index FROM chunks c JOIN papers p "
+                                "ON c.paper_id=p.id ORDER BY p.pmcid").fetchall()
+        for table, rows in (("papers", papers), ("chunks", chunks)):
+            assert [(text, indexed) for _, _, text, indexed in rows] == [("Revision", 1), ("Control", 1)]
+            index = faiss_load(ws / "indices" / f"{table}.faiss")
+            assert sorted(faiss.vector_to_array(index.id_map)) == sorted(i for i, _, _, _ in rows)
+            for i, _, text, _ in rows:
+                np.testing.assert_allclose(index.reconstruct(i), embedder.encode([text])[0], atol=3e-4)
+        if step == "consume":
+            docs = [doc for _, doc, _, _ in papers]
+            vectors = embedder.encode(["Original", "Control"])
+            if numeric:
+                np.savez(segments / "papers_old.npz", ids=[r[0] for r in papers], vecs=vectors)
+                np.savez(segments / "chunks_old.npz", ids=[r[0] for r in chunks] + [removed],
+                         emb=np.vstack([vectors, vectors[0]]))
+            else:
+                pw = SegmentWriter(segments)
+                pw.write(doc_ids=docs, vecs=vectors)
+                pw.finalize()
+                cw = ChunkSegmentWriter(segments)
+                cw.write(paper_doc_ids=docs, ords=[-1, -1], vecs=vectors)
+                cw.finalize()
+            (segments / "producer_0.done").touch()  # The simulated legacy producer has finished.
+    assert len(list(segments.glob("*.unverified.*"))) == 2
+
+
+@pytest.mark.parametrize("newer_local", [True, False])
+def test_retained_local_shard_cannot_replace_newer_progress(isolated_env, tmp_path, monkeypatch, newer_local):
+    from litkit.db import handoff
+    from litkit.db.sharding import producer_shard_lock
+
+    shared = isolated_env
+    sql = shared / "sqlite"
+    tars = tmp_path / "archives"
+    tars.mkdir()
+    write_tar(tars / "a.tar", {"a.xml": jats(title="A")})
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(tars)]
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    monkeypatch.setenv("LITKIT_MERGED_DB", str(sql / "litkit.sqlite3"))
+    _ok(litkit(shared, "--init-indices-only", "--faiss-writer", *FLAT))
+
+    def run_local(name):
+        local = tmp_path / name
+        (local / "sqlite").mkdir(parents=True)
+        (local / "emb_segments").mkdir()
+        with producer_shard_lock(sql, 0):
+            assert handoff.prepare_local_shard(local, shared, 0)
+            _ok(litkit(local, *produce))
+            handoff.copy_handoff(local, shared, 0)
+        return local
+
+    retained = run_local("first-node")
+    write_tar(tars / "b.tar", {"b.xml": jats(title="B")})
+    if newer_local:
+        run_local("second-node")
+    else:
+        _ok(litkit(shared, *produce))
+    with producer_shard_lock(sql, 0):
+        assert not handoff.prepare_local_shard(retained, shared, 0)
+        with pytest.raises(RuntimeError, match="Shared progress changed"):
+            handoff.copy_handoff(retained, shared, 0)
+    _ok(litkit(shared, *produce))  # The cluster script falls back to shared storage.
+    _ok(litkit(shared, "--consume-only", "--faiss-writer"))
+    with _db(shared) as db:
+        assert db.execute("SELECT title FROM papers WHERE in_index=1 ORDER BY title").fetchall() == [("A",), ("B",)]
+    assert _ntotal(shared, "papers.faiss") == 2
+    assert not list((shared / "emb_segments").glob("*.unresolved.*"))
+    # A requeue can land on a node whose cleanup removed only the database.
+    (retained / "sqlite" / "litkit_shard_00.sqlite3").unlink()
+    assert list((retained / "emb_segments").glob("*.npz"))
+    with producer_shard_lock(sql, 0):
+        assert not handoff.prepare_local_shard(retained, shared, 0)
+    assert not list((shared / "emb_segments").glob("*.npz"))
+
+
+@pytest.mark.parametrize("stale", ["segments", "sqlite", "checkpoint", "merged_segments"])
+def test_producer_and_consumer_reject_mixed_batch_snapshots(isolated_env, tmp_path, monkeypatch, stale):
+    from litkit.db import merge_shard_databases
+    from litkit.db.handoff import prepare_local_shard
+
+    ws = isolated_env
+    tars = tmp_path / "tars"
+    tars.mkdir()
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(ws, "--init-indices-only", "--faiss-writer", *FLAT))
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(tars)]
+    consume = ["--consume-only", "--faiss-writer"]
+    write_tar(tars / "a.tar", {"a.xml": jats(title="First")})
+    _ok(litkit(ws, *produce))
+    paths = {"sqlite": ws / "sqlite" / "litkit_shard_00.sqlite3",
+             "checkpoint": ws / "sqlite" / "build_checkpoint_shard_00.json",
+             "segments": ws / "emb_segments"}
+    current = paths["segments" if stale == "merged_segments" else stale]
+    old = tmp_path / "old"
+    if current.is_dir():
+        shutil.copytree(current, old)
+    else:
+        shutil.copyfile(current, old)
+    write_tar(tars / "b.tar", {"b.xml": jats(title="Second")})
+    _ok(litkit(ws, *produce))
+    if stale == "merged_segments":
+        paths["checkpoint"].unlink()
+        with _db(ws) as db:
+            assert merge_shard_databases(db)["papers"] == 2
+    latest = current.rename(tmp_path / "latest")
+    old.rename(current)
+    for mode in (consume, produce):  # Starting a producer clears its old completion marker.
+        failed = litkit(ws, *mode)
+        assert failed.returncode != 0 and "different batches" in failed.stderr
+        if stale != "merged_segments":
+            assert paths["sqlite"].is_file()
+        assert _count(ws, "SELECT COUNT(*) FROM papers WHERE in_index=1") == 0
+    current.rename(old)
+    latest.rename(current)
+    # The matching shard can also restore a missing JSON checkpoint from SQLite.
+    if stale != "merged_segments":
+        paths["checkpoint"].unlink()
+    fresh = tmp_path / "new-node"
+    (fresh / "sqlite").mkdir(parents=True)
+    (fresh / "emb_segments").mkdir()
+    assert not prepare_local_shard(fresh, ws, 0)
+    _ok(litkit(ws, *produce))
+    assert len(json.loads(paths["checkpoint"].read_text())["build_stream"]) == 2
+    _ok(litkit(ws, *consume))
+    assert _ntotal(ws, "papers.faiss") == _count(ws, "SELECT COUNT(*) FROM papers WHERE in_index=1") == 2
+
+
+@pytest.mark.parametrize("already_copied", [False, True])
+def test_requeued_handoff_checks_shared_segment_revision(isolated_env, tmp_path, monkeypatch, already_copied):
+    from litkit.db.handoff import copy_handoff, prepare_local_shard
+
+    shared = isolated_env
+    segments = shared / "emb_segments"
+    tars = tmp_path / "archives"
+    tars.mkdir()
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(tars)]
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(shared, "--init-indices-only", "--faiss-writer", *FLAT))
+    for title in ("A", "B"):
+        write_tar(tars / f"{title}.tar", {f"{title}.xml": jats(title=title)})
+        _ok(litkit(shared, *produce))
+        if title == "A":
+            old = shutil.copytree(segments, tmp_path / "old-segments")
+    local = tmp_path / "local"
+    (local / "sqlite").mkdir(parents=True)
+    (local / "emb_segments").mkdir()
+    assert prepare_local_shard(local, shared, 0)
+    write_tar(tars / "C.tar", {"C.xml": jats(title="C")})
+    _ok(litkit(local, *produce))
+    if already_copied:
+        copy_handoff(local, shared, 0)
+
+    matching = segments.rename(tmp_path / "matching-segments")
+    old.rename(segments)
+    with pytest.raises(RuntimeError, match="different batches"):
+        prepare_local_shard(local, shared, 0)
+    with pytest.raises(RuntimeError, match="different batches"):
+        copy_handoff(local, shared, 0)
+    segments.rename(old)
+    matching.rename(segments)
+    copy_handoff(local, shared, 0)
+    _ok(litkit(shared, "--faiss-writer", "--consume-only"))
+    assert _count(shared, "SELECT COUNT(*) FROM papers WHERE in_index=1") == _ntotal(shared, "papers.faiss") == 3
+
+
+@pytest.mark.parametrize("invalid_source", ["pending", "stale-marker"])
+def test_matching_transfer_receipt_checks_retained_source(isolated_env, tmp_path, monkeypatch, invalid_source):
+    from litkit.db.handoff import copy_handoff
+
+    shared = isolated_env
+    local, tars = tmp_path / "local", tmp_path / "archives"
+    tars.mkdir()
+    write_tar(tars / "a.tar", {"a.xml": jats(title="A")})
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(shared, "--init-indices-only", "--faiss-writer", *FLAT))
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(tars)]
+    _ok(litkit(local, *produce))
+    copy_handoff(local, shared, 0)
+    final_done = shared / "emb_segments" / "producer_0.done"
+    old_marker = final_done.read_bytes()
+    final_done.unlink()
+    if invalid_source == "pending":
+        write_tar(tars / "b.tar", {"b.xml": jats(title="B")})
+        interrupt = """
+import os, runpy, sys
+from pathlib import Path
+replace = Path.replace
+def stop(src, dst):
+    if src.name.startswith("paper_seg_"):
+        os._exit(86)
+    return replace(src, dst)
+Path.replace = stop
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        failed = subprocess.run([sys.executable, "-c", interrupt, str(RUNNER), *produce],
+                                env=dict(os.environ, LITKIT_WORKSPACE=str(local)), timeout=30)
+        assert failed.returncode == 86
+        # Even if an old marker is copied back alongside the interrupted shard,
+        # its matching transfer receipt cannot acknowledge unpublished new work.
+        (local / "emb_segments" / final_done.name).write_bytes(old_marker)
+        message = "pending publication"
+    else:
+        next((local / "emb_segments").glob(".litkit-output-*-chunks")).write_text("stale")
+        message = "different batches"
+    with pytest.raises(RuntimeError, match=message):
+        copy_handoff(local, shared, 0)
+    assert not final_done.exists()
+    assert (local / "sqlite" / "litkit_shard_00.sqlite3").is_file()
+
+
+def test_node_local_transfer_includes_verified_legacy_files_and_claims(isolated_env, tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from litkit.db import handoff
+
+    shared, local = isolated_env, tmp_path / "node"
+    archives = tmp_path / "archives"
+    archives.mkdir()
+    first = archives / "a.tar"
+    write_tar(first, {"a.xml": jats(title="Historical")})
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(shared, "--init-indices-only", "--faiss-writer", *FLAT))
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(archives)]
+    _ok(litkit(local, *produce))
+    with closing(sqlite3.connect(local / "sqlite" / "litkit_shard_00.sqlite3")) as old:
+        old.execute("DROP TABLE ingest_publication")
+        old.execute("DROP TABLE ingest_checkpoint")
+        old.commit()
+    checkpoint = local / "sqlite" / "build_checkpoint_shard_00.json"
+    checkpoint.write_text(json.dumps({"build_stream": {str(first): 1}}))
+    source = local / "emb_segments"
+    for marker in source.glob(".litkit-output-*"):
+        marker.unlink()
+    paper = next(source.glob("paper_seg_*.npz")).rename(source / "papers_sh00_1700000000_00000.npz")
+    claim = next(source.glob("chunk_seg_*.npz")).rename(source / "chunks_sh00_1700000000_00000.npz.ingesting")
+    other = source / "papers_sh01_1700000000_00000.npz"
+    other.write_bytes(b"owned by another shard")
+    assert handoff.prepare_local_shard(local, shared, 0)
+    write_tar(archives / "b.tar", {"b.xml": jats(title="Current")})
+    _ok(litkit(local, *produce))
+    pending = source / "paper_seg_0_5_unsaved_pending.npz"
+    pending.touch()
+    transfer = [sys.executable, "-I", handoff.__file__, "copy", str(local), str(shared), "0"]
+    _ok(subprocess.run(transfer, capture_output=True, text=True, timeout=30))
+    dest = shared / "emb_segments"
+    assert (dest / paper.name).is_file() and (dest / claim.name).is_file()
+    assert not (dest / other.name).exists() and not (dest / pending.name).exists()
+    _ok(litkit(shared, "--consume-only", "--faiss-writer"))
+    for table in ("papers", "chunks"):
+        indexed = _count(shared, f"SELECT COUNT(*) FROM {table} WHERE in_index=1")
+        assert indexed == _ntotal(shared, f"{table}.faiss") == 2
+    _ok(subprocess.run(transfer, capture_output=True, text=True, timeout=30))
+    assert not (dest / paper.name).exists() and not (dest / claim.name).exists()
+
+
+def test_cluster_host_without_sqlite_backup_selects_shared_storage(isolated_env, corpus_dir, tmp_path, monkeypatch):
+    from litkit.db import handoff
+
+    shared = isolated_env
+    local = tmp_path / "old-host"
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(shared, "--init-indices-only", "--faiss-writer", *FLAT))
+    script = """
+import runpy, sqlite3, sys
+sqlite3.Connection = type("LegacyConnection", (), {})
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    prep = subprocess.run([sys.executable, "-I", "-c", script, handoff.__file__, "prepare",
+                           str(local), str(shared), "0"], capture_output=True, text=True, timeout=30)
+    assert _ok(prep).stdout.strip() == "shared"
+    assert "SQLite backup" in prep.stderr and not local.exists()
+    _ok(litkit(shared, "--build-only", "--embed-producer", "--tar-dir", str(corpus_dir)))
+    _ok(litkit(shared, "--consume-only", "--faiss-writer"))
+    assert _ntotal(shared, "papers.faiss") == EXPECTED_PAPERS
+
+
+@pytest.mark.parametrize("num_shards", [1, 2])
+def test_cluster_bootstrap_preserves_existing_indices(isolated_env, corpus_dir, monkeypatch, num_shards):
+    ws = isolated_env
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    bootstrap = ["--init-indices-only", "--faiss-writer", *FLAT]
+    _ok(litkit(ws, *bootstrap))
+    paper = ws / "indices" / "papers.faiss"
+    chunk = ws / "indices" / "chunks.faiss"
+    chunk.unlink()  # A bootstrap interrupted between its two saves can resume.
+    _ok(litkit(ws, *bootstrap))
+    assert _ntotal(ws, "chunks.faiss") == 0
+
+    shards = ["--num-shards", str(num_shards)]
+    for shard in range(num_shards):
+        _ok(litkit(ws, "--build-only", "--embed-producer", "--tar-dir", str(corpus_dir),
+                   "--shard-id", str(shard), *shards))
+    _ok(litkit(ws, "--consume-only", "--faiss-writer", *shards))
+    assert _ntotal(ws, "papers.faiss") == EXPECTED_PAPERS
+    assert _ntotal(ws, "chunks.faiss") == EXPECTED_CHUNKS
+    meta = ws / "emb_segments" / "build_meta.json"
+    expected = [path.read_bytes() for path in (paper, chunk, meta)]
+    _ok(litkit(ws, *bootstrap))  # The cluster script omits shard flags on resubmission.
+    assert [path.read_bytes() for path in (paper, chunk, meta)] == expected
+
+    chunk.unlink()
+    failed = litkit(ws, *bootstrap)
+    assert failed.returncode != 0 and "SQLite records indexed chunks" in failed.stderr
+    assert paper.read_bytes() == expected[0] and not chunk.exists()
+
+
+@pytest.mark.parametrize("already_indexed", [None, "papers", "chunks"])
+def test_producer_repairs_sqlite_only_worker_rows(isolated_env, corpus_dir, monkeypatch, already_indexed):
+    from contextlib import closing
+
+    import numpy as np
+
+    from conftest import FakeEmbedder
+
+    ws = isolated_env
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(ws, "--init-indices-only", "--faiss-writer", *FLAT))
+    build = ["--build-only", "--tar-dir", str(corpus_dir)]
+    _ok(litkit(ws, *build))  # Documented non-writer worker populates SQLite only.
+    if already_indexed:
+        table = already_indexed
+        column = "title || ' ' || abstract" if table == "papers" else "text"
+        with closing(_db(ws)) as db:
+            rows = db.execute(f"SELECT id, {column} FROM {table} ORDER BY id").fetchall()
+            path = ws / "indices" / f"{table}.faiss"
+            index = faiss_load(path)
+            index.add_with_ids(FakeEmbedder(768).encode([text for _, text in rows]),
+                               np.array([i for i, _ in rows], dtype=np.int64))
+            faiss.write_index(index, str(path))
+            db.execute(f"UPDATE {table} SET in_index=1")
+            db.commit()
+    _ok(litkit(ws, *build, "--embed-producer"))
+    _ok(litkit(ws, "--consume-only", "--faiss-writer"))
+    with closing(_db(ws)) as db:
+        for table, count in (("papers", EXPECTED_PAPERS), ("chunks", EXPECTED_CHUNKS)):
+            ids = [row[0] for row in db.execute(f"SELECT id FROM {table} WHERE in_index=1 ORDER BY id")]
+            assert len(ids) == count
+            index = faiss_load(ws / "indices" / f"{table}.faiss")
+            assert sorted(faiss.vector_to_array(index.id_map)) == ids
+
+
+def test_rebuild_preserves_only_indexed_copy_of_retained_shard(isolated_env, corpus_dir, monkeypatch):
+    from contextlib import closing
+
+    from litkit.db import merge_shard_databases
+
+    ws = isolated_env
+    write_tar(corpus_dir / "b.tar", {"b.xml": jats(title="Second archive")})
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    shards = ["--num-shards", "2"]
+    build = ["--build-only", "--tar-dir", str(corpus_dir), *shards, *FLAT]
+    _ok(litkit(ws, "--init-indices-only", "--faiss-writer", *shards, *FLAT))
+    for shard in ("0", "1"):
+        _ok(litkit(ws, *build, "--embed-producer", "--shard-id", shard))
+    with closing(_db(ws)) as db:
+        merge_shard_databases(db, delete_after_merge=False, segment_dir=ws / "emb_segments")
+    _ok(litkit(ws, *build, "--faiss-writer", "--consume-segments"))
+    before = [(ws / "indices" / name).read_bytes() for name in ("papers.faiss", "chunks.faiss")]
+    rebuild = [*build, "--faiss-writer", "--rebuild", "--force-rebuild"]
+    failed = litkit(ws, *rebuild)
+    assert failed.returncode != 0 and "depends on vectors in the current indices" in failed.stderr
+    assert [(ws / "indices" / name).read_bytes() for name in ("papers.faiss", "chunks.faiss")] == before
+    _ok(litkit(ws, "--consume-only", "--faiss-writer", *shards))
+    _ok(litkit(ws, *rebuild))
+    for shard in ("0", "1"):
+        _ok(litkit(ws, *build, "--embed-producer", "--shard-id", shard))
+    _ok(litkit(ws, "--consume-only", "--faiss-writer", *shards))
+    assert _ntotal(ws, "papers.faiss") == EXPECTED_PAPERS + 1
+    assert _ntotal(ws, "chunks.faiss") == EXPECTED_CHUNKS + 1
+
+
+def test_incremental_producers_after_forced_writer_rebuild(isolated_env, corpus_dir, monkeypatch):
+    from contextlib import closing
+
+    ws = isolated_env
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    shard_args = ["--num-shards", "2"]
+    writer = ["--faiss-writer", *shard_args, *FLAT]
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(corpus_dir), *shard_args]
+    consume = ["--consume-only", *writer]
+    rebuild = ["--build-only", "--rebuild", "--force-rebuild", "--tar-dir", str(corpus_dir), *writer]
+    _ok(litkit(ws, "--init-indices-only", *writer))
+    for shard in ("0", "1"):
+        _ok(litkit(ws, *produce, "--shard-id", shard))
+    _ok(litkit(ws, *consume))
+    checkpoint = ws / "sqlite" / "build_checkpoint_shard_00.json"
+    before = json.loads(checkpoint.read_bytes())
+    with closing(_db(ws)) as db:
+        db.execute("CREATE TRIGGER stop_reset BEFORE DELETE ON merged_shard_checkpoints "
+                   "BEGIN SELECT RAISE(ABORT, 'interrupted reset'); END")
+    failed = litkit(ws, *rebuild)
+    assert failed.returncode != 0 and "interrupted reset" in failed.stderr
+    assert not checkpoint.exists()
+    with closing(_db(ws)) as db:
+        restored = db.execute("SELECT checkpoint FROM merged_shard_checkpoints WHERE shard_id=0").fetchone()
+        assert json.loads(restored[0]) == before
+        db.execute("DROP TRIGGER stop_reset")
+    for shard in ("0", "1"):
+        _ok(litkit(ws, *produce, "--shard-id", shard))
+    assert json.loads(checkpoint.read_bytes())["producer_revision"] == before["producer_revision"]
+    _ok(litkit(ws, *consume))
+    assert _ntotal(ws, "papers.faiss") == EXPECTED_PAPERS
+    _ok(litkit(ws, *rebuild))
+    assert not checkpoint.exists()
+    assert _count(ws, "SELECT COUNT(*) FROM merged_shard_checkpoints") == 0
+
+    write_tar(corpus_dir / "b.tar", {"new.xml": jats(title="Incremental paper")})
+    for shard in ("0", "1"):
+        _ok(litkit(ws, *produce, "--shard-id", shard))
+    _ok(litkit(ws, *consume))
+    with closing(_db(ws)) as db:
+        for table, expected in (("papers", EXPECTED_PAPERS + 1), ("chunks", EXPECTED_CHUNKS + 1)):
+            rows = db.execute(f"SELECT id, in_index FROM {table} ORDER BY id").fetchall()
+            assert len(rows) == expected and all(flag for _, flag in rows)
+            index = faiss_load(ws / "indices" / f"{table}.faiss")
+            assert sorted(faiss.vector_to_array(index.id_map)) == [row[0] for row in rows]
+
+
+@pytest.mark.parametrize("interruption", ["before-commit", "before-publish", "after-commit"])
+def test_two_producers_resume_after_process_exit(
+    isolated_env, corpus_dir, monkeypatch, interruption
+):
+    from litkit.segments.checkpoint import load_checkpoint
+    from litkit.segments.metadata import has_segment_files
+
+    ws = isolated_env
+    write_tar(corpus_dir / "b.tar", {"notes.xml": jats(title="Instrument notes")})
+    # --init-indices-only creates 768-dimensional indices.
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(ws, "--init-indices-only", "--faiss-writer", "--num-shards", "2", *FLAT))
+    args = [
+        "--build-only",
+        "--embed-producer",
+        "--tar-dir",
+        str(corpus_dir),
+        "--num-shards",
+        "2",
+        "--paper-batch",
+        "1",
+    ]
+    # os._exit bypasses Python cleanup and SQLite context managers.
+    crash = """
+import os, runpy, sys
+from pathlib import Path
+from litkit.segments.writer import SegmentWriter
+runner, point = sys.argv[1:3]
+sys.argv = [runner, *sys.argv[3:]]
+if point == "before-commit":
+    stage = SegmentWriter.stage
+    def stop_after_write(self, *args, **kwargs):
+        stage(self, *args, **kwargs)
+        os._exit(86)
+    SegmentWriter.stage = stop_after_write
+else:
+    replace = Path.replace
+    def stop_after_rename(self, target):
+        if point == "before-publish" and self.name.startswith("paper_seg_"):
+            os._exit(86)
+        result = replace(self, target)
+        if self.name.startswith("paper_seg_"):
+            os._exit(86)
+        return result
+    Path.replace = stop_after_rename
+runpy.run_path(runner, run_name="__main__")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", crash, str(RUNNER), interruption, *args, "--shard-id", "0"],
+        env=dict(os.environ, LITKIT_WORKSPACE=str(ws)),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 86, proc.stderr
+    seg_dir = ws / "emb_segments"
+    checkpoint = ws / "sqlite" / "build_checkpoint.json"
+    assert has_segment_files(seg_dir) == (interruption == "after-commit")
+    assert load_checkpoint(checkpoint, 0) == {}
+    assert not (seg_dir / "producer_0.done").exists()
+
+    if interruption == "before-commit":
+        from contextlib import closing
+
+        from litkit.db import merge_shard_databases
+
+        with closing(_db(ws)) as main:
+            with pytest.raises(RuntimeError, match="unfinished batch publication or cleanup"):
+                merge_shard_databases(main)
+        assert (ws / "sqlite" / "litkit_shard_00.sqlite3").is_file()
+
+    if interruption == "before-publish":
+        blocked = litkit(
+            ws,
+            "--build-only",
+            "--faiss-writer",
+            "--rebuild",
+            "--num-shards",
+            "2",
+            "--tar-dir",
+            str(corpus_dir),
+            *FLAT,
+        )
+        assert blocked.returncode != 0
+        assert "committed batch awaiting publication" in blocked.stderr
+        assert "Rerun the interrupted producer" in blocked.stderr
+        # Stale completion markers must not let the consumer delete the journal.
+        markers = [seg_dir / f"producer_{shard}.done" for shard in (0, 1)]
+        for marker in markers:
+            marker.touch()
+        consume = litkit(
+            ws, "--build-only", "--consume-only", "--faiss-writer", "--num-shards", "2"
+        )
+        assert consume.returncode != 0
+        assert "unfinished batch publication or cleanup" in consume.stderr
+        for marker in markers:
+            marker.unlink()
+
+    _ok(litkit(ws, *args, "--shard-id", "1"))
+    _ok(litkit(ws, *args, "--shard-id", "0"))
+    assert not list(seg_dir.glob(".litkit-batch-*"))
+    _ok(litkit(ws, "--build-only", "--consume-only", "--faiss-writer", "--num-shards", "2"))
+    assert not has_segment_files(seg_dir)
+    with _db(ws) as conn:
+        for table, expected in [("papers", 4), ("chunks", 7)]:
+            ids = [r[0] for r in conn.execute(f"SELECT id FROM {table} ORDER BY id")]
+            assert len(ids) == expected
+            assert conn.execute(f"SELECT SUM(in_index) FROM {table}").fetchone() == (expected,)
+            index = faiss_load(ws / "indices" / f"{table}.faiss")
+            assert sorted(faiss.vector_to_array(index.id_map)) == ids
+
+
+@pytest.mark.parametrize("paper_index", ["flat", "hnsw"])
+def test_rebuild_keeps_one_vector_for_a_paper_alias_across_tars(
+    isolated_env, tiny_corpus, paper_index
+):
+    _ok(
+        litkit(
+            isolated_env,
+            "--build-only",
+            "--faiss-writer",
+            "--rebuild",
+            "--tar-dir",
+            str(tiny_corpus),
+            *_index_args(paper_index),
+        )
+    )
+    with _db(isolated_env) as conn:
+        ids = [row[0] for row in conn.execute("SELECT id FROM papers ORDER BY id")]
+    index = faiss_load(isolated_env / "indices" / "papers.faiss")
+    assert sorted(faiss.vector_to_array(index.id_map)) == ids
+
+
+def test_consumer_finishes_merge_before_next_producer_opens_shard(isolated_env, tmp_path, monkeypatch):
+    import time
+
+    ws = isolated_env
+    tars = tmp_path / "tars"
+    tars.mkdir()
+    write_tar(tars / "a.tar", {"a.xml": jats(title="First paper")})
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(ws, "--init-indices-only", "--faiss-writer", *FLAT))
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(tars)]
+    consume = ["--build-only", "--consume-only", "--faiss-writer"]
+    _ok(litkit(ws, *produce))
+    write_tar(tars / "b.tar", {"b.xml": jats(title="Second paper")})
+
+    # Rendezvous at the preflight/merge boundary and at the next producer's
+    # first lock attempt. Both processes use the ordinary CLI and real SQLite.
+    hook = """
+import os, runpy, sys, time
+from pathlib import Path
+from litkit import cli
+from litkit.db import sharding
+runner, root, role = sys.argv[1:4]
+root = Path(root)
+sys.argv = [runner, *sys.argv[4:]]
+if role == "consumer":
+    inspect = sharding.unpublished_shards
+    def pause_after_check(shards, **options):
+        result = inspect(shards, **options)
+        (root / "checked").touch()
+        deadline = time.monotonic() + 20
+        while not (root / "contending").exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("producer did not reach the lock")
+            time.sleep(0.02)
+        return result
+    sharding.unpublished_shards = pause_after_check
+else:
+    class ContendingLock(cli.FileLock):
+        def __enter__(self):
+            if self.path.name == "producer-admission.lock":
+                (root / "contending").touch()
+            return super().__enter__()
+    cli.FileLock = ContendingLock
+runpy.run_path(runner, run_name="__main__")
+"""
+    args = [sys.executable, "-c", hook, str(RUNNER), str(tmp_path)]
+    env = dict(os.environ, LITKIT_WORKSPACE=str(ws))
+    with subprocess.Popen(
+        args + ["consumer", *consume],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as consumer:
+        deadline = time.monotonic() + 20
+        while not (tmp_path / "checked").exists():
+            if consumer.poll() is not None or time.monotonic() >= deadline:
+                consumer.kill()
+                pytest.fail(f"consumer preflight failed: {consumer.communicate()[1]}")
+            time.sleep(0.02)
+        next_producer = subprocess.run(
+            args + ["producer", *produce], env=env, capture_output=True, text=True, timeout=40
+        )
+        _, errors = consumer.communicate(timeout=30)
+        assert consumer.returncode == 0, errors
+        _ok(next_producer)
+
+    assert _ntotal(ws, "papers.faiss") == 1
+    _ok(litkit(ws, *consume))
+    with _db(ws) as conn:
+        rows = conn.execute("SELECT id, title FROM papers ORDER BY id").fetchall()
+    assert [title for _, title in rows] == ["First paper", "Second paper"]
+    index = faiss_load(ws / "indices" / "papers.faiss")
+    assert sorted(faiss.vector_to_array(index.id_map)) == [pid for pid, _ in rows]

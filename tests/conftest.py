@@ -210,10 +210,10 @@ CORPUS = {
 
 
 def write_tar(path, members):
-    """Write {member_name: text} into an uncompressed (or .tar.gz) tar at path."""
+    """Write a mapping or ordered name/text pairs (including repeated names) to a tar."""
     mode = "w:gz" if path.name.endswith(".tar.gz") else "w"
     with tarfile.open(path, mode) as tf:
-        for name, text in members.items():
+        for name, text in members.items() if isinstance(members, dict) else members:
             data = text.encode("utf-8")
             info = tarfile.TarInfo(name)
             info.size = len(data)

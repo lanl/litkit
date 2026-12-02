@@ -37,7 +37,7 @@ while [[ $# -gt 0 ]]; do
             echo "  workspace_path    Path to workspace (default: /path/to/litkit/workspace)"
             echo ""
             echo "Checks performed:"
-            echo "  1. Segment files consumed (emb_segments/ empty)"
+            echo "  1. Finalized segment files consumed"
             echo "  2. FAISS indices exist and have reasonable size"
             echo "  3. SQLite papers and chunks fully indexed"
             exit 0
@@ -69,13 +69,17 @@ if [[ ! -d "$EMB_DIR" ]]; then
     echo "  ⚠️  Segment directory not found: $EMB_DIR"
     echo "     (This is OK for single-node builds)"
 else
-    SEGMENT_COUNT=$(find "$EMB_DIR" -name "*.npz" -type f 2>/dev/null | wc -l | tr -d ' ')
-    if [[ "$SEGMENT_COUNT" -eq 0 ]]; then
-        echo "  ✅ All segments consumed (directory empty)"
+    discovery="$(dirname "${BASH_SOURCE[0]}")/src/litkit/segments/discovery.py"
+    SEGMENT_COUNT=$(python3 "$discovery" count "$EMB_DIR")
+    if [[ "$SEGMENT_COUNT" -eq 0 && "$(python3 "$discovery" resume "$EMB_DIR")" -ne 0 ]]; then
+        echo "  ❌ Shard databases or committed transfers are awaiting consumption"
+        ERRORS=$((ERRORS + 1))
+    elif [[ "$SEGMENT_COUNT" -eq 0 ]]; then
+        echo "  ✅ No segments awaiting consumption"
     else
         echo "  ❌ Found $SEGMENT_COUNT unconsumed segment files"
         echo "     These should have been processed by the consumer:"
-        find "$EMB_DIR" -name "*.npz" -type f | head -5
+        python3 "$discovery" sample "$EMB_DIR"
         ERRORS=$((ERRORS + 1))
     fi
 fi

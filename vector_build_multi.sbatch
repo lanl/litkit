@@ -136,7 +136,7 @@ echo "Chunks index: flat (no IVF-PQ training)"
 echo "======================================"
 
 # Function to run producer in Charliecloud container
-# If USE_LOCAL_STAGING=1, writes to node-local SSD then rsyncs to NFS
+# If USE_LOCAL_STAGING=1, writes to node-local SSD then publishes the completed shard on NFS
 #
 # Key design principles:
 #   - Race-safe: no shared global exports; everything passed via srun --export=...
@@ -227,6 +227,23 @@ run_producer() {
                 echo "[Producer ${PRODUCER_NODE_ID}] [staging] Using node-local SSD: ${PRODUCER_LOCAL_STAGE_HOST}"
                 mkdir -p "${PRODUCER_LOCAL_STAGE_HOST}/sqlite" "${PRODUCER_LOCAL_STAGE_HOST}/emb_segments"
                 rm -f "${PRODUCER_LOCAL_STAGE_HOST}/sqlite/faiss_writer.guard" 2>/dev/null || true
+                # Hold ownership from the shared checkpoint read through the final handoff.
+                exec 7>>"${LITKIT_WORKSPACE}/sqlite/producer_${PRODUCER_NODE_ID}.queue"
+                exec 8>>"${LITKIT_WORKSPACE}/sqlite/producer-admission.lock"
+                exec 9>>"${LITKIT_WORKSPACE}/sqlite/producer_${PRODUCER_NODE_ID}.lock"
+                flock -x 7
+                flock -x 8
+                flock -x 9
+                flock -u 8
+                handoff="${LITKIT_REPO}/src/litkit/db/handoff.py"
+                location=$(python3 "${handoff}" prepare "${PRODUCER_LOCAL_STAGE_HOST}" "${LITKIT_WORKSPACE}" "${PRODUCER_NODE_ID}")
+                if [[ "${location}" == "shared" ]]; then
+                    echo "[Producer ${PRODUCER_NODE_ID}] Using NFS directly"
+                    ACTUAL_USE_LOCAL_STAGING=0
+                    CONTAINER_WS="${CONTAINER_NFS_WS}"
+                    EMBED_OUTDIR="${CONTAINER_WS}/emb_segments"
+                    exec 9>&- 8>&- 7>&-
+                fi
             else
                 echo "[Producer ${PRODUCER_NODE_ID}] [staging] Using NFS directly (no local staging)"
             fi
@@ -254,6 +271,7 @@ run_producer() {
                 --set-env="LD_LIBRARY_PATH=${CUDA_LIBA}:${CUDA_LIBB}"
                 --set-env="PATH=/root/.local/share/uv/tools/litkit/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
                 --set-env="LITKIT_WORKSPACE=${CONTAINER_WS}"
+                --set-env="LITKIT_MERGED_DB=${CONTAINER_NFS_WS}/sqlite/litkit.sqlite3"
                 --set-env="HF_HOME=/app/hf_cache"
                 --set-env="TRANSFORMERS_USE_SAFE_TENSORS=1"
                 --set-env="LITKIT_SQLITE_BUSY_TIMEOUT_MS=${LITKIT_SQLITE_BUSY_TIMEOUT_MS}"
@@ -305,15 +323,11 @@ EOF
                 if [[ "${rc}" -eq 0 ]]; then
                     echo "[Producer ${PRODUCER_NODE_ID}] [staging] Syncing local outputs -> NFS (flat)"
                     mkdir -p "${LITKIT_WORKSPACE}/sqlite" "${LITKIT_WORKSPACE}/emb_segments"
-                    # Use absolute path to rsync for deterministic behavior across nodes
-                    rsync_ver="$(/usr/bin/rsync --version 2>/dev/null | head -1 || true)"
-                    echo "[Producer ${PRODUCER_NODE_ID}] [staging] rsync version: ${rsync_ver:-unknown}"
-                    /usr/bin/rsync -a --delay-updates "${PRODUCER_LOCAL_STAGE_HOST}/sqlite/" "${LITKIT_WORKSPACE}/sqlite/"
-                    /usr/bin/rsync -a --delay-updates "${PRODUCER_LOCAL_STAGE_HOST}/emb_segments/" "${LITKIT_WORKSPACE}/emb_segments/"
+                    python3 "${handoff}" copy "${PRODUCER_LOCAL_STAGE_HOST}" "${LITKIT_WORKSPACE}" "${PRODUCER_NODE_ID}"
                     echo "[Producer ${PRODUCER_NODE_ID}] [staging] Cleanup local staging dir"
                     rm -rf "${PRODUCER_LOCAL_STAGE_HOST}"
                 else
-                    echo "[Producer ${PRODUCER_NODE_ID}] [staging] Not rsyncing (litkit failed). Preserving: ${PRODUCER_LOCAL_STAGE_HOST}" >&2
+                    echo "[Producer ${PRODUCER_NODE_ID}] [staging] Preserving failed producer output: ${PRODUCER_LOCAL_STAGE_HOST}" >&2
                 fi
             fi
 
@@ -378,7 +392,7 @@ srun -N1 -n1 -w "$CONSUMER_NODE" \
             --chunks-index flat
     '
 
-echo "=== Bootstrap Complete (empty indices created) ==="
+echo "=== Bootstrap Complete (indices ready) ==="
 echo ""
 
 # Wait for filesystem sync

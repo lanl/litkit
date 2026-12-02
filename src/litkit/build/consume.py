@@ -10,20 +10,23 @@ This module handles the consumer role in producer/consumer multi-node builds:
 
 from __future__ import annotations
 
+import time
+from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from sqlite3 import Connection
 from typing import TYPE_CHECKING, Callable
 
-from litkit.db import (
-    merge_shard_databases,
-    flush_pending_marks,
-)
+from litkit.db import flush_pending_marks
+from litkit.concurrent.locking import FileLock as ProducerFileLock
+from litkit.db.sharding import drained_producers, merge_drained_shards
 from litkit.index import faiss_load
 from litkit.segments import (
     ConsumerCoordinator,
     ingest_paper_segments,
     ingest_chunk_segments,
 )
+from litkit.segments.metadata import has_segment_files
 from litkit.progress import eprint
 
 if TYPE_CHECKING:
@@ -72,7 +75,8 @@ def run_consume_only_mode(
         eprint(f"[consumer] Progress: {complete}/{total} producers complete")
     
     cb = progress_callback or default_progress
-    
+    sqlite_dir = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
+
     eprint("[consumer] Starting consume-only mode")
     
     # Load existing indices
@@ -84,51 +88,65 @@ def run_consume_only_mode(
     
     eprint("[consumer] Waiting for producers to complete...")
     
-    completed = consumer_coordinator.wait_for_completion(
-        poll_interval=poll_interval,
-        timeout=timeout,
-        progress_callback=cb,
-    )
-    
-    if not completed:
-        eprint("[consumer] TIMEOUT waiting for producers; aborting consume-only run.")
-        return False
-    
-    eprint("[consumer] All producers have completed")
-    
-    # Merge shard databases FIRST (before segment ingestion)
-    # This populates the main DB so doc_id → paper_id resolution works
-    eprint("[consumer] Merging shard databases...")
-    merge_stats = merge_shard_databases(conn, delete_after_merge=True)
-    if merge_stats["shards"] > 0:
-        eprint(
-            f"[consumer] Merged {merge_stats['shards']} shard DB(s): "
-            f"{merge_stats['papers']} papers, {merge_stats['chunks']} chunks, "
-            f"{merge_stats['files']} files"
-        )
-    
-    # NOW ingest segments - main DB has all data for doc_id resolution
-    eprint("[consumer] Ingesting embedding segments...")
-    paper_index, p_added = ingest_paper_segments(
-        conn, paper_index, seg_dir, faiss_lock_path, paper_index_path, db_lock_path,
-        FileLock=FileLock
-    )
-    chunk_index, c_added = ingest_chunk_segments(
-        conn, chunk_index, seg_dir, faiss_lock_path, chunk_index_path, db_lock_path,
-        FileLock=FileLock
-    )
-    eprint(f"[consumer] Ingested {p_added} paper vectors and {c_added} chunk vectors")
-    
-    # No save here: each ingest function saves what it added before it returns,
-    # and the segment files it consumed are deleted only after that save (#2).
-    
-    with FileLock(db_lock_path):
-        flush_pending_marks(conn.cursor())
-        conn.commit()
-    
-    # The next multi-node job in this workspace must wait for its own producers,
-    # and --rebuild refuses to run while these markers exist (#5).
-    consumer_coordinator.cleanup_done_files()
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with ExitStack() as owners:
+        while True:
+            try:
+                owners.enter_context(drained_producers(sqlite_dir, partial(ProducerFileLock, blocking=False)))
+            except BlockingIOError:
+                # A live producer may still be copying its shard or replacing an old marker.
+                complete = len(consumer_coordinator.completed_shards())
+            else:
+                complete = len(consumer_coordinator.completed_shards())
+                if complete == num_shards:
+                    cb(complete, num_shards)
+                    break
+                owners.close()
 
-    eprint("[consumer] Consume-only mode completed")
-    return True
+            cb(complete, num_shards)
+            delay = poll_interval
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    eprint("[consumer] TIMEOUT waiting for producers; aborting consume-only run.")
+                    return False
+                delay = min(delay, remaining)
+            time.sleep(delay)
+
+        eprint("[consumer] All producers have completed. Merging shard databases...")
+        merge_stats = merge_drained_shards(conn, sqlite_dir, True, seg_dir)
+        if merge_stats["shards"] > 0:
+            eprint(
+                f"[consumer] Merged {merge_stats['shards']} shard DB(s): "
+                f"{merge_stats['papers']} papers, {merge_stats['chunks']} chunks, "
+                f"{merge_stats['files']} files"
+            )
+
+        # NOW ingest segments - main DB has all data for doc_id resolution
+        eprint("[consumer] Ingesting embedding segments...")
+        paper_index, p_added = ingest_paper_segments(
+            conn, paper_index, seg_dir, faiss_lock_path, paper_index_path, db_lock_path,
+            FileLock=FileLock,
+        )
+        chunk_index, c_added = ingest_chunk_segments(
+            conn, chunk_index, seg_dir, faiss_lock_path, chunk_index_path, db_lock_path,
+            FileLock=FileLock,
+        )
+        eprint(f"[consumer] Ingested {p_added} paper vectors and {c_added} chunk vectors")
+
+        with FileLock(db_lock_path), conn:
+            flush_pending_marks(conn.cursor())
+
+        if has_segment_files(seg_dir):
+            raise RuntimeError("Segment ingestion stopped before completion. Retry the remaining segments.")
+        missing = {table: conn.execute(f"SELECT COUNT(*) FROM {table} WHERE in_index=0").fetchone()[0]
+                   for table in ("papers", "chunks")}
+        if any(missing.values()):
+            # Their segments were missing or could not be verified against the current text.
+            raise RuntimeError(
+                f"{missing['papers']} papers and {missing['chunks']} passages have no vector for their "
+                "current text. Run litkit --faiss-writer --reconcile-only to embed them."
+            )
+        consumer_coordinator.cleanup_done_files()
+        eprint("[consumer] Consume-only mode completed")
+        return True

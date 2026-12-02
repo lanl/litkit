@@ -201,6 +201,119 @@ def test_merge_and_retrieve_chunk_citation(tmp_path, legacy):
         migrated.close()
 
 
+def test_merge_commits_and_detaches_each_shard_before_removal(tmp_path):
+    from contextlib import closing
+
+    from litkit.db import init_shard_db, merge_shard_databases, shard_db_path
+
+    for i in range(12):
+        with closing(init_shard_db(shard_db_path(tmp_path, i), i)) as shard, shard:
+            pid = shard.execute(
+                "INSERT INTO papers(doc_id, embedding_text) VALUES (?, ?)",
+                (f"doc-{i}", f"version {i}"),
+            ).lastrowid
+            shard.execute("INSERT INTO chunks(paper_id, ord, text) VALUES (?, -1, 'text')", (pid,))
+    with closing(init_db(tmp_path / "main.sqlite3")) as main:
+        stats = merge_shard_databases(main)
+        assert (stats["shards"], stats["papers"], stats["chunks"]) == (12, 12, 12)
+        assert main.execute(
+            "SELECT COUNT(*) FROM papers WHERE embedding_text IS NOT NULL"
+        ).fetchone() == (12,)
+        assert {r[1] for r in main.execute("PRAGMA database_list")} <= {"main", "temp"}
+    assert not list(tmp_path.glob("litkit_shard_*.sqlite3"))
+
+
+def test_merge_failure_preserves_source_shard_and_rolls_back_its_rows(tmp_path):
+    from contextlib import closing
+
+    from litkit.db import init_shard_db, merge_shard_databases, shard_db_path
+
+    path = shard_db_path(tmp_path, 0)
+    with closing(init_shard_db(path, 0)) as shard, shard:
+        shard.execute("INSERT INTO papers(doc_id) VALUES ('doc')")
+        shard.execute("DROP TABLE files")
+    with closing(init_db(tmp_path / "main.sqlite3")) as main:
+        with pytest.raises(sqlite3.OperationalError, match="files"):
+            merge_shard_databases(main)
+        assert main.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
+        assert {r[1] for r in main.execute("PRAGMA database_list")} <= {"main", "temp"}
+    assert path.is_file()
+
+
+def test_merge_drains_producers_one_at_a_time_and_accepts_unpadded_shards(tmp_path):
+    from contextlib import closing, contextmanager
+
+    from litkit.concurrent.locking import FileLock
+    from litkit.db.sharding import merged_shard_databases, producer_shard_lock
+
+    names = ["litkit_shard_0.sqlite3", *(f"litkit_shard_{i:02}.sqlite3" for i in range(12))]
+    for name in names:
+        shard_id = int(name.removeprefix("litkit_shard_").split(".")[0])
+        with producer_shard_lock(tmp_path, shard_id):
+            with closing(init_db(tmp_path / name)) as shard, shard:
+                shard.execute("INSERT INTO papers(doc_id) VALUES (?)", (name,))
+    acquired = set()
+    held = set()
+
+    @contextmanager
+    def track_descriptors(path):
+        assert path not in held, "a second flock on the same path would deadlock"
+        held.add(path)
+        acquired.add(path.name)
+        assert len(held) <= 2
+        with FileLock(path):
+            yield
+        held.remove(path)
+
+    with closing(init_db(tmp_path / "main.sqlite3")) as main:
+        with merged_shard_databases(main, lock_factory=track_descriptors) as stats:
+            assert stats["papers"] == stats["shards"] == len(names)
+            assert held == {tmp_path / "producer-admission.lock"}
+    assert acquired == {"producer-admission.lock", *(f"producer_{i}.lock" for i in range(12))}
+
+
+def test_merge_rejects_unverified_shard_local_numeric_segment_ids(tmp_path):
+    from contextlib import closing
+
+    import numpy as np
+
+    from litkit.db import merge_shard_databases, shard_db_path
+
+    segments = tmp_path / "segments"
+    segments.mkdir()
+    for i in range(2):
+        with closing(init_db(shard_db_path(tmp_path, i))) as shard, shard:
+            shard.execute("INSERT INTO papers(id, doc_id) VALUES (1, ?)", (f"doc-{i}",))
+            shard.execute("INSERT INTO chunks(id, paper_id, ord, text) VALUES (1, 1, -1, ?)", (f"text-{i}",))
+            shard.execute("INSERT INTO files(path, paper_id) VALUES ('paper.xml', 1)")
+    for table in ("papers", "chunks"):
+        np.savez(segments / f"{table}_sh0_001.npz", ids=[1], vecs=[[1., 0.]])
+    with closing(init_db(tmp_path / "main.sqlite3")) as main:
+        with pytest.raises(RuntimeError, match="numeric IDs"):
+            merge_shard_databases(main, segment_dir=segments)
+        assert main.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
+    assert all(shard_db_path(tmp_path, i).is_file() for i in range(2))
+
+
+def test_unverified_legacy_shard_keeps_its_source_when_an_identifier_overlaps(tmp_path):
+    from contextlib import closing
+
+    from litkit.db import init_shard_db, merge_shard_databases, shard_db_path
+
+    source = shard_db_path(tmp_path, 0)
+    with closing(init_shard_db(source, 0)) as shard, shard:
+        shard.execute("INSERT INTO papers(doc_id, pmcid) VALUES ('second.xml', 'PMC42')")
+        shard.execute("INSERT INTO files(path, paper_id) VALUES ('second.xml', 1)")
+    with closing(init_db(tmp_path / "main.sqlite3")) as main:
+        with main:
+            main.execute("INSERT INTO papers(doc_id, pmcid) VALUES ('first.xml', 'PMC42')")
+        with pytest.raises(RuntimeError, match="Cannot verify overlapping article second.xml"):
+            merge_shard_databases(main)
+        assert main.execute("SELECT doc_id FROM papers").fetchall() == [("first.xml",)]
+    with closing(sqlite3.connect(source)) as shard:
+        assert shard.execute("SELECT path FROM files").fetchall() == [("second.xml",)]
+
+
 def test_merge_shard_databases_merges_more_shards_than_sqlite_can_attach(tmp_path):
     """#1: SQLite attaches at most 10 databases at once, so each shard must be detached
     before the next is attached. Twelve shards check that rows from all of them arrive."""

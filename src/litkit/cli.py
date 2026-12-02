@@ -1039,6 +1039,15 @@ def iter_tar_articles(
                     pass
 
 
+def _recover_writer_batch(conn):
+    from litkit.build.publication import BatchPublication
+
+    with FileLock(DB_LOCK), FileLock(FAISS_LOCK):
+        BatchPublication(
+            conn, CKPT_PATH, CKPT_LOCK, None, PAPER_INDEX_PATH.parent, CHUNK_INDEX_PATH.parent
+        ).recover()
+
+
 def build_or_update_indices(args):
     """Build or update indices & DB depending on flags.
 
@@ -1055,6 +1064,26 @@ def build_or_update_indices(args):
     save indices. Other processes (possibly using --shard-id/--num-shards) only
     populate SQLite rows and commit; they do not mutate FAISS indices.
     """
+    if args.embed_producer:
+        get_runtime()
+        from litkit.db.sharding import producer_shard_lock
+
+        # Acquire ownership before opening the shard. A consumer holding this
+        # lock may commit the merge and unlink the previous database.
+        with producer_shard_lock(SQLITE_DIR, args.shard_id, FileLock):
+            return _build_or_update_indices(args)
+    if args.rebuild and not args.init_indices_only:
+        get_runtime()
+        from litkit.db.sharding import drained_producers
+
+        # A producer consults the main database for previously merged files.
+        # Let it see either the previous build or the finished replacement.
+        with drained_producers(SQLITE_DIR, FileLock):
+            return _build_or_update_indices(args)
+    return _build_or_update_indices(args)
+
+
+def _build_or_update_indices(args):
     # ═══════════════════════════════════════════════════════════════════════════
     # FAST EARLY EXIT: explicit build-mode enumeration (maintainability fix)
     # ═══════════════════════════════════════════════════════════════════════════
@@ -1104,8 +1133,10 @@ def build_or_update_indices(args):
     build_mode = "multi" if is_multi_node else "single"
     seg_dir = args.embed_outdir or EMBED_SEGMENTS_DIR
     
-    # Always validate if segment directory exists with prior work
-    if d.seg_has_segment_files(seg_dir) or d.seg_read_build_meta(seg_dir) is not None:
+    # Bootstrap doesn't assign archives to producers or change the shard count.
+    if not args.init_indices_only and (
+        d.seg_has_segment_files(seg_dir) or d.seg_read_build_meta(seg_dir) is not None
+    ):
         d.seg_validate_shard_consistency(seg_dir, args.num_shards, current_mode=build_mode)
     
     # Write build metadata if this is a fresh start
@@ -1160,7 +1191,17 @@ def build_or_update_indices(args):
         conn = d.db_init_db(DB_PATH, args.sqlite_journal_mode, args.sqlite_busy_timeout_ms)
     cur = conn.cursor()
 
+    if args.faiss_writer and (not args.rebuild or args.init_indices_only):
+        _recover_writer_batch(conn)
+
     if args.init_indices_only:
+        for table, path in (("papers", PAPER_INDEX_PATH), ("chunks", CHUNK_INDEX_PATH)):
+            if not path.exists() and conn.execute(f"SELECT 1 FROM {table} WHERE in_index=1 LIMIT 1").fetchone():
+                conn.close()
+                raise SystemExit(
+                    f"[bootstrap] {path} is missing but SQLite records indexed {table}. "
+                    "Restore the index or run a writer update with the original archives to recover its vectors."
+                )
         # Build a minimal config for the module function
         cfg = BuildConfig(
             faiss_writer=args.faiss_writer,
@@ -1222,6 +1263,18 @@ def build_or_update_indices(args):
             if d.seg_has_segment_files(seg_dir):
                 conflict_reasons.append(f"Segment directory {seg_dir} contains unconsumed segment files")
             
+            from litkit.db.publication import unpublished_shards
+            from litkit.db.sharding import list_shard_dbs
+
+            pending = unpublished_shards(list_shard_dbs(SQLITE_DIR))
+            if pending:
+                names = ", ".join(shard.name for shard in pending)
+                raise SystemExit(
+                    f"[rebuild] BLOCKED: {names} has a committed batch awaiting publication. "
+                    "Rerun the interrupted producer with its original workspace and segment directory, "
+                    "then consume the completed shards before rebuilding."
+                )
+
             # Check for producer completion markers (indicates multi-node run)
             # Use shard count from build_meta.json (if exists) to correctly interpret markers.
             meta = d.seg_read_build_meta(seg_dir)
@@ -1255,17 +1308,17 @@ def build_or_update_indices(args):
         _eprint(
             "[rebuild] hard reset: deleting FAISS indices, clearing DB tables, removing checkpoint"
         )
-        for p in [PAPER_INDEX_PATH, CHUNK_INDEX_PATH, CHUNK_TRAINED_FLAG]:
-            if p.exists():
-                p.unlink()
-        # also clear checkpoint
-        if CKPT_PATH.exists():
-            CKPT_PATH.unlink()
-
         # wipe tables (DELETE in transaction, VACUUM outside)
-        cur.executescript("DELETE FROM chunks; DELETE FROM papers; DELETE FROM files;")
-        conn.commit()
-        
+        from litkit.build.publication import reset_publication
+
+        with conn:
+            conn.execute("BEGIN")
+            reset_publication(conn, SQLITE_DIR, seg_dir)
+            for table in ("chunks", "papers", "files"):
+                cur.execute(f"DELETE FROM {table}")
+            for path in (PAPER_INDEX_PATH, CHUNK_INDEX_PATH, CHUNK_TRAINED_FLAG, CKPT_PATH):
+                path.unlink(missing_ok=True)
+
         # VACUUM must run outside any transaction (autocommit mode)
         # Without this, sqlite3.OperationalError: cannot VACUUM from within a transaction
         old_isolation = conn.isolation_level
@@ -1409,6 +1462,7 @@ def build_or_update_indices(args):
         chunk_min_chars=int(getattr(args, "chunk_min_chars", BODY_MIN_CHARS)),
         chunk_overlap=int(getattr(args, "chunk_overlap", CHUNK_OVERLAP_CHARS)),
         ckpt_shard_id=ckpt_shard_id,
+        _producer_locked=args.embed_producer,
         parse_workers=args.parse_workers,
     )
 
@@ -1424,16 +1478,17 @@ def build_or_update_indices(args):
 
     if args.faiss_writer and not args.consume_only:
         seg_dir = args.embed_outdir or EMBED_SEGMENTS_DIR
+        segment_errors = []
 
         if args.consume_segments and seg_dir and Path(seg_dir).exists():
             # Ingest segments - functions handle IDMap2 wrapping and return the (possibly wrapped) index
             paper_index, p_added = d.seg_ingest_paper_segments(
                 conn, paper_index, seg_dir, FAISS_LOCK, PAPER_INDEX_PATH, DB_LOCK,
-                FileLock=FileLock
+                FileLock=FileLock, errors=segment_errors
             )
             chunk_index, c_added = d.seg_ingest_chunk_segments(
                 conn, chunk_index, seg_dir, FAISS_LOCK, CHUNK_INDEX_PATH, DB_LOCK,
-                FileLock=FileLock
+                FileLock=FileLock, errors=segment_errors
             )
             if c_added or p_added:
                 _eprint(
@@ -1488,6 +1543,10 @@ def build_or_update_indices(args):
         with FileLock(DB_LOCK):
             d.db_flush_pending_marks(conn.cursor())
             conn.commit()
+
+        if segment_errors:
+            conn.close()
+            raise RuntimeError("Segment ingestion stopped before completion. " + " / ".join(segment_errors))
 
         try:
             k, _ = kind_and_core(paper_index)
@@ -1775,7 +1834,7 @@ def main():
     ap.add_argument(
         "--init-indices-only",
         action="store_true",
-        help="Create empty FAISS indices and exit immediately (for multi-node bootstrap). "
+        help="Create missing FAISS indices and exit immediately (for multi-node bootstrap). "
         "Requires --faiss-writer. Does not process any documents.",
     )
     ap.add_argument("--update", action="store_true", help="Append-only update (skip seen files)")
@@ -2209,6 +2268,7 @@ def main():
         
         conn = d.db_connect_db(DB_PATH)
         try:
+            _recover_writer_batch(conn)
             try:
                 paper_index = faiss_load(PAPER_INDEX_PATH)
                 chunk_index = faiss_load(CHUNK_INDEX_PATH)

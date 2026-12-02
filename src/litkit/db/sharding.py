@@ -3,13 +3,20 @@
 
 from __future__ import annotations
 
-import os
+import json
 import sqlite3
 import sys
 import time
+from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 
-from litkit.db.schema import citation_columns
+from litkit.concurrent.locking import FileLock
+from litkit.db.connection import commit_transaction, rollback_transaction
+from litkit.db.handoff import consumed_output, finish_handoff, merged_checkpoints, readable_database, staged_shards, verify_checkpoint_revision, verify_output_markers
+from litkit.db.publication import unpublished_shards
+from litkit.db.queries import available_citation_ids
+from litkit.db.schema import citation_columns, ensure_paper_embedding_column, paper_embedding_column
 
 
 # ---------------------------------------------------------------------------
@@ -42,8 +49,11 @@ def list_shard_dbs(sqlite_dir: Path) -> list[Path]:
     if not sqlite_dir.exists():
         return []
     
-    shards = sorted(sqlite_dir.glob("litkit_shard_*.sqlite3"))
-    return shards
+    def shard_order(path):
+        suffix = path.stem.removeprefix("litkit_shard_")
+        return (int(suffix) if suffix.isdecimal() else -1, path.name)
+
+    return sorted(sqlite_dir.glob("litkit_shard_*.sqlite3"), key=shard_order)
 
 
 # ---------------------------------------------------------------------------
@@ -67,6 +77,8 @@ class ShardDetachError(sqlite3.OperationalError):
 def merge_shard_databases(
     main_conn: sqlite3.Connection,
     delete_after_merge: bool = True,
+    *,
+    segment_dir: Path | tuple[Path, Path] | None = None,
 ) -> dict[str, int]:
     """Merge all per-shard SQLite databases into the main database.
     
@@ -80,22 +92,176 @@ def merge_shard_databases(
     Args:
         main_conn: Connection to the main litkit.sqlite3 database
         delete_after_merge: If True, delete shard DBs after successful merge
+        segment_dir: Combined output directory, or the separate (paper, chunk) directories
     
     Returns:
         Dict with merge statistics: {"papers": N, "chunks": M, "files": F, 
         "shards": S}
-
-    Raises:
-        ShardDetachError: A shard could not be detached after its merge.
     """
-    # Derive sqlite_dir from main database path
-    # The main_conn is typically to sqlite_dir/litkit.sqlite3
+    with merged_shard_databases(main_conn, delete_after_merge, segment_dir=segment_dir) as stats:
+        return stats
+
+
+@contextmanager
+def producer_shard_lock(sqlite_dir, shard_id, lock_factory=FileLock, *, database_open=False):
+    """Register the shard under the admission lock before opening its database."""
+    # A duplicate producer waits outside admission so other shards can start.
+    with lock_factory(sqlite_dir / f"producer_{shard_id}.queue"), ExitStack() as owner:
+        with lock_factory(sqlite_dir / "producer-admission.lock"):
+            owner.enter_context(lock_factory(sqlite_dir / f"producer_{shard_id}.lock"))
+        finish_handoff(sqlite_dir, shard_id, database_open=database_open)
+        yield
+
+
+@contextmanager
+def merged_shard_databases(
+    main_conn: sqlite3.Connection,
+    delete_after_merge: bool = True,
+    *,
+    lock_factory=FileLock,
+    segment_dir: Path | tuple[Path, Path] | None = None,
+):
+    """Hold producer ownership through the merge and the caller's segment ingestion."""
     db_path = main_conn.execute("PRAGMA database_list").fetchone()[2]
     sqlite_dir = Path(db_path).parent if db_path else Path(".")
-    
-    shard_dbs = list_shard_dbs(sqlite_dir)
+    with drained_producers(sqlite_dir, lock_factory):
+        yield merge_drained_shards(main_conn, sqlite_dir, delete_after_merge, segment_dir)
+
+
+@contextmanager
+def drained_producers(sqlite_dir, lock_factory=FileLock):
+    """Exclude new producers and finish transfers once every active producer exits."""
+    with lock_factory(sqlite_dir / "producer-admission.lock"):
+        # New producers cannot enter. Wait for each previously admitted
+        # producer before discovering the databases, one descriptor at a time.
+        for path in sqlite_dir.glob("producer_*.lock"):
+            with lock_factory(path):
+                pass
+        for shard_id in staged_shards(sqlite_dir):
+            finish_handoff(sqlite_dir, shard_id)
+        yield
+
+
+def merge_drained_shards(main_conn, sqlite_dir, delete_after_merge, segment_dir):
+    """The caller holds producer admission until it has finished using the segments."""
+    shards = list_shard_dbs(sqlite_dir)
+    pending = unpublished_shards(shards, include_reservations=True)
+    if pending:
+        names = ", ".join(shard.name for shard in pending)
+        raise RuntimeError(
+            f"Cannot merge: {names} has unfinished batch publication or cleanup. "
+            "Resume the interrupted producer in its original workspace and segment directory."
+        )
+    from litkit.segments.checkpoint import load_checkpoint
+    from litkit.segments.metadata import verify_legacy_shard
+
+    outputs = segment_dir
+    if segment_dir is not None and not isinstance(segment_dir, tuple):
+        outputs = (segment_dir, segment_dir)
+    default_segments = sqlite_dir.parent / "emb_segments"
+    legacy_outputs = outputs
+    if outputs is None and sqlite_dir.name == "sqlite" and (
+        default_segments.is_dir() or any(sqlite_dir.glob("build_checkpoint_shard_*.json"))
+    ):
+        legacy_outputs = (default_segments, default_segments)
+
+    receipts = merged_checkpoints(main_conn)
+    external = {}
+    for path in sqlite_dir.glob("build_checkpoint_shard_*.json"):
+        suffix = path.stem.removeprefix("build_checkpoint_shard_")
+        if suffix.isdecimal():
+            external[int(suffix)] = load_checkpoint(path)
+
+    to_record = {}
+    for shard in shards:
+        suffix = shard.stem.removeprefix("litkit_shard_")
+        if not suffix.isdecimal():
+            continue
+        shard_id = int(suffix)
+        checkpoint = external.pop(shard_id, {})
+        merged = receipts.pop(shard_id, None)
+        with readable_database(shard) as source:
+            saved = verify_checkpoint_revision(source, checkpoint, merged=merged)
+            if outputs:
+                current = saved or checkpoint
+                verify_output_markers(current, *outputs, consumed=partial(consumed_output, current, merged, main_conn))
+            if legacy_outputs:
+                verify_legacy_shard(source, shard_id, *legacy_outputs, merged_db=main_conn)
+        if saved or checkpoint.get("segment_output"):
+            to_record[shard] = (shard_id, json.dumps(checkpoint or saved))
+
+    if outputs:
+        # A previous merge may already have deleted the source shard. Its
+        # durable receipt still identifies the required outputs without JSON.
+        for shard_id in receipts.keys() | external.keys():
+            current = external.get(shard_id)
+            saved = receipts.get(shard_id)
+            if saved and current and saved.get("producer_revision") != current.get("producer_revision"):
+                raise RuntimeError("The checkpoint and merged shard database describe different batches.")
+            verify_output_markers(
+                saved or current, *outputs, consumed=partial(consumed_output, saved or current, saved, main_conn)
+            )
+    return _merge_locked_shards(main_conn, shards, delete_after_merge, to_record)
+
+
+def _merge_revised_papers(conn, shard, mapping, since):
+    """Refresh retrieval text only for articles revised since this shard's last merge."""
+    has_revisions = conn.execute(f"SELECT 1 FROM {shard}.sqlite_master WHERE name='producer_revisions'").fetchone()
+    if not has_revisions and not conn.execute(f"SELECT 1 FROM {mapping} WHERE new_alias LIMIT 1").fetchone():
+        return 0
+    join = f"LEFT JOIN {shard}.producer_revisions r ON r.paper_id=p.id" if has_revisions else ""
+    sequence = "r.sequence" if has_revisions else "0"
+    inserted = 0
+    revisions = conn.execute(f"""
+        SELECT m.main_pid, p.id, dest.doc_id, p.pmid, p.pmcid, p.title, p.abstract, p.source_path,
+               COALESCE(p.embedding_text, (SELECT c.text FROM {shard}.chunks c
+                          WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id DESC LIMIT 1))
+        FROM {shard}.papers p JOIN {mapping} m ON m.shard_pid=p.id
+        JOIN papers dest ON dest.id=m.main_pid {join}
+        WHERE m.new_alias OR {sequence} > ?
+        -- A later occurrence replaces its chunks even when its local paper_id
+        -- is older than another alias which resolves to the same main paper.
+        ORDER BY m.main_pid, (SELECT MAX(c.id) FROM {shard}.chunks c WHERE c.paper_id=p.id)
+    """, (since,))
+    for main_id, local_id, doc_id, pmid, pmcid, title, abstract, source_path, embedding_text in revisions:
+        pmid, pmcid = available_citation_ids(doc_id, pmid, pmcid, conn)
+        conn.execute("INSERT OR IGNORE INTO merged_paper_revisions(paper_id) VALUES (?)", (main_id,))
+        conn.execute("""
+            UPDATE papers SET in_index=CASE WHEN COALESCE(embedding_text,
+                (SELECT text FROM chunks WHERE paper_id=:id AND ord=-1 ORDER BY id DESC LIMIT 1)
+            ) IS :input THEN in_index ELSE 0 END,
+                title=:title, abstract=:abstract, source_path=:source, embedding_text=:input,
+                pmid=COALESCE(NULLIF(pmid,''), :pmid), pmcid=COALESCE(NULLIF(pmcid,''), :pmcid) WHERE id=:id
+        """, {"title": title, "abstract": abstract, "source": source_path, "input": embedding_text,
+              "id": main_id, "pmid": pmid, "pmcid": pmcid})
+        inserted += conn.execute(f"""
+            INSERT INTO chunks(paper_id, ord, text, page, in_index)
+            SELECT ?, c.ord, c.text, c.page, 0 FROM {shard}.chunks c WHERE c.paper_id=?
+              AND NOT EXISTS (SELECT 1 FROM chunks m WHERE m.paper_id=? AND m.ord=c.ord)
+        """, (main_id, local_id, main_id)).rowcount
+        source = conn.execute(f"SELECT text, page, ord FROM {shard}.chunks WHERE paper_id=?", (local_id,))
+        conn.executemany("UPDATE chunks SET in_index=CASE WHEN text=? THEN in_index ELSE 0 END, "
+                         "text=?, page=? WHERE paper_id=? AND ord=?",
+                         ((text, text, page, main_id, ordinal) for text, page, ordinal in source))
+        obsolete = conn.execute(f"""
+            SELECT id FROM chunks WHERE paper_id=? AND (
+                ord NOT IN (SELECT ord FROM {shard}.chunks WHERE paper_id=?)
+                OR id NOT IN (SELECT MAX(id) FROM chunks WHERE paper_id=? GROUP BY ord)
+            )
+        """, (main_id, local_id, main_id)).fetchall()
+        if obsolete:
+            # The FAISS writer can remove these IDs after this SQLite merge
+            # commits, including on a retry after the source shard was deleted.
+            conn.execute("CREATE TABLE IF NOT EXISTS obsolete_chunk_vectors (id INTEGER PRIMARY KEY)")
+            conn.executemany("INSERT OR IGNORE INTO obsolete_chunk_vectors VALUES (?)", obsolete)
+            conn.executemany("DELETE FROM chunks WHERE id=?", obsolete)
+    return inserted
+
+
+def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
     if not shard_dbs:
         return {"papers": 0, "chunks": 0, "files": 0, "shards": 0}
+    ensure_paper_embedding_column(main_conn)
     
     _eprint(
         f"[merge] Found {len(shard_dbs)} shard database(s) to merge "
@@ -121,12 +287,11 @@ def merge_shard_databases(
             )
             
             try:
+                if not main_conn.in_transaction:
+                    main_conn.execute("BEGIN")
                 # Count rows before merge for statistics
                 papers_before = main_cur.execute(
                     "SELECT COUNT(*) FROM papers"
-                ).fetchone()[0]
-                chunks_before = main_cur.execute(
-                    "SELECT COUNT(*) FROM chunks"
                 ).fetchone()[0]
                 files_before = main_cur.execute(
                     "SELECT COUNT(*) FROM files"
@@ -134,13 +299,15 @@ def merge_shard_databases(
                 
                 source_path, page = citation_columns(main_conn, shard_alias)
 
+                embedding_text = paper_embedding_column(main_conn, shard_alias)
+
                 # 1) BULK MERGE PAPERS
                 # Insert papers that don't already exist (by doc_id)
                 main_cur.execute(f"""
                     INSERT OR IGNORE INTO papers(
-                        doc_id, pmid, pmcid, title, abstract, source_path, in_index
+                        doc_id, pmid, pmcid, title, abstract, source_path, embedding_text, in_index
                     )
-                    SELECT p.doc_id, p.pmid, p.pmcid, p.title, p.abstract, {source_path}, 0
+                    SELECT p.doc_id, p.pmid, p.pmcid, p.title, p.abstract, {source_path}, {embedding_text}, 0
                     FROM {shard_alias}.papers p
                     WHERE p.doc_id IS NOT NULL
                       AND p.doc_id != ''
@@ -153,24 +320,51 @@ def merge_shard_databases(
                 # Create temp table to map shard paper_id -> main paper_id
                 main_cur.execute(f"DROP TABLE IF EXISTS {temp_map_table}")
                 main_cur.execute(f"""
-                    CREATE TEMP TABLE {temp_map_table} AS
-                    SELECT s.id AS shard_pid, m.id AS main_pid
-                    FROM {shard_alias}.papers s
-                    JOIN papers m ON m.doc_id = s.doc_id
+                    CREATE TEMP TABLE {temp_map_table} (
+                        shard_pid INTEGER PRIMARY KEY, main_pid INTEGER NOT NULL, new_alias INTEGER DEFAULT 0
+                    )
+                """)
+                main_cur.execute(f"""
+                    INSERT INTO {temp_map_table}(shard_pid, main_pid)
+                    SELECT s.id, m.id FROM {shard_alias}.papers s JOIN papers m ON m.doc_id=s.doc_id
                     WHERE s.doc_id IS NOT NULL AND s.doc_id != ''
                 """)
-                
+                # Independent producers can assign different archive paths to the
+                # same identifier before either has been merged into the main DB.
+                aliases = main_cur.execute(f"""
+                    SELECT s.id, s.doc_id, COALESCE(pmc.id, pub.id) FROM {shard_alias}.papers s
+                    LEFT JOIN papers pmc ON pmc.pmcid=s.pmcid AND pmc.pmcid<>''
+                    LEFT JOIN papers pub ON pub.pmid=s.pmid AND pub.pmid<>''
+                    WHERE s.doc_id<>'' AND s.id NOT IN (SELECT shard_pid FROM {temp_map_table})
+                """).fetchall()
+                for local_id, path, main_id in aliases:
+                    if main_id is None or shard_db not in to_record:
+                        raise RuntimeError(f"Cannot verify overlapping article {path} in {shard_db.name}. "
+                                           "Rebuild this shard from the original archives before merging.")
+                    known = main_cur.execute("SELECT 1 FROM files WHERE path=? AND paper_id=?", (path, main_id)).fetchone()
+                    main_cur.execute(f"INSERT INTO {temp_map_table} VALUES (?, ?, ?)", (local_id, main_id, not known))
+
                 # Insert chunks with remapped paper_id
+                main_cur.execute("CREATE TABLE IF NOT EXISTS merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
                 main_cur.execute(f"""
                     INSERT OR IGNORE INTO chunks(paper_id, ord, text, page, in_index)
                     SELECT pm.main_pid, c.ord, c.text, {page}, 0
                     FROM {shard_alias}.chunks c
                     JOIN {temp_map_table} pm ON pm.shard_pid = c.paper_id
-                    WHERE NOT EXISTS (
+                    WHERE NOT pm.new_alias AND pm.main_pid NOT IN (SELECT paper_id FROM merged_paper_revisions)
+                    AND NOT EXISTS (
                         SELECT 1 FROM chunks mc 
                         WHERE mc.paper_id = pm.main_pid AND mc.ord = c.ord
                     )
                 """)
+                chunks_merged = main_cur.rowcount
+
+                if shard_db in to_record:
+                    shard_id = to_record[shard_db][0]
+                    previous = merged_checkpoints(main_conn, shard_id).get(shard_id, {})
+                    chunks_merged += _merge_revised_papers(
+                        main_conn, shard_alias, temp_map_table, previous.get("segment_sequence", 0)
+                    )
                 
                 # 3) BULK MERGE FILES
                 # Insert/replace files with remapped paper_id
@@ -184,23 +378,15 @@ def merge_shard_databases(
                 # Drop temp table immediately after use
                 main_cur.execute(f"DROP TABLE IF EXISTS {temp_map_table}")
 
-                # Commit this shard before DETACH: the INSERTs above opened a
-                # transaction, and DETACH fails while it holds the shard (#1).
-                main_conn.commit()
-
                 # Count rows after merge for statistics
                 papers_after = main_cur.execute(
                     "SELECT COUNT(*) FROM papers"
-                ).fetchone()[0]
-                chunks_after = main_cur.execute(
-                    "SELECT COUNT(*) FROM chunks"
                 ).fetchone()[0]
                 files_after = main_cur.execute(
                     "SELECT COUNT(*) FROM files"
                 ).fetchone()[0]
                 
                 papers_merged = papers_after - papers_before
-                chunks_merged = chunks_after - chunks_before
                 files_merged = files_after - files_before
                 
                 stats["papers"] += papers_merged
@@ -215,18 +401,25 @@ def merge_shard_databases(
                     f"({elapsed:.1f}s)"
                 )
 
-            except Exception:
-                # Merge a shard completely or not at all, and end the transaction
-                # so the shard can be detached.
-                main_conn.rollback()
+                if shard_db in to_record:
+                    main_cur.execute(
+                        "CREATE TABLE IF NOT EXISTS merged_shard_checkpoints ("
+                        "shard_id INTEGER PRIMARY KEY, checkpoint TEXT NOT NULL)"
+                    )
+                    main_cur.execute(
+                        "INSERT OR REPLACE INTO merged_shard_checkpoints VALUES (?, ?)", to_record[shard_db]
+                    )
+
+                # Commit this shard before detaching or deleting its only copy.
+                commit_transaction(main_conn)
+            except BaseException:
+                rollback_transaction(main_conn)
                 raise
             finally:
-                # Always detach the shard database. A failure ends the merge: a
-                # shard left attached makes every ATTACH after the tenth fail (#1).
                 try:
                     main_cur.execute(f"DETACH DATABASE {shard_alias}")
-                except sqlite3.Error as e:
-                    raise ShardDetachError(f"could not detach {shard_db.name}: {e}") from e
+                except sqlite3.Error as error:
+                    raise ShardDetachError(f"could not detach {shard_db.name}: {error}") from error
 
             # Delete shard DB after successful merge
             if delete_after_merge:
@@ -238,20 +431,13 @@ def merge_shard_databases(
                         f"[merge] WARNING: could not delete {shard_db.name}: {e}"
                     )
 
-        except ShardDetachError:
-            raise
         except Exception as e:
             _eprint(
                 f"[merge] ERROR processing {shard_db.name}: "
                 f"{e.__class__.__name__}: {e}"
             )
-            import traceback
-            traceback.print_exc()
-            # Continue with next shard
-    
-    # Commit all changes
-    main_conn.commit()
-    
+            raise
+
     _eprint(
         f"[merge] Complete: {stats['papers']} papers, {stats['chunks']} chunks, "
         f"{stats['files']} files from {stats['shards']} shard(s)"
