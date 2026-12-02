@@ -1460,16 +1460,17 @@ def _build_or_update_indices(args):
 
     if args.faiss_writer and not args.consume_only:
         seg_dir = args.embed_outdir or EMBED_SEGMENTS_DIR
+        segment_errors = []
 
         if args.consume_segments and seg_dir and Path(seg_dir).exists():
             # Ingest segments - functions handle IDMap2 wrapping and return the (possibly wrapped) index
             paper_index, p_added = d.seg_ingest_paper_segments(
                 conn, paper_index, seg_dir, FAISS_LOCK, PAPER_INDEX_PATH, DB_LOCK,
-                FileLock=FileLock
+                FileLock=FileLock, errors=segment_errors
             )
             chunk_index, c_added = d.seg_ingest_chunk_segments(
                 conn, chunk_index, seg_dir, FAISS_LOCK, CHUNK_INDEX_PATH, DB_LOCK,
-                FileLock=FileLock
+                FileLock=FileLock, errors=segment_errors
             )
             if c_added or p_added:
                 _eprint(
@@ -1524,6 +1525,10 @@ def _build_or_update_indices(args):
         with FileLock(DB_LOCK):
             d.db_flush_pending_marks(conn.cursor())
             conn.commit()
+
+        if segment_errors:
+            conn.close()
+            raise RuntimeError("Segment ingestion stopped before completion. " + " / ".join(segment_errors))
 
         try:
             k, _ = kind_and_core(paper_index)

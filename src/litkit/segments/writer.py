@@ -11,9 +11,9 @@ then atomically renamed to .npz on finalize(). This ensures:
 from __future__ import annotations
 
 import os
-import re
 import sys
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -59,20 +59,14 @@ def finalized_name(pending: Path) -> str:
     return pending.name.removesuffix(suffix) + SEGMENT_EXTENSION
 
 
-def segment_sequence(name: str) -> int | None:
-    """Read the durable producer batch order, when present in the segment name."""
-    match = re.match(r"^(?:paper|chunk)_seg_-?\d+_b(\d+)_", name)
-    return int(match[1]) if match else None
-
-
-def _finalize_paths(paths: list[Path]) -> int:
+def _finalize_paths(paths: deque[Path]) -> int:
     count = len(paths)
     while paths:
-        path = paths[-1]
+        path = paths[0]
         target = path.with_name(finalized_name(path))
         if not path.exists():
             if target.is_file() or target.with_suffix(".npz.ingesting").is_file():
-                paths.pop()
+                paths.popleft()
                 continue
             raise FileNotFoundError(path)
         try:
@@ -81,7 +75,7 @@ def _finalize_paths(paths: list[Path]) -> int:
             # A signal or filesystem error can arrive after a successful rename.
             # The consumer may already have claimed and removed the final file.
             if not path.exists():
-                paths.pop()
+                paths.popleft()
     return count
 
 
@@ -176,7 +170,7 @@ class SegmentWriter:
         self._segment_counter = 0
         
         # Pending files awaiting finalization
-        self._pending_paths: list[Path] = []
+        self._pending_paths: deque[Path] = deque()
         
         # Ensure output directory exists
         self.outdir.mkdir(parents=True, exist_ok=True)
@@ -363,7 +357,7 @@ class ChunkSegmentWriter:
         self._segment_counter = 0
         
         # Pending files awaiting finalization
-        self._pending_paths: list[Path] = []
+        self._pending_paths: deque[Path] = deque()
         
         # Ensure output directory exists
         self.outdir.mkdir(parents=True, exist_ok=True)

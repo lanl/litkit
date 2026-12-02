@@ -24,8 +24,7 @@ import numpy as np
 
 from litkit.db.indexing import flush_pending_marks, mark_in_index
 from litkit.db.queries import preload_paper_id_map, preload_chunk_id_map
-from litkit.segments.discovery import iter_segment_files
-from litkit.segments.writer import segment_sequence
+from litkit.segments.discovery import iter_segment_files, segment_order
 from litkit.index.dedup import add_with_ids_dedup
 from litkit.index.io import faiss_save, faiss_save_force
 from litkit.index.ids import make_id_selector, safe_remove_ids
@@ -65,7 +64,7 @@ def _glob_segment_files(outdir: Path, kind: str) -> list[Path]:
     """
     # Finish earlier formats first. Current producer filenames contain a
     # fixed-width sequence within each shard that survives process restarts.
-    return sorted(iter_segment_files(outdir, kind), key=lambda p: (segment_sequence(p.name) is not None, p))
+    return sorted(iter_segment_files(outdir, kind), key=lambda p: segment_order(p.name))
 
 
 def mark_saved_segments(conn: sqlite3.Connection, table: str, batches: list[np.ndarray]) -> None:
@@ -75,6 +74,13 @@ def mark_saved_segments(conn: sqlite3.Connection, table: str, batches: list[np.n
         for ids in batches:
             mark_in_index(cur, table, ids.tolist())
     batches.clear()
+
+
+def _report_segment_error(errors: list[str] | None, path: Path, error: Exception) -> None:
+    message = f"{path.name}: {type(error).__name__}: {error}"
+    _eprint(f"[segments] ERROR ingesting {message}")
+    if errors is not None:
+        errors.append(message)
 
 
 def ingest_paper_segments(
@@ -88,6 +94,7 @@ def ingest_paper_segments(
     save_every: int = 2,
     paper_id_map: dict[str, int] | None = None,
     unsaved_ids: list[np.ndarray] | None = None,
+    errors: list[str] | None = None,
     FileLock: type | None = None,
 ) -> tuple[faiss.Index, int]:
     """Ingest paper embedding segments from producer nodes.
@@ -109,6 +116,7 @@ def ingest_paper_segments(
         paper_id_map: Optional preloaded doc_id → paper_id mapping for O(1) lookups.
                       If None, will be loaded once at start.
         unsaved_ids: Receives ID batches still awaiting the caller's final forced save.
+        errors: Receives failures that stopped this pass, so callers can save the prefix before exiting.
         FileLock: File lock class to use (pass from caller to avoid circular import)
     
     Returns:
@@ -159,7 +167,7 @@ def ingest_paper_segments(
             except FileNotFoundError:
                 continue  # Another process claimed it
             except OSError as e:
-                _eprint(f"[segments] Could not claim {p.name}: {e}")
+                _report_segment_error(errors, p, e)
                 break
         
         try:
@@ -261,7 +269,7 @@ def ingest_paper_segments(
                     os.replace(tmp, p)
                 except Exception:
                     pass
-            _eprint(f"[segments] ERROR ingesting {p.name}: {e.__class__.__name__}: {e}")
+            _report_segment_error(errors, p, e)
             # A later segment may revise these same IDs. Preserve their order
             # for retry and let the caller save any successful prefix.
             break
@@ -281,6 +289,7 @@ def ingest_chunk_segments(
     paper_id_map: dict[str, int] | None = None,
     chunk_id_map: dict[tuple[int, int], int] | None = None,
     unsaved_ids: list[np.ndarray] | None = None,
+    errors: list[str] | None = None,
     FileLock: type | None = None,
 ) -> tuple[faiss.Index, int]:
     """Ingest chunk embedding segments from producer nodes.
@@ -309,6 +318,7 @@ def ingest_chunk_segments(
         chunk_id_map: Optional preloaded (paper_id, ord) → chunk_id mapping for O(1) lookups.
                       If None, will be loaded once at start.
         unsaved_ids: Receives ID batches still awaiting the caller's final forced save.
+        errors: Receives failures that stopped this pass, so callers can save the prefix before exiting.
         FileLock: File lock class to use (pass from caller to avoid circular import)
 
     Returns:
@@ -367,7 +377,7 @@ def ingest_chunk_segments(
             except FileNotFoundError:
                 continue
             except OSError as e:
-                _eprint(f"[segments] Could not claim {p.name}: {e}")
+                _report_segment_error(errors, p, e)
                 break
         
         try:
@@ -476,7 +486,7 @@ def ingest_chunk_segments(
                     os.replace(tmp, p)
                 except Exception:
                     pass
-            _eprint(f"[segments] ERROR ingesting {p.name}: {e.__class__.__name__}: {e}")
+            _report_segment_error(errors, p, e)
             break
     
     return chunk_index, added_total

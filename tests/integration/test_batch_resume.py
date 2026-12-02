@@ -275,6 +275,47 @@ def test_ingest_and_merge_through_existing_pre_embedding_text_connections(tmp_pa
         assert reopened.execute("SELECT embedding_text FROM papers").fetchall() == [("Revised",)]
 
 
+@pytest.mark.parametrize("legacy_files", ["ready", "pending", "missing"])
+def test_upgrade_verifies_old_producer_checkpoint_before_resume_or_merge(
+    tmp_path, archive, legacy_files, monkeypatch
+):
+    from litkit.segments import save_checkpoint
+
+    build = Build(tmp_path / "producer", archive)
+    build.run(paper_batch=1)
+    with closing(connect_db(build.db)) as old:
+        old.execute("DROP TABLE ingest_publication")
+        old.execute("ALTER TABLE papers DROP COLUMN embedding_text")
+    save_checkpoint({"build_stream": {str(archive): 3}}, build.checkpoint, build.root / "ckpt.lock", 0)
+    for kind, prefix in [("papers", "paper_seg"), ("chunks", "chunk_seg")]:
+        for i, current in enumerate(_glob_segment_files(build.segments, kind)):
+            old = current.rename(build.segments / f"{prefix}_0_{i}_legacy.npz")
+            if i == 2 and legacy_files == "pending":
+                old.rename(old.with_name(old.stem + "_pending.npz"))
+            elif i == 2 and legacy_files == "missing" and kind == "chunks":
+                old.unlink()
+    # Older done markers can survive a later interrupted run.
+    (build.segments / "producer_0.done").touch()
+    with closing(init_db(build.root / "litkit.sqlite3")) as main:
+        if legacy_files == "ready":
+            assert build.run()[2:] == (0, 0)
+            assert merge_shard_databases(main, False, segment_dir=build.segments)["papers"] == 3
+            monkeypatch.setattr("litkit.index.io._SAVE_MIN_SEC", 0)
+            for ingest, target in [(ingest_paper_segments, build.paper_path), (ingest_chunk_segments, build.chunk_path)]:
+                ingest(main, flat_ip_index(32), build.segments, build.index_lock, target,
+                       build.db_lock, FileLock=build.lock)
+            assert build.run()[2:] == (0, 0)
+            assert merge_shard_databases(main, segment_dir=build.segments)["papers"] == 0
+        else:
+            with pytest.raises(RuntimeError, match="fresh workspace"):
+                build.run()
+            with pytest.raises(RuntimeError, match="fresh workspace"):
+                merge_shard_databases(main, segment_dir=build.segments)
+            assert build.db.is_file()
+            assert build.progress() == 3
+            assert main.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
+
+
 @pytest.mark.parametrize("process_exit", [False, True])
 def test_caller_transaction_rollback_reclaims_staged_files(tmp_path, archive, process_exit):
     build = Build(tmp_path / "producer", archive)

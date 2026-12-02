@@ -13,13 +13,28 @@ SEGMENT_EXTENSION = ".npz"
 PENDING_SUFFIX = "_pending"
 
 
+def segment_order(name):
+    """Sort older formats first, then by producer, numeric batch order, and filename."""
+    match = re.match(r"^(?:paper|chunk)_seg_(-?\d+)_(b?)(\d+)_", name)
+    if match:
+        return bool(match[2]), int(match[1]), int(match[3]), name
+    return False, -1, -1, name
+
+
+def is_pending_segment(name):
+    # Older NumPy writers appended .npz to a filename ending in .npz.pending.
+    if name.endswith(".ingesting"):
+        name = name[:-len(".ingesting")]
+    return name.endswith((PENDING_SUFFIX + SEGMENT_EXTENSION, ".npz.pending", ".npz.pending.npz"))
+
+
 def iter_segment_files(seg_dir, kind):
     """Yield finalized segments and interrupted consumer claims, including legacy names."""
     prefix = PAPER_SEGMENT_PREFIX if kind == "papers" else CHUNK_SEGMENT_PREFIX
     for pattern in (prefix + "_*", kind + "_*", kind + ".seg.*"):
         for suffix in (SEGMENT_EXTENSION, SEGMENT_EXTENSION + ".ingesting"):
             for path in seg_dir.glob(pattern + suffix):
-                if not path.name.endswith(PENDING_SUFFIX + suffix) and path.is_file():
+                if not is_pending_segment(path.name) and path.is_file():
                     yield path
 
 

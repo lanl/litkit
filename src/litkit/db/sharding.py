@@ -6,7 +6,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 from litkit.concurrent.locking import FileLock
@@ -66,6 +66,8 @@ def _eprint(msg: str = "", *, end: str = "\n") -> None:
 def merge_shard_databases(
     main_conn: sqlite3.Connection,
     delete_after_merge: bool = True,
+    *,
+    segment_dir: Path | None = None,
 ) -> dict[str, int]:
     """Merge all per-shard SQLite databases into the main database.
     
@@ -79,12 +81,13 @@ def merge_shard_databases(
     Args:
         main_conn: Connection to the main litkit.sqlite3 database
         delete_after_merge: If True, delete shard DBs after successful merge
+        segment_dir: Output directory for checking producer checkpoints from older releases
     
     Returns:
         Dict with merge statistics: {"papers": N, "chunks": M, "files": F, 
         "shards": S}
     """
-    with merged_shard_databases(main_conn, delete_after_merge) as stats:
+    with merged_shard_databases(main_conn, delete_after_merge, segment_dir=segment_dir) as stats:
         return stats
 
 
@@ -104,6 +107,7 @@ def merged_shard_databases(
     delete_after_merge: bool = True,
     *,
     lock_factory=FileLock,
+    segment_dir: Path | None = None,
 ):
     """Hold producer ownership through the merge and the caller's segment ingestion."""
     db_path = main_conn.execute("PRAGMA database_list").fetchone()[2]
@@ -122,6 +126,23 @@ def merged_shard_databases(
                 f"Cannot merge: {names} has unfinished batch publication or cleanup. "
                 "Resume the interrupted producer in its original workspace and segment directory."
             )
+        if segment_dir is None and sqlite_dir.name == "sqlite":
+            segment_dir = sqlite_dir.parent / "emb_segments"
+        if segment_dir is not None:
+            from litkit.segments.checkpoint import load_checkpoint
+            from litkit.segments.metadata import verify_legacy_checkpoint
+
+            for shard in shards:
+                suffix = shard.stem.removeprefix("litkit_shard_")
+                if not suffix.isdecimal():
+                    continue
+                shard_id = int(suffix)
+                checkpoint = load_checkpoint(sqlite_dir / "build_checkpoint.json", shard_id)
+                if checkpoint:
+                    uri = shard.resolve().as_uri() + "?mode=ro"
+                    with closing(sqlite3.connect(uri, uri=True)) as source:
+                        verify_legacy_checkpoint(source, checkpoint, shard_id, segment_dir, segment_dir,
+                                                 merged_db=main_conn)
         yield _merge_locked_shards(main_conn, shards, delete_after_merge)
 
 

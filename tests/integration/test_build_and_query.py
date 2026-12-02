@@ -570,6 +570,37 @@ def test_rebuild_without_yes_refuses_noninteractively(isolated_env, corpus_dir):
     assert "Refusing to proceed non-interactively" in proc.stderr
 
 
+def test_writer_consume_segments_reports_partial_pass_and_retries_in_order(isolated_env, corpus_dir):
+    import numpy as np
+    from litkit.segments import SegmentWriter
+    from litkit.segments.ingest import _glob_segment_files
+
+    ws = isolated_env
+    args = ["--build-only", "--faiss-writer", "--tar-dir", str(corpus_dir), *FLAT]
+    _ok(litkit(ws, *args, "--rebuild"))
+    with _db(ws) as db:
+        pid, doc = db.execute("SELECT id, doc_id FROM papers ORDER BY id LIMIT 1").fetchone()
+    path = ws / "indices" / "papers.faiss"
+    vectors = np.eye(3, faiss_load(path).d, dtype=np.float32)
+    segments = ws / "emb_segments"
+    writer = SegmentWriter(segments, dtype="fp32")
+    for vector in vectors:
+        writer.write(doc_ids=[doc], vecs=vector.reshape(1, -1))
+    writer.finalize()
+    first, damaged, last = _glob_segment_files(segments, "papers")
+    payload = damaged.read_bytes()
+    damaged.write_bytes(b"incomplete")
+    failed = litkit(ws, *args, "--consume-segments")
+    assert failed.returncode != 0
+    assert "Segment ingestion stopped before completion" in failed.stderr
+    assert damaged.name in failed.stderr
+    assert not first.exists() and last.exists()
+    np.testing.assert_array_equal(faiss_load(path).reconstruct(pid), vectors[0])
+    damaged.write_bytes(payload)
+    _ok(litkit(ws, *args, "--consume-segments"))
+    np.testing.assert_array_equal(faiss_load(path).reconstruct(pid), vectors[2])
+
+
 @pytest.mark.parametrize("interruption", ["before-commit", "before-publish", "after-commit"])
 def test_two_producers_resume_after_process_exit(
     isolated_env, corpus_dir, monkeypatch, interruption

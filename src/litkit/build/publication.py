@@ -13,7 +13,8 @@ from litkit.build.helpers import maybe_fsync_dir
 from litkit.db.connection import batch_transaction, commit_transaction, rollback_transaction
 from litkit.db.publication import PublicationRecord, read_publication
 from litkit.segments.checkpoint import load_checkpoint, save_checkpoint
-from litkit.segments.writer import finalized_name, segment_sequence
+from litkit.segments.discovery import segment_order
+from litkit.segments.writer import finalized_name
 
 
 def reset_publication(conn: sqlite3.Connection) -> None:
@@ -175,8 +176,8 @@ class BatchPublication:
                 pending.replace(target)
             maybe_fsync_dir(target)
             maybe_fsync_dir(pending)
-        sequence = segment_sequence(chunk or paper or "")
-        if sequence is not None:
+        sequenced, _, sequence, _ = segment_order(chunk or paper or "")
+        if sequenced:
             self.checkpoint["segment_sequence"] = max(sequence, self.checkpoint.get("segment_sequence", 0))
         self.checkpoint_tar(tar, members)
         # Keep the token across cleanup. An interrupted rmdir can then be

@@ -78,6 +78,20 @@ def test_add_flushes_every_segment_size(seg_dir):
     assert sorted(counts) == [1, 3, 3]
 
 
+@pytest.mark.parametrize("kind", ["papers", "chunks"])
+def test_consumer_reads_double_digit_writer_counters_in_order(seg_dir, kind):
+    w = SegmentWriter(seg_dir, dtype="fp32") if kind == "papers" else ChunkSegmentWriter(seg_dir, dtype="fp32")
+    keys = {"doc_ids": ["d"]} if kind == "papers" else {"paper_doc_ids": ["d"], "ords": [0]}
+    for revision in range(12):
+        w.write(**keys, vecs=np.array([[revision]], dtype=np.float32))
+    assert w.finalize() == 12
+    revisions = []
+    for path in _glob_segment_files(seg_dir, kind):
+        with np.load(path) as segment:
+            revisions.append(segment["vecs"].item())
+    assert revisions == list(range(12))
+
+
 def test_empty_write_writes_nothing(seg_dir):
     w = ChunkSegmentWriter(seg_dir)
     assert w.write(paper_doc_ids=[], ords=[], vecs=np.zeros((0, 4))) is None
@@ -172,12 +186,12 @@ def test_retry_after_disk_error_keeps_buffered_vectors_once(seg_dir, unit_vector
 def test_retry_finishes_other_segments_after_successful_rename_raises(seg_dir, unit_vectors, monkeypatch, kind):
     from pathlib import Path
 
-    vec = unit_vectors(1, 4)
-    w = _write_one(kind, seg_dir, vec)
+    vectors = unit_vectors(2, 4)
+    w = _write_one(kind, seg_dir, vectors[:1])
     if kind == "papers":
-        w.write(doc_ids=["second"], vecs=vec)
+        w.write(doc_ids=["d"], vecs=vectors[1:])
     else:
-        w.write(paper_doc_ids=["second"], ords=[0], vecs=vec)
+        w.write(paper_doc_ids=["d"], ords=[0], vecs=vectors[1:])
     replace = Path.replace
     with monkeypatch.context() as fault:
         def exit_after_rename(path, target):
@@ -186,8 +200,14 @@ def test_retry_finishes_other_segments_after_successful_rename_raises(seg_dir, u
         fault.setattr(Path, "replace", exit_after_rename)
         with pytest.raises(KeyboardInterrupt):
             w.finalize()
+    [first] = _glob_segment_files(seg_dir, kind)
+    with np.load(first) as segment:
+        np.testing.assert_array_equal(segment["vecs"], vectors[:1])
+    first.unlink()  # A consumer can finish the first segment before retry.
     assert w.finalize() == 1
-    assert len(_glob_segment_files(seg_dir, kind)) == 2
+    [second] = _glob_segment_files(seg_dir, kind)
+    with np.load(second) as segment:
+        np.testing.assert_array_equal(segment["vecs"], vectors[1:])
 
 
 def test_cluster_segment_commands_use_consumer_discovery(seg_dir):
@@ -228,6 +248,9 @@ def _write_one(kind, seg_dir, vec):
 @pytest.mark.parametrize("kind", ["papers", "chunks"])
 def test_consumer_does_not_see_pending_segments(seg_dir, unit_vectors, kind):
     _write_one(kind, seg_dir, unit_vectors(1, 4))  # pending, not finalized
+    prefix = "paper_seg" if kind == "papers" else "chunk_seg"
+    for suffix in (".npz.pending", ".npz.pending.npz", ".npz.pending.npz.ingesting"):
+        (seg_dir / f"{prefix}_0_0_legacy{suffix}").touch()
     assert _glob_segment_files(seg_dir, kind) == []
     assert has_segment_files(seg_dir) is False
 
