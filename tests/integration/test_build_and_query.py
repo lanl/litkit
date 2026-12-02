@@ -655,9 +655,8 @@ def test_local_shard_transfer_survives_interruption(isolated_env, corpus_dir, mo
         for table in ("papers", "chunks"):
             rows = db.execute(f"SELECT id, in_index FROM {table} ORDER BY id").fetchall()
             assert rows and all(flag == 1 for _, flag in rows)
-            assert sorted(faiss.vector_to_array(faiss_load(shared / "indices" / f"{table}.faiss").id_map)) == [
-                pid for pid, _ in rows
-            ]
+            index = faiss_load(shared / "indices" / f"{table}.faiss")
+            assert sorted(faiss.vector_to_array(index.id_map)) == [pid for pid, _ in rows]
     if interruption == "publish":
         (shared / "emb_segments" / "producer_0.done").unlink()
         handoff.copy_handoff(local, shared, 0)  # Retrying the same transfer after consumption is harmless.
@@ -914,6 +913,5 @@ runpy.run_path(runner, run_name="__main__")
     with _db(ws) as conn:
         rows = conn.execute("SELECT id, title FROM papers ORDER BY id").fetchall()
     assert [title for _, title in rows] == ["First paper", "Second paper"]
-    assert sorted(faiss.vector_to_array(faiss_load(ws / "indices" / "papers.faiss").id_map)) == [
-        pid for pid, _ in rows
-    ]
+    index = faiss_load(ws / "indices" / "papers.faiss")
+    assert sorted(faiss.vector_to_array(index.id_map)) == [pid for pid, _ in rows]

@@ -469,7 +469,8 @@ def test_resume_finishes_committed_publication(tmp_path, archive, monkeypatch, p
         assert [len(ids) for ids, _ in build.consume()] == [3, 6]
     else:
         for path, n in [(build.paper_path, 3), (build.chunk_path, 6)]:
-            assert sorted(faiss.vector_to_array(faiss_load(path).id_map)) == list(range(1, n + 1))
+            index = faiss_load(path)
+            assert sorted(faiss.vector_to_array(index.id_map)) == list(range(1, n + 1))
 
 
 def test_two_starts_of_the_same_shard_serialize_publication(tmp_path, archive, monkeypatch):
@@ -626,7 +627,8 @@ def test_failed_writer_handles_cannot_duplicate_a_new_hnsw_id(tmp_path, monkeypa
         assert all(index.ntotal == 0 for index in handles.values())
         build.run(**handles)
     for path in (build.paper_path, build.chunk_path):
-        assert sorted(faiss.vector_to_array(faiss_load(path).id_map)) == ([1, 2] if existing else [1])
+        index = faiss_load(path)
+        assert sorted(faiss.vector_to_array(index.id_map)) == ([1, 2] if existing else [1])
 
 
 def test_rebuild_can_inspect_a_shard_with_a_hot_rollback_journal(tmp_path):
