@@ -1802,7 +1802,10 @@ def main():
     ap.add_argument(
         "--strict-ingest",
         action="store_true",
-        help="Fail fast on ingest errors instead of mark-and-skip (default: skip failed members and continue)",
+        help=(
+            "Fail fast on ingest errors instead of mark-and-skip (default: skip failed members "
+            "and continue, unless SQLite rolled back the batch, e.g. when the disk is full)"
+        ),
     )
 
     # index types / params
