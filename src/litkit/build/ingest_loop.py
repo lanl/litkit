@@ -194,7 +194,14 @@ def process_tar_files(
         Indices may be wrapped in IDMap2 during processing.
     """
     cur = conn.cursor()
-    
+
+    # A batch that spilled from the page cache to the database file would hold an
+    # EXCLUSIVE lock until its commit, locking searches out through the embedding and
+    # the FAISS save. Keep it in memory until the next flush or checkpoint commits it
+    # (#13). A producer's tar can be large, and no one else reads its shard database.
+    if not embed_producer:
+        conn.execute("PRAGMA cache_spill=OFF")
+
     # Load checkpoint
     ckpt = seg_load_checkpoint(ckpt_path, shard_id=ckpt_shard_id)
     ckpt_stream = ckpt.get("build_stream", {})
@@ -872,7 +879,9 @@ def process_tar_files(
     
     # Final commit
     conn.commit()
-    
+    if not embed_producer:
+        conn.execute("PRAGMA cache_spill=ON")
+
     # Return indices and counts (indices may have been wrapped)
     return paper_index, chunk_index, papers_added_total, chunks_added_total
 

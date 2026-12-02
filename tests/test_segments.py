@@ -419,8 +419,8 @@ def _build(
     """Run one build over one tar, flushing papers every 2 articles. Chunks are flushed only
     at the tar boundary by the producer (shard 0, writing segments), and only after the tar
     loop by the writer (adding to flat indices). The producer is asked to checkpoint after
-    every article, which it must not do before the tar boundary (#3); the writer checkpoints,
-    and so commits, only at the tar boundary."""
+    every article, which it must not do before the tar boundary (#3); the writer isn't asked
+    to checkpoint before the tar boundary, so it commits only after its flushes and there."""
     sqlite_dir = tmp_path / "sqlite"
     seg_dir = tmp_path / "emb_segments"
     indices = tmp_path / "indices"
@@ -513,7 +513,8 @@ def test_producer_checkpoint_counts_no_article_whose_segment_is_deleted(tmp_path
 def test_writer_restart_indexes_every_article_after_a_failed_flush(tmp_path, monkeypatch):
     """#13: a failed embedding or FAISS flush rolls back every row since the last commit.
     When each article was committed on its own, the rows stayed at in_index=0 with no
-    vectors, and a restart without --rebuild skipped them through the files table."""
+    vectors, and a restart without --rebuild skipped them through the files table, leaving
+    them to the backfill the CLI runs after the tar loop."""
     monkeypatch.setattr(index_io, "_SAVE_MIN_SEC", 0)  # no throttle: each flush marks its rows
     tar = _corpus_tar(tmp_path)
     conn = _open_db(tmp_path, writer=True)
@@ -542,7 +543,7 @@ class Peeking(FakeEmbedder):
         self.seen = []
 
     def encode(self, texts, **kwargs):
-        other = sqlite3.connect(self.db_path)
+        other = sqlite3.connect(self.db_path, timeout=0)  # a locked database fails the test
         try:
             self.seen.append(other.execute("SELECT count(*) FROM papers").fetchone()[0])
         finally:
@@ -568,7 +569,10 @@ def test_other_connections_see_no_article_before_its_batch_commits(
     tmp_path, monkeypatch, writer, seen
 ):
     """#13: each article's SAVEPOINT was the outermost transaction, so its RELEASE
-    committed it; the articles of a batch now share one transaction."""
+    committed it; the articles of a batch now share one transaction. Searches still read
+    the database while the writer embeds a batch: its page cache is tiny here, so the batch
+    outgrows it, as a large batch outgrows the default 2 MB, and must not spill to the file
+    and lock them out. Producers may spill: no one else reads their shard databases."""
     monkeypatch.setattr(ingest_loop, "faiss_save", lambda index, path: False)  # throttled
     tar = write_tar(
         tmp_path / "a.tar",
@@ -583,6 +587,8 @@ def test_other_connections_see_no_article_before_its_batch_commits(
         },
     )
     conn = _open_db(tmp_path, writer=writer)
+    if writer:
+        conn.execute("PRAGMA cache_size=10")  # pages
     db_path = conn.execute("PRAGMA database_list").fetchone()[2]
     papers, chunks = Peeking(db_path), Peeking(db_path)
     try:
