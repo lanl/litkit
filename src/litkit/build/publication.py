@@ -13,7 +13,7 @@ from litkit.build.helpers import maybe_fsync_dir
 from litkit.db.connection import batch_transaction, commit_transaction, rollback_transaction
 from litkit.db.publication import PublicationRecord, read_publication
 from litkit.segments.checkpoint import load_checkpoint, save_checkpoint
-from litkit.segments.writer import finalized_name
+from litkit.segments.writer import finalized_name, segment_sequence
 
 
 def reset_publication(conn: sqlite3.Connection) -> None:
@@ -37,9 +37,9 @@ class BatchPublication:
     def checkpoint_tar(self, tar: str, members: int) -> None:
         self.checkpoint.setdefault("build_stream", {})[tar] = members
         self.checkpoint.pop("batch_reservation", None)
-        self._save_checkpoint()
+        self.save_checkpoint()
 
-    def _save_checkpoint(self) -> None:
+    def save_checkpoint(self) -> None:
         save_checkpoint(self.checkpoint, self.ckpt_path, self.ckpt_lock, shard_id=self.shard_id)
 
     def _database(self) -> str:
@@ -82,7 +82,7 @@ class BatchPublication:
             # A rollback also erases the reservation inside a caller's existing
             # transaction. Record ownership without advancing the member count.
             self.checkpoint["batch_reservation"] = owner
-            self._save_checkpoint()
+            self.save_checkpoint()
         self.conn.execute(
             "INSERT INTO ingest_publication(singleton, token, source_db, paper_root, chunk_root) "
             "VALUES (1, ?, ?, ?, ?)",
@@ -116,7 +116,7 @@ class BatchPublication:
                     shutil.rmtree(directory)
         if "batch_reservation" in self.checkpoint:
             del self.checkpoint["batch_reservation"]
-            self._save_checkpoint()
+            self.save_checkpoint()
         if journal is not None:
             self._retire()
         else:
@@ -175,6 +175,9 @@ class BatchPublication:
                 pending.replace(target)
             maybe_fsync_dir(target)
             maybe_fsync_dir(pending)
+        sequence = segment_sequence(chunk or paper or "")
+        if sequence is not None:
+            self.checkpoint["segment_sequence"] = max(sequence, self.checkpoint.get("segment_sequence", 0))
         self.checkpoint_tar(tar, members)
         # Keep the token across cleanup. An interrupted rmdir can then be
         # retried without re-publishing or requiring both directories to exist.

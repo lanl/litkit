@@ -25,6 +25,7 @@ import numpy as np
 from litkit.db.indexing import flush_pending_marks, mark_in_index
 from litkit.db.queries import preload_paper_id_map, preload_chunk_id_map
 from litkit.segments.discovery import iter_segment_files
+from litkit.segments.writer import segment_sequence
 from litkit.index.dedup import add_with_ids_dedup
 from litkit.index.io import faiss_save, faiss_save_force
 from litkit.index.ids import make_id_selector, safe_remove_ids
@@ -62,7 +63,9 @@ def _glob_segment_files(outdir: Path, kind: str) -> list[Path]:
     Returns:
         Sorted list of segment file paths (including .ingesting files)
     """
-    return sorted(iter_segment_files(outdir, kind))
+    # Finish earlier formats first. Current producer filenames contain a
+    # fixed-width sequence within each shard that survives process restarts.
+    return sorted(iter_segment_files(outdir, kind), key=lambda p: (segment_sequence(p.name) is not None, p))
 
 
 def mark_saved_segments(conn: sqlite3.Connection, table: str, batches: list[np.ndarray]) -> None:

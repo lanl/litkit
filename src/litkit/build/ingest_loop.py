@@ -273,11 +273,16 @@ def process_tar_files(
             write_start = time.monotonic()
 
         if embed_producer:
+            # Chunk rowids increase across commits, including when a revision
+            # replaces old rows. The checkpoint also survives shard handoff.
+            sequence = max(max(cids, default=0), publication.checkpoint.get("segment_sequence", 0) + 1)
 
             def stage_segments(paper_dir, chunk_dir):
                 return (
-                    paper_seg_writer.stage(paper_dir, doc_ids=doc_ids, vecs=xp) if pids else None,
-                    chunk_seg_writer.stage(chunk_dir, paper_doc_ids=parents, ords=ords, vecs=xc),
+                    paper_seg_writer.stage(paper_dir, doc_ids=doc_ids, vecs=xp, sequence=sequence)
+                    if pids else None,
+                    chunk_seg_writer.stage(chunk_dir, paper_doc_ids=parents, ords=ords, vecs=xc,
+                                           sequence=sequence) if cids else None,
                 )
 
             publication.publish(tar, members, stage_segments)
@@ -332,6 +337,7 @@ def process_tar_files(
         replaced_chunks.clear()
 
     def process_tar(tpath: Path) -> None:
+        keep_first_revision = str(tpath) in rebuild_tars
         # Number of *persisted* members previously processed for this tar shard
         start_persisted = int(ckpt_stream.get(str(tpath), 0))
         processed_count = start_persisted  # increments after each successfully handled member
@@ -532,7 +538,7 @@ def process_tar_files(
                             ).fetchone()
                             previous_text = prior[0] if prior else None
                         reuse_embedding = (not seen_this_path and previous_text is not None
-                                           and (rebuild or previous_text == ta_ab))
+                                           and (keep_first_revision or previous_text == ta_ab))
                         cur.execute(
                             "UPDATE papers SET embedding_text=? WHERE id=?",
                             (previous_text if reuse_embedding else ta_ab, pid),
@@ -639,9 +645,20 @@ def process_tar_files(
                     paper_index = faiss_load(paper_index_path)
                     chunk_index = faiss_load(chunk_index_path)
         ckpt_stream = publication.checkpoint.setdefault("build_stream", {})
+        # A rebuild is resumed without the destructive --rebuild flag. Keep
+        # its revision policy for its unfinished archives, including later tars.
+        if rebuild and tar_paths:
+            publication.checkpoint["rebuild_tars"] = [str(path) for path in tar_paths]
+            publication.save_checkpoint()
+        rebuild_tars = publication.checkpoint.get("rebuild_tars", [])
 
         for tpath in tar_paths:
             process_tar(tpath)
+            if str(tpath) in rebuild_tars:
+                rebuild_tars.remove(str(tpath))
+                if not rebuild_tars:
+                    del publication.checkpoint["rebuild_tars"]
+                publication.save_checkpoint()
 
     # Return indices and counts (indices may have been wrapped)
     return paper_index, chunk_index, papers_added_total, chunks_added_total

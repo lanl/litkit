@@ -30,8 +30,8 @@ def read_publication(conn: sqlite3.Connection) -> PublicationRecord | None:
     return PublicationRecord(*row) if row else None
 
 
-def unpublished_shards(shards: list[Path]) -> list[Path]:
-    """Find producers that committed rows and still have files to publish."""
+def unpublished_shards(shards: list[Path], *, include_reservations: bool = False) -> list[Path]:
+    """Find committed publications and, before a merge, journals needed for staging cleanup."""
     pending = []
     for shard in shards:
         uri = shard.resolve().as_uri()
@@ -44,6 +44,6 @@ def unpublished_shards(shards: list[Path]) -> list[Path]:
             # Inspecting a hot rollback journal requires SQLite to undo uncommitted pages.
             with closing(sqlite3.connect(uri + "?mode=rw", uri=True)) as conn:
                 row = read_publication(conn)
-        if row and row.tar is not None:
+        if row and (include_reservations or row.tar is not None):
             pending.append(shard)
     return pending

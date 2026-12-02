@@ -135,6 +135,58 @@ class InjectedFailure(Exception):
     pass
 
 
+class FailOnRevisedText(FakeEmbedder):
+    def encode(self, texts, **kwargs):
+        if "Revised article title" in texts:
+            raise InjectedFailure
+        return super().encode(texts, **kwargs)
+
+
+def test_resumed_producer_consumes_paper_and_chunk_revisions_in_commit_order(tmp_path):
+    archive = tmp_path / "revisions.tar"
+    members = [(f"{i}.xml", jats(title=f"Filler {i}")) for i in range(9)]
+    for title in ("Original", "Revised article title"):
+        members.append(("repeat.xml", jats(pmcid="PMC42", title=title)))
+    write_tar(archive, members)
+    interrupted = Build(tmp_path / "interrupted", archive)
+    reference = Build(tmp_path / "uninterrupted", archive)
+    with pytest.raises(InjectedFailure):
+        interrupted.run(paper_batch=1, paper_embedder=FailOnRevisedText())
+    assert interrupted.progress() == 10
+    interrupted.run(paper_batch=1)
+    reference.run(paper_batch=1)
+    expected = FakeEmbedder().encode(["Revised article title"])[0]
+    for (ids, vectors), (other_ids, other_vectors) in zip(
+        interrupted.consume(), reference.consume(), strict=True
+    ):
+        assert len(ids) == 10
+        assert ids == other_ids
+        np.testing.assert_array_equal(vectors, other_vectors)
+        np.testing.assert_allclose(vectors[-1], expected, atol=3e-4)
+
+
+@pytest.mark.parametrize("same_tar", [True, False])
+def test_resumed_writer_keeps_the_rebuild_revision_policy(tmp_path, same_tar):
+    first = tmp_path / "a.tar"
+    first_member = ("original.xml", jats(pmcid="PMC42", title="Original"))
+    revision = ("revision.xml", jats(pmcid="PMC42", title="Revised article title"))
+    paths = [first]
+    if same_tar:
+        write_tar(first, [first_member, revision])
+    else:
+        paths.append(tmp_path / "b.tar")
+        write_tar(first, [first_member])
+        write_tar(paths[1], [revision])
+    build = Build(tmp_path / "writer", first, producer=False)
+    with pytest.raises(InjectedFailure):
+        build.run(tar_paths=paths, rebuild=True, paper_batch=1, chunk_embedder=FailOnRevisedText())
+    assert build.progress() == 1
+    paper, _, added, _ = build.run(tar_paths=paths, paper_batch=1)
+    assert added == 0
+    np.testing.assert_allclose(paper.reconstruct(1), FakeEmbedder().encode(["Original"])[0], atol=1e-7)
+    assert "rebuild_tars" not in load_checkpoint(build.checkpoint)
+
+
 @pytest.mark.parametrize("autocommit", [sqlite3.LEGACY_TRANSACTION_CONTROL, False, True])
 def test_ingest_and_merge_through_existing_pre_embedding_text_connections(tmp_path, autocommit):
     archive = tmp_path / "revisions.tar"
@@ -265,7 +317,7 @@ def test_resume_finishes_committed_publication(tmp_path, archive, monkeypatch, p
         assert len(_glob_segment_files(build.segments, "papers")) == 1
         assert len(_glob_segment_files(build.segments, "chunks")) == int(failure == "checkpoint")
         with closing(init_db(build.root / "consumer.sqlite3")) as main:
-            with pytest.raises(RuntimeError, match="committed batch awaiting publication"):
+            with pytest.raises(RuntimeError, match="unfinished batch publication or cleanup"):
                 merge_shard_databases(main)
             assert main.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
         assert build.db.is_file()
@@ -279,28 +331,37 @@ def test_resume_finishes_committed_publication(tmp_path, archive, monkeypatch, p
 
 
 def test_two_starts_of_the_same_shard_serialize_publication(tmp_path, archive, monkeypatch):
+    from litkit.db.sharding import producer_shard_lock
+
     build = Build(tmp_path / "producer", archive)
     staged = Event()
     second_attempt = Event()
+    independent_shard = Event()
     write = SegmentWriter.stage
 
     def wait_for_second_start(writer, *args, **kwargs):
         path = write(writer, *args, **kwargs)
         staged.set()
-        assert second_attempt.wait(10), "second producer did not reach the shard lock"
+        assert independent_shard.wait(10), "a queued producer blocked an independent shard"
         return path
 
     class SecondLock(FileLock):
         def __enter__(self):
-            if self.path.name == "producer_0.lock":
+            if self.path.name == "producer_0.queue":
                 second_attempt.set()
             return super().__enter__()
 
+    def start_independent_shard():
+        with producer_shard_lock(build.root, 1):
+            independent_shard.set()
+
     monkeypatch.setattr(SegmentWriter, "stage", wait_for_second_start)
-    with ThreadPoolExecutor(max_workers=2) as workers:
+    with ThreadPoolExecutor(max_workers=3) as workers:
         first = workers.submit(build.run)
         assert staged.wait(10), "first producer did not stage its batch"
         second = workers.submit(build.run, FileLock=SecondLock)
+        assert second_attempt.wait(10), "duplicate producer did not reach its shard queue"
+        workers.submit(start_independent_shard).result(timeout=10)
         assert first.result(timeout=15)[2:] == (3, 6)
         assert second.result(timeout=15)[2:] == (0, 0)
     assert [len(ids) for ids, _ in build.consume()] == [3, 6]

@@ -631,6 +631,15 @@ runpy.run_path(runner, run_name="__main__")
     assert load_checkpoint(checkpoint, 0) == {}
     assert not (seg_dir / "producer_0.done").exists()
 
+    if interruption == "before-commit":
+        from contextlib import closing
+        from litkit.db import merge_shard_databases
+
+        with closing(_db(ws)) as main:
+            with pytest.raises(RuntimeError, match="unfinished batch publication or cleanup"):
+                merge_shard_databases(main)
+        assert (ws / "sqlite" / "litkit_shard_00.sqlite3").is_file()
+
     if interruption == "before-publish":
         blocked = litkit(
             ws,
@@ -654,7 +663,7 @@ runpy.run_path(runner, run_name="__main__")
             ws, "--build-only", "--consume-only", "--faiss-writer", "--num-shards", "2"
         )
         assert consume.returncode != 0
-        assert "committed batch awaiting publication" in consume.stderr
+        assert "unfinished batch publication or cleanup" in consume.stderr
         for marker in markers:
             marker.unlink()
 
@@ -719,8 +728,8 @@ root = Path(root)
 sys.argv = [runner, *sys.argv[4:]]
 if role == "consumer":
     inspect = sharding.unpublished_shards
-    def pause_after_check(shards):
-        result = inspect(shards)
+    def pause_after_check(shards, **options):
+        result = inspect(shards, **options)
         (root / "checked").touch()
         deadline = time.monotonic() + 20
         while not (root / "contending").exists():

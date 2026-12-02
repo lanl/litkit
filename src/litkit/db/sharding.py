@@ -91,7 +91,8 @@ def merge_shard_databases(
 @contextmanager
 def producer_shard_lock(sqlite_dir, shard_id, lock_factory=FileLock):
     """Register the shard under the admission lock before opening its database."""
-    with ExitStack() as owner:
+    # A duplicate producer waits outside admission so other shards can start.
+    with lock_factory(sqlite_dir / f"producer_{shard_id}.queue"), ExitStack() as owner:
         with lock_factory(sqlite_dir / "producer-admission.lock"):
             owner.enter_context(lock_factory(sqlite_dir / f"producer_{shard_id}.lock"))
         yield
@@ -114,11 +115,11 @@ def merged_shard_databases(
             with lock_factory(path):
                 pass
         shards = list_shard_dbs(sqlite_dir)
-        pending = unpublished_shards(shards)
+        pending = unpublished_shards(shards, include_reservations=True)
         if pending:
             names = ", ".join(shard.name for shard in pending)
             raise RuntimeError(
-                f"Cannot merge: {names} has a committed batch awaiting publication. "
+                f"Cannot merge: {names} has unfinished batch publication or cleanup. "
                 "Resume the interrupted producer in its original workspace and segment directory."
             )
         yield _merge_locked_shards(main_conn, shards, delete_after_merge)

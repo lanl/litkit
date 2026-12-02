@@ -11,6 +11,7 @@ then atomically renamed to .npz on finalize(). This ensures:
 from __future__ import annotations
 
 import os
+import re
 import sys
 import uuid
 from dataclasses import dataclass
@@ -56,6 +57,12 @@ def finalized_name(pending: Path) -> str:
     if not pending.name.endswith(suffix):
         raise ValueError(f"Invalid pending segment name: {pending.name}")
     return pending.name.removesuffix(suffix) + SEGMENT_EXTENSION
+
+
+def segment_sequence(name: str) -> int | None:
+    """Read the durable producer batch order, when present in the segment name."""
+    match = re.match(r"^(?:paper|chunk)_seg_-?\d+_b(\d+)_", name)
+    return int(match[1]) if match else None
 
 
 def _finalize_paths(paths: list[Path]) -> int:
@@ -244,12 +251,15 @@ class SegmentWriter:
         
         return path
 
-    def stage(self, directory: Path, *, doc_ids: list[str], vecs: np.ndarray) -> Path:
+    def stage(
+        self, directory: Path, *, doc_ids: list[str], vecs: np.ndarray, sequence: int | None = None,
+    ) -> Path:
         """Write a complete batch to a pending file owned by the caller."""
         if len(doc_ids) != len(vecs):
             raise ValueError("Segment identifiers and vectors must have the same length")
         prefix = PAPER_SEGMENT_PREFIX if self.kind == "papers" else self.kind
-        seg_id = f"{self.shard_id}_{self._segment_counter}_{uuid.uuid4().hex}"
+        order = self._segment_counter if sequence is None else f"b{sequence:020d}"
+        seg_id = f"{self.shard_id}_{order}_{uuid.uuid4().hex}"
         path = directory / f"{prefix}_{seg_id}{PENDING_SUFFIX}{SEGMENT_EXTENSION}"
         _write_segment(
             path,
@@ -434,12 +444,16 @@ class ChunkSegmentWriter:
         
         return path
 
-    def stage(self, directory: Path, *, paper_doc_ids: list[str], ords: list[int], vecs: np.ndarray) -> Path:
+    def stage(
+        self, directory: Path, *, paper_doc_ids: list[str], ords: list[int], vecs: np.ndarray,
+        sequence: int | None = None,
+    ) -> Path:
         """Write a complete batch to a pending file owned by the caller."""
         if len(paper_doc_ids) != len(vecs) or len(ords) != len(vecs):
             raise ValueError("Segment identifiers and vectors must have the same length")
         prefix = CHUNK_SEGMENT_PREFIX
-        seg_id = f"{self.shard_id}_{self._segment_counter}_{uuid.uuid4().hex}"
+        order = self._segment_counter if sequence is None else f"b{sequence:020d}"
+        seg_id = f"{self.shard_id}_{order}_{uuid.uuid4().hex}"
         path = directory / f"{prefix}_{seg_id}{PENDING_SUFFIX}{SEGMENT_EXTENSION}"
         _write_segment(
             path,
