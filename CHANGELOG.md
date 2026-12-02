@@ -28,6 +28,7 @@ internal versions are summarized under 0.3.33.
 - The batch scripts and the cluster guide remove the writer guard litkit creates, `workspace/sqlite/faiss_writer.guard`, instead of `workspace/.writer_guard`. (#15)
 - Removing vectors from a FAISS index before re-adding them (`--update`, backfill, segment ingestion) takes time proportional to the index size instead of index size times IDs removed. Removing 20,000 IDs from 1M vectors took 10.3 s and now takes 0.03 s. (#14)
 - Workspaces created before 0.3.34 open again. Every build and update failed on them with `no such column: doc_id`. The upgrade sets each existing paper's `doc_id` to the archive member it was first read from, as a build does, so multi-node builds can find those papers. (#10)
+- On macOS, importing litkit sets `KMP_DUPLICATE_LIB_OK=TRUE`, `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1` unless they're already set, and warns when the environment gives torch or faiss more than one thread. torch and faiss-cpu each bundle libomp, and with both loaded a process aborted (`OMP: Error #15`), segfaulted or hung unless scikit-learn had happened to set `KMP_DUPLICATE_LIB_OK`. Child processes inherit the setting, and so does numpy's OpenBLAS when litkit is imported before numpy. (#16)
 
 ## [0.3.36] - 2026-11-30
 

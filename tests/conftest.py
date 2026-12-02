@@ -13,18 +13,16 @@ import sys
 import tarfile
 import tempfile
 
-# macOS: torch, faiss-cpu and scikit-learn each ship libomp, and a process that
-# initializes two of them aborts (#16). litkit survives only because importing
-# sentence-transformers sets KMP_DUPLICATE_LIB_OK as a side effect. With two
-# runtimes loaded, torch then segfaults in multi-threaded CPU kernels unless
-# OpenMP runs one thread, which is what litkit's __main__ and cli.py set.
-# The slow tier runs torch after FAISS in one process, so it needs both, set
-# before faiss or torch is imported.
-# Forced, not defaulted: OMP_NUM_THREADS=8 in the user's shell segfaults the slow tier.
+# macOS: torch, faiss-cpu and scikit-learn each ship libomp. A process that
+# initializes two of them aborts unless KMP_DUPLICATE_LIB_OK is set, and then
+# a process that runs torch and FAISS segfaults or hangs unless both run one thread
+# (#16). Importing litkit sets these as defaults. The slow tier runs torch and FAISS
+# in one process, so they're forced here, before faiss or torch is imported:
+# OMP_NUM_THREADS=8 or MKL_NUM_THREADS=8 in the user's shell would segfault it.
 if sys.platform == "darwin":
     os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
     os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["FAISS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
 
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
