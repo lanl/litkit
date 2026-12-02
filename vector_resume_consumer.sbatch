@@ -62,18 +62,16 @@ SEG_DIR="${LITKIT_WORKSPACE}/emb_segments"
 # Debug mode for parallelism verification (set to 0 for quiet production runs)
 export LITKIT_DEBUG="${LITKIT_DEBUG:-1}"
 
-# Count remaining segment files
+# Include committed transfers that the consumer can finish publishing under lock.
 discovery="${LITKIT_REPO}/src/litkit/segments/discovery.py"
-n_segs=$(python3 "$discovery" count "$SEG_DIR")
-echo "[resume] Found $n_segs segment files to ingest"
+n_shards=$(python3 "$discovery" resume "$SEG_DIR")
 
-if [[ "$n_segs" -eq 0 ]]; then
-    echo "[resume] No segment files found. Nothing to do."
+if [[ "$n_shards" -eq 0 ]]; then
+    echo "[resume] No shard databases, committed transfers or finalized segments to consume."
     echo "[resume] Run ./validate_build.sh to check status."
     exit 0
 fi
 
-n_shards=$(python3 "$discovery" shards "$SEG_DIR")
 echo "[resume] Resuming $n_shards producer shard(s)"
 
 ### ----- CLEAN STALE WRITER GUARD (SLURM RESTART SAFE) ------------------------
@@ -87,7 +85,6 @@ rm -f "${LITKIT_WORKSPACE}/.writer_guard" 2>/dev/null || true
 
 echo ""
 echo "=== Resume Consumer Starting ==="
-echo "Segments to ingest: $n_segs"
 echo "Shards: $n_shards"
 echo "Workspace: $LITKIT_WORKSPACE"
 echo "================================"

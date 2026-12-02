@@ -71,7 +71,10 @@ if [[ ! -d "$EMB_DIR" ]]; then
 else
     discovery="$(dirname "${BASH_SOURCE[0]}")/src/litkit/segments/discovery.py"
     SEGMENT_COUNT=$(python3 "$discovery" count "$EMB_DIR")
-    if [[ "$SEGMENT_COUNT" -eq 0 ]]; then
+    if [[ "$SEGMENT_COUNT" -eq 0 && "$(python3 "$discovery" resume "$EMB_DIR")" -ne 0 ]]; then
+        echo "  ❌ Shard databases or committed transfers are awaiting consumption"
+        ERRORS=$((ERRORS + 1))
+    elif [[ "$SEGMENT_COUNT" -eq 0 ]]; then
         echo "  ✅ No segments awaiting consumption"
     else
         echo "  ❌ Found $SEGMENT_COUNT unconsumed segment files"

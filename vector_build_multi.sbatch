@@ -265,6 +265,7 @@ run_producer() {
                 --set-env="LD_LIBRARY_PATH=${CUDA_LIBA}:${CUDA_LIBB}"
                 --set-env="PATH=/root/.local/share/uv/tools/litkit/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
                 --set-env="LITKIT_WORKSPACE=${CONTAINER_WS}"
+                --set-env="LITKIT_MERGED_DB=${CONTAINER_NFS_WS}/sqlite/litkit.sqlite3"
                 --set-env="HF_HOME=/app/hf_cache"
                 --set-env="TRANSFORMERS_USE_SAFE_TENSORS=1"
                 --set-env="LITKIT_SQLITE_BUSY_TIMEOUT_MS=${LITKIT_SQLITE_BUSY_TIMEOUT_MS}"

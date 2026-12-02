@@ -117,7 +117,7 @@ class FileLock:
     """
     
     def __init__(self, path: Path, *, db_lock_path: Path | None = None,
-                 faiss_lock_path: Path | None = None):
+                 faiss_lock_path: Path | None = None, blocking: bool = True):
         """Initialize a file lock.
         
         Args:
@@ -129,6 +129,7 @@ class FileLock:
         """
         self.path = Path(path)
         self._fd = None
+        self.blocking = blocking
         self._faiss_depth_bumped = False
         self._db_depth_bumped = False
         # Store reference paths for depth tracking
@@ -153,20 +154,24 @@ class FileLock:
                     try:
                         msvcrt.locking(self._fd.fileno(), msvcrt.LK_NBLCK, 1)
                         break
-                    except PermissionError:
+                    except PermissionError as error:
+                        if not self.blocking:
+                            raise BlockingIOError(errno.EAGAIN, "File lock is held", str(self.path)) from error
                         time.sleep(0.05)
             except BaseException:
                 self._fd.close()
                 raise
         elif FLOCK_AVAILABLE and fcntl is not None:
             try:
-                fcntl.flock(self._fd.fileno(), fcntl.LOCK_EX)
+                operation = fcntl.LOCK_EX if self.blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+                fcntl.flock(self._fd.fileno(), operation)
             except OSError as e:
                 # Treat ENOTSUP/EOPNOTSUPP as "best-effort" (no advisory
                 # locking), but continue as if acquired.
                 enotsup = getattr(errno, "ENOTSUP", 95)
                 eopnotsupp = getattr(errno, "EOPNOTSUPP", 95)
                 if e.errno not in (enotsup, eopnotsupp):
+                    self._fd.close()
                     raise
                 if not _DEGRADED_MODE_WARNED:
                     _eprint(

@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Iterator, Sequence
@@ -57,7 +58,6 @@ from litkit.build.helpers import (
 )
 
 if TYPE_CHECKING:
-    import sqlite3
     from litkit.embeddings.base import Embedder
     from litkit.segments import SegmentWriter, ChunkSegmentWriter
 
@@ -463,9 +463,13 @@ def process_tar_files(
                 _render()
 
                 # Fast path 1: already processed (vast majority in --update mode)
-                if not rebuilding_tar and db_already_processed(cur, str(f), st):
-                    processed_count += 1
-                    continue
+                if not rebuilding_tar:
+                    known = db_already_processed(cur, f, st)
+                    if not known and merged is not None and db_already_processed(merged, f, st):
+                        known = not cur.execute("SELECT 1 FROM files WHERE path=?", (f,)).fetchone()
+                    if known:
+                        processed_count += 1
+                        continue
 
                 # Fast path 2: unparsable XML (meta is None)
                 if meta is None:
@@ -520,8 +524,18 @@ def process_tar_files(
                                 (canon_doc_id, pid)
                             )
                     else:
-                        # New paper: use current path as canonical doc_id
-                        canon_doc_id = str(f)
+                        # A previous consume may have removed the shard that
+                        # assigned this paper its canonical document ID.
+                        canonical = None
+                        if merged is not None and pmcid:
+                            canonical = merged.execute(
+                                "SELECT doc_id FROM papers WHERE pmcid=?", (pmcid,)
+                            ).fetchone()
+                        if merged is not None and not canonical and pmid:
+                            canonical = merged.execute(
+                                "SELECT doc_id FROM papers WHERE pmid=?", (pmid,)
+                            ).fetchone()
+                        canon_doc_id = canonical[0] if canonical and canonical[0] else f
                         cur.execute(
                             "INSERT INTO papers(doc_id, pmid, pmcid, title, abstract, source_path) VALUES (?,?,?,?,?,?)",
                             (canon_doc_id, pmid, pmcid, meta["title"], meta["abstract"], meta.get("source_path")),
@@ -650,7 +664,8 @@ def process_tar_files(
         producer_shard_lock(sqlite_dir, ckpt_shard_id, FileLock, database_open=True)
         if embed_producer and not _producer_locked else nullcontext()
     )
-    with owner_lock:
+    with owner_lock, ExitStack() as readers:
+        merged = None
         ensure_paper_embedding_column(conn)
         publication = BatchPublication(
             conn,
@@ -661,10 +676,26 @@ def process_tar_files(
             chunk_seg_writer.outdir if embed_producer else chunk_index_path.parent,
         )
         if embed_producer:
+            main_path = Path(os.environ.get("LITKIT_MERGED_DB", sqlite_dir / "litkit.sqlite3"))
+            main_db = None
+            shard_path = conn.execute("PRAGMA database_list").fetchone()[2]
+            if main_path.is_file() and str(main_path.resolve()) != shard_path:
+                main_uri = main_path.resolve().as_uri() + "?mode=ro"
+                main_db = readers.enter_context(closing(sqlite3.connect(main_uri, uri=True)))
+                if main_db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
+                    merged = main_db.cursor()
             verify_legacy_shard(
                 conn, paper_seg_writer.shard_id,
-                paper_seg_writer.outdir, chunk_seg_writer.outdir,
+                paper_seg_writer.outdir, chunk_seg_writer.outdir, merged_db=main_db,
             )
+            # A legacy checkpoint can arrive without all of its shard rows.
+            # After a merge the checkpoint can also outlive its database.
+            # In both cases verify file records as the archives are replayed.
+            if publication.checkpoint.get("build_stream") and not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingest_publication'"
+            ).fetchone():
+                publication.checkpoint.pop("build_stream")
+                publication.save_checkpoint()
         if embed_producer or faiss_writer:
             with FileLock(faiss_lock) if faiss_writer else nullcontext():
                 if publication.recover() and faiss_writer:

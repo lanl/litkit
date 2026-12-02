@@ -24,6 +24,35 @@ from litkit.segments import ChunkSegmentWriter, SegmentWriter, load_checkpoint
 from litkit.segments.ingest import _glob_segment_files, ingest_chunk_segments, ingest_paper_segments
 
 
+@pytest.mark.parametrize("old_marker", [False, True])
+def test_consumer_timeout_while_producer_holds_handoff(tmp_path, old_marker):
+    from litkit.build.consume import run_consume_only_mode
+    from litkit.db.sharding import producer_shard_lock
+
+    segments = tmp_path / "emb_segments"
+    segments.mkdir()
+    if old_marker:
+        (segments / "producer_0.done").touch()
+    index_path = tmp_path / "empty.faiss"
+    faiss.write_index(flat_ip_index(32), str(index_path))
+    db_path = tmp_path / "litkit.sqlite3"
+
+    def consume():
+        with closing(init_db(db_path)) as db:
+            return run_consume_only_mode(
+                db, seg_dir=segments, num_shards=1, paper_index_path=index_path, chunk_index_path=index_path,
+                faiss_lock_path=segments / "faiss.lock", db_lock_path=segments / "db.lock",
+                FileLock=FileLock, timeout=0.1, poll_interval=8,
+            )
+
+    with ThreadPoolExecutor() as workers, producer_shard_lock(tmp_path, 0):
+        stage = tmp_path / ".litkit-handoff-0"
+        stage.mkdir()
+        # On a regression the assertion releases the producer before joining the thread.
+        assert workers.submit(consume).result(timeout=3) is False
+        assert stage.is_dir()
+
+
 @pytest.fixture
 def archive(tmp_path):
     tar = tmp_path / "articles.tar"

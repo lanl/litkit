@@ -38,13 +38,15 @@ def iter_segment_files(seg_dir, kind):
                     yield path
 
 
-def _shard_count(directory, segments):
-    meta = directory / "build_meta.json"
-    if meta.exists():
+def _shard_count(directory, segments, transfers=(), ids=()):
+    roots = chain((directory / path.name for path in transfers), [directory])
+    for root in roots:
         try:
-            count = json.loads(meta.read_text())["num_shards"]
+            count = json.loads((root / "build_meta.json").read_text())["num_shards"]
             if type(count) is int and count > 0:
                 return count
+        except FileNotFoundError:
+            continue  # A committed transfer may have just moved its metadata to the public directory.
         except (ValueError, KeyError, TypeError):
             pass
         print(
@@ -53,7 +55,7 @@ def _shard_count(directory, segments):
         )
     # Older builds may lack metadata. Completed producers include shards that
     # emitted no segments or whose last segment has already been consumed.
-    ids = []
+    ids = list(ids)
     for marker in directory.glob("producer_*.done"):
         match = re.fullmatch(r"producer_(\d+)\.done", marker.name)
         if match:
@@ -67,9 +69,30 @@ def _shard_count(directory, segments):
     return max(ids) + 1 if ids else 2  # historic resume-script default
 
 
+def resume_shard_count(directory):
+    """Return zero when caught up, otherwise the shard count needed by the consumer."""
+    sqlite_dir = directory.parent / "sqlite"
+    transfers = []
+    ids = []
+    for ready in sqlite_dir.glob(".litkit-handoff-*/READY"):
+        suffix = ready.parent.name.rsplit("-", 1)[-1]
+        if suffix.isdecimal() and ready.is_file():
+            transfers.append(ready.parent)
+            ids.append(int(suffix))
+    for db in sqlite_dir.glob("litkit_shard_*.sqlite3"):
+        suffix = db.stem.rsplit("_", 1)[-1]
+        if suffix.isdecimal():
+            ids.append(int(suffix))
+    segments = chain(iter_segment_files(directory, "papers"), iter_segment_files(directory, "chunks"))
+    first = next(segments, None)
+    if first is None and not ids:
+        return 0
+    return _shard_count(directory, chain([first], segments) if first else (), transfers, ids)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("count", "sample", "shards"))
+    parser.add_argument("operation", choices=("count", "sample", "shards", "resume"))
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     files = chain(
@@ -80,6 +103,8 @@ def main():
     elif args.operation == "sample":
         for path in islice(files, 5):
             print(path)
+    elif args.operation == "resume":
+        print(resume_shard_count(args.directory))
     else:
         print(_shard_count(args.directory, files))
 

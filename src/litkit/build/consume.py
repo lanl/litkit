@@ -10,12 +10,16 @@ This module handles the consumer role in producer/consumer multi-node builds:
 
 from __future__ import annotations
 
+import time
+from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from sqlite3 import Connection
 from typing import TYPE_CHECKING, Callable
 
 from litkit.db import flush_pending_marks
-from litkit.db.sharding import merged_shard_databases, recover_staged_shards
+from litkit.concurrent.locking import FileLock as ProducerFileLock
+from litkit.db.sharding import drained_producers, merge_drained_shards
 from litkit.index import faiss_load, faiss_save_force
 from litkit.segments import (
     ConsumerCoordinator,
@@ -74,11 +78,6 @@ def run_consume_only_mode(
     cb = progress_callback or default_progress
     sqlite_dir = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
 
-    def poll_progress(complete: int, total: int) -> None:
-        if complete < total:
-            recover_staged_shards(sqlite_dir, FileLock)
-        cb(complete, total)
-    
     eprint("[consumer] Starting consume-only mode")
     
     # Load existing indices
@@ -90,21 +89,33 @@ def run_consume_only_mode(
     
     eprint("[consumer] Waiting for producers to complete...")
     
-    recover_staged_shards(sqlite_dir, FileLock)
-    completed = consumer_coordinator.wait_for_completion(
-        poll_interval=poll_interval,
-        timeout=timeout,
-        progress_callback=poll_progress,
-    )
-    
-    if not completed:
-        eprint("[consumer] TIMEOUT waiting for producers; aborting consume-only run.")
-        return False
-    
-    eprint("[consumer] All producers have completed")
-    
-    eprint("[consumer] Merging shard databases...")
-    with merged_shard_databases(conn, lock_factory=FileLock, segment_dir=seg_dir) as merge_stats:
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with ExitStack() as owners:
+        while True:
+            try:
+                owners.enter_context(drained_producers(sqlite_dir, partial(ProducerFileLock, blocking=False)))
+            except BlockingIOError:
+                # A live producer may still be copying its shard or replacing an old marker.
+                complete = len(consumer_coordinator.completed_shards())
+            else:
+                complete = len(consumer_coordinator.completed_shards())
+                if complete == num_shards:
+                    cb(complete, num_shards)
+                    break
+                owners.close()
+
+            cb(complete, num_shards)
+            delay = poll_interval
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    eprint("[consumer] TIMEOUT waiting for producers; aborting consume-only run.")
+                    return False
+                delay = min(delay, remaining)
+            time.sleep(delay)
+
+        eprint("[consumer] All producers have completed. Merging shard databases...")
+        merge_stats = merge_drained_shards(conn, sqlite_dir, True, seg_dir)
         if merge_stats["shards"] > 0:
             eprint(
                 f"[consumer] Merged {merge_stats['shards']} shard DB(s): "

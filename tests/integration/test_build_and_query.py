@@ -5,6 +5,7 @@ handlers and creates a writer guard), with fake embedders patched in by
 run_litkit_fake.py, so no model, GPU or network is needed.
 """
 
+import json
 import os
 import sqlite3
 import subprocess
@@ -601,9 +602,10 @@ def test_writer_consume_segments_reports_partial_pass_and_retries_in_order(isola
     np.testing.assert_array_equal(faiss_load(path).reconstruct(pid), vectors[2])
 
 
-@pytest.mark.parametrize("interruption", ["copy", "publish"])
+@pytest.mark.parametrize("interruption", ["copy", "ready", "publish"])
 def test_local_shard_transfer_survives_interruption(isolated_env, corpus_dir, monkeypatch, interruption):
     from litkit.db import handoff
+    from litkit.segments import discovery
 
     shared = isolated_env
     local = shared.parent / "node-local"
@@ -622,7 +624,10 @@ def test_local_shard_transfer_survives_interruption(isolated_env, corpus_dir, mo
             return copy(path, dest)
 
         def fail_publish(path, dest):
-            if path.suffix == ".done":
+            if interruption == "ready" and dest.name == "READY":
+                rename(path, dest)
+                raise OSError("transfer interrupted")
+            if interruption == "publish" and path.suffix == ".done":
                 raise OSError("transfer interrupted")
             return rename(path, dest)
 
@@ -634,6 +639,12 @@ def test_local_shard_transfer_survives_interruption(isolated_env, corpus_dir, mo
             handoff.copy_handoff(local, shared, 0)
 
     assert not (shared / "emb_segments" / "producer_0.done").exists()
+    if interruption == "ready":
+        assert not list((shared / "emb_segments").glob("*.npz"))
+        result = subprocess.check_output(
+            [sys.executable, "-I", discovery.__file__, "resume", str(shared / "emb_segments")], text=True
+        )
+        assert result.strip() == "1"
     if interruption == "copy":
         assert not (shared / "sqlite" / "litkit_shard_00.sqlite3").exists()
         assert not list((shared / "emb_segments").glob("*.npz"))
@@ -656,8 +667,47 @@ def test_local_shard_transfer_survives_interruption(isolated_env, corpus_dir, mo
         (fresh / "sqlite").mkdir(parents=True)
         (fresh / "emb_segments").mkdir()
         assert handoff.prepare_local_shard(fresh, shared, 0)
+        monkeypatch.setenv("LITKIT_MERGED_DB", str(shared / "sqlite" / "litkit.sqlite3"))
         _ok(litkit(fresh, *produce))
         assert not list((fresh / "emb_segments").glob("*.npz"))
+
+
+@pytest.mark.parametrize("node_local", [False, True])
+def test_detached_checkpoint_and_incremental_alias(isolated_env, tmp_path, monkeypatch, node_local):
+    from litkit.db import handoff
+
+    shared = isolated_env
+    tars = tmp_path / "archives"
+    tars.mkdir()
+    original = tars / "a.tar"
+    write_tar(original, {"original.xml": jats(title="Original", pmcid="PMC42", paragraphs=[])})
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(shared, "--init-indices-only", "--faiss-writer", *FLAT))
+    # Older rsync jobs could install this checkpoint before installing the shard.
+    checkpoint = shared / "sqlite" / "build_checkpoint_shard_00.json"
+    checkpoint.write_text(json.dumps({"build_stream": {str(original): 1}}))
+    monkeypatch.setenv("LITKIT_MERGED_DB", str(shared / "sqlite" / "litkit.sqlite3"))
+
+    for run in range(2):
+        if run:
+            write_tar(tars / "b.tar", {"alias.xml": jats(title="Revision", pmcid="PMC42", paragraphs=["New body."])})
+        workspace = tmp_path / f"job-{run}" if node_local else shared
+        if node_local:
+            (workspace / "sqlite").mkdir(parents=True)
+            (workspace / "emb_segments").mkdir()
+            assert handoff.prepare_local_shard(workspace, shared, 0)
+        _ok(litkit(workspace, "--build-only", "--embed-producer", "--tar-dir", str(tars)))
+        if node_local:
+            handoff.copy_handoff(workspace, shared, 0)
+        _ok(litkit(shared, "--consume-only", "--faiss-writer"))
+        with _db(shared) as db:
+            assert db.execute("SELECT doc_id FROM papers WHERE in_index=1").fetchall() == [
+                (f"tar://{original}!/original.xml",)
+            ]
+            assert db.execute("SELECT count(*) FROM files").fetchone() == (run + 1,)
+            assert db.execute("SELECT count(*) FROM chunks WHERE in_index=1").fetchone() == (run + 1,)
+        assert _ntotal(shared, "chunks.faiss") == run + 1
+        assert not list((shared / "emb_segments").glob("*.unresolved.*"))
 
 
 @pytest.mark.parametrize("interruption", ["before-commit", "before-publish", "after-commit"])
