@@ -198,7 +198,9 @@ def merge_drained_shards(main_conn, sqlite_dir, delete_after_merge, segment_dir)
             saved = receipts.get(shard_id)
             if saved and current and saved.get("producer_revision") != current.get("producer_revision"):
                 raise RuntimeError("The checkpoint and merged shard database describe different batches.")
-            verify_output_markers(saved or current, *outputs)
+            verify_output_markers(
+                saved or current, *outputs, consumed=partial(consumed_output, saved or current, saved, main_conn)
+            )
     return _merge_locked_shards(main_conn, shards, delete_after_merge, to_record)
 
 

@@ -436,8 +436,9 @@ def _revise(tar_dir, name="c.tar"):
     return fields["pmcid"]
 
 
-def _vectors_match_text(ws):
-    """Every stored vector is the fake embedding of its row's current text."""
+def _vectors_match_text(ws, *, duplicates=False):
+    """Every stored vector is the fake embedding of its row's current text. With
+    duplicates, an ID stored more than once needs only one current vector (#7)."""
     import sqlite3
 
     import numpy as np
@@ -457,11 +458,11 @@ def _vectors_match_text(ws):
             known = [n for n, i in enumerate(ids) if texts[int(i)] is not None]
             expected = embedder.encode([texts[int(ids[n])] for n in known]).astype("float32")
             faiss.normalize_L2(expected)
-            bad[table] = sorted(
-                int(ids[n])
-                for n, b in zip(known, expected, strict=True)
-                if not np.allclose(stored[n], b, atol=1e-3)
-            )
+            matches = {}
+            for n, b in zip(known, expected, strict=True):
+                matches.setdefault(int(ids[n]), []).append(np.allclose(stored[n], b, atol=1e-3))
+            test = any if duplicates else all
+            bad[table] = sorted(i for i, found in matches.items() if not test(found))
     return bad
 
 
@@ -585,27 +586,184 @@ def test_consumer_rebuilds_the_hnsw_paper_index_once_for_revisions_in_many_segme
     assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == len(CORPUS)
 
 
+STOP_BEFORE_RECONCILE = """
+import os, runpy, sys
+import litkit.cli as cli
+
+def stop(*args, **kwargs):
+    print("stopped before the final save", file=sys.stderr, flush=True)
+    os._exit(1)
+
+cli.reconcile_sqlite_flags_with_faiss = stop
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
 @pytest.mark.parametrize("papers_index", ["flat", "hnsw"])
-def test_writer_forces_a_save_for_revisions_only_where_it_removed_vectors(
+def test_writer_killed_before_its_throttled_save_keeps_a_revision_vector(
     isolated_env, tmp_path, papers_index
 ):
-    """A revision forces the writer to save the index in its batch, past the 120 s save
-    throttle, so the removal of the old vector reaches disk with the new rows. An HNSW
-    index removes nothing (#7), so the forced write of the whole graph bought nothing.
-    Control for flat."""
+    """A writer batch that revises a paper commits its rows with the save that holds the
+    new vector, past the save throttle. Killed before the next throttled save (a time
+    limit, an out-of-memory kill), the restart otherwise finds the row marked indexed
+    beside only the old vector, which nothing replaces."""
     ws = isolated_env
     tar_dir = tmp_path / "incoming"
     tar_dir.mkdir()
-    write_tar(tar_dir / "a.tar", {f"{k}/{v['pmcid']}.nxml": jats(**v) for k, v in CORPUS.items()})
+    items = list(CORPUS.items())
+    write_tar(tar_dir / "a.tar", {f"{k}/{v['pmcid']}.nxml": jats(**v) for k, v in items[:2]})
     indexes = ["--chunks-index", "flat", "--papers-index", papers_index]
-    build = ["--faiss-writer", "--tar-dir", str(tar_dir), "--paper-batch", "1", *indexes]
+    build = [
+        "--faiss-writer",
+        "--tar-dir",
+        str(tar_dir),
+        "--paper-batch",
+        "1",
+        "--chunk-batch",
+        "1",
+        *indexes,
+    ]
     _ok(litkit(ws, "--rebuild", *build))
-    for n, (key, fields) in enumerate(CORPUS.items()):
-        revised = dict(fields, title=fields["title"] + " revised")
-        write_tar(tar_dir / f"r{n}.tar", {f"{key}/{fields['pmcid']}.v2.nxml": jats(**revised)})
-    target = "litkit.build.ingest_loop.faiss_save_force"
-    forced = _counting(ws, target, "--update", *build)
-    assert forced == (0 if papers_index == "hnsw" else len(CORPUS))
+    key, fields = items[2]
+    write_tar(
+        tar_dir / "b.tar", {f"{key}/{fields['pmcid']}.nxml": jats(**fields)}
+    )  # takes the first save
+    key, fields = items[0]
+    revised = dict(fields, title=fields["title"] + " revised")
+    write_tar(tar_dir / "r.tar", {f"{key}/{fields['pmcid']}.v2.nxml": jats(**revised)})
+    env = dict(os.environ, LITKIT_WORKSPACE=str(ws), FAKE_EMBED_DIM=FAKE_DIM)
+    stopped = subprocess.run(
+        [sys.executable, "-c", STOP_BEFORE_RECONCILE, str(RUNNER), "--update", *build],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert "stopped before the final save" in stopped.stderr, stopped.stderr[-2000:]
+    (ws / "sqlite" / "faiss_writer.guard").unlink(missing_ok=True)
+    _ok(litkit(ws, "--faiss-writer", "--reconcile-only", *indexes))
+    # HNSW also keeps the old vector beside the new one (#7).
+    assert _vectors_match_text(ws, duplicates=papers_index == "hnsw") == {
+        "papers": [],
+        "chunks": [],
+    }
+
+
+def _encoded(ws, *args):
+    """Run the CLI and count the texts the fake embedders encode."""
+    counting = """
+import runpy, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[1]))
+import conftest
+encode = conftest.FakeEmbedder.encode
+
+def counted(self, texts, *args, **kwargs):
+    print("ENCODED", len(texts), file=sys.stderr, flush=True)
+    return encode(self, texts, *args, **kwargs)
+
+conftest.FakeEmbedder.encode = counted
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    env = dict(os.environ, LITKIT_WORKSPACE=str(ws), FAKE_EMBED_DIM=FAKE_DIM)
+    proc = _ok(
+        subprocess.run(
+            [sys.executable, "-c", counting, str(RUNNER), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    )
+    return sum(
+        int(line.split()[1]) for line in proc.stderr.splitlines() if line.startswith("ENCODED")
+    )
+
+
+@pytest.mark.parametrize("papers_index", ["flat", "hnsw"])
+def test_writer_consuming_segments_keeps_its_own_unsaved_vectors(
+    isolated_env, tmp_path, papers_index
+):
+    """A writer's new rows stay at in_index=0 until a throttled save covers their vectors.
+    Ingesting segments in the same run must not mistake them for stale vectors, drop
+    them and embed the papers again. Each new paper is embedded once with its 2 passages.
+    The workspace has had a merge that revised its first paper, as any workspace that
+    consumed segments may have."""
+    import sqlite3
+
+    ws = isolated_env
+    tar_dir = tmp_path / "incoming"
+    tar_dir.mkdir()
+    items = list(CORPUS.items())
+    key, fields = items[0]
+    write_tar(tar_dir / "a.tar", {f"{key}/{fields['pmcid']}.nxml": jats(**fields)})
+    indexes = ["--chunks-index", "flat", "--papers-index", papers_index]
+    build = [
+        "--faiss-writer",
+        "--tar-dir",
+        str(tar_dir),
+        "--paper-batch",
+        "1",
+        "--chunk-batch",
+        "1",
+        *indexes,
+    ]
+    _ok(litkit(ws, "--rebuild", *build))
+    with sqlite3.connect(ws / "sqlite" / "litkit.sqlite3") as db:
+        db.execute("CREATE TABLE merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
+        db.execute("INSERT INTO merged_paper_revisions SELECT id FROM papers")
+    db.close()
+    for n, (key, fields) in enumerate(items[1:]):
+        write_tar(tar_dir / f"b{n}.tar", {f"{key}/{fields['pmcid']}.nxml": jats(**fields)})
+    seg_dir = ws / "emb_segments"
+    seg_dir.mkdir(exist_ok=True)
+    consume = ["--consume-segments", "--embed-outdir", str(seg_dir)]
+    assert _encoded(ws, "--update", *build, *consume) == 3 * (len(CORPUS) - 1)
+    assert _vectors_match_text(ws) == {"papers": [], "chunks": []}
+
+
+@pytest.mark.parametrize("how", ["removed", "emptied"])
+def test_consumer_accepts_fewer_shards_after_the_consumed_directory_is_cleaned_up(
+    isolated_env, tmp_path, how
+):
+    """Shard 1 of the first job never runs again, so only its receipt in the main database
+    names its old directory."""
+    ws = isolated_env
+    seg_dir = ws / "emb_segments"
+    tar_dir = tmp_path / "incoming"
+    tar_dir.mkdir()
+    members = [(f"{k}/{v['pmcid']}.nxml", jats(**v)) for k, v in CORPUS.items()]
+    write_tar(tar_dir / "a.tar", dict([members[0]]))
+    write_tar(tar_dir / "b.tar", dict([members[1]]))
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *INDEXES))
+    for shard in ("0", "1"):
+        _ok(
+            litkit(
+                ws,
+                "--embed-producer",
+                "--build-only",
+                "--shard-id",
+                shard,
+                "--num-shards",
+                "2",
+                "--embed-outdir",
+                str(seg_dir),
+                "--tar-dir",
+                str(tar_dir),
+            )
+        )
+    consume = ["--faiss-writer", "--consume-only", *INDEXES, "--embed-outdir", str(seg_dir)]
+    _ok(litkit(ws, *consume, "--num-shards", "2"))
+    shutil.rmtree(seg_dir)
+    if how == "emptied":
+        seg_dir.mkdir()
+    write_tar(tar_dir / "c.tar", dict([members[2]]))
+    _ok(_one_shard_producer(ws, tar_dir, seg_dir))
+    _ok(litkit(ws, *consume, "--num-shards", "1"))
+    assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == len(CORPUS)
+    assert _vectors_match_text(ws) == {"papers": [], "chunks": []}
 
 
 def test_consumer_skips_unchanged_papers_after_the_archives_move(isolated_env, tars, tmp_path):

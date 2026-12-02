@@ -169,7 +169,7 @@ def remove_obsolete_chunks(conn, index, path, faiss_lock, db_lock, lock_factory)
 
 
 def retire_stale_vectors(conn, index, kind, index_path, faiss_lock, db_lock, lock_factory):
-    """Remove the vectors of rows that wait for a new one, in one pass per index.
+    """Remove the vectors of revised rows that wait for a new one, in one pass per index.
 
     A merge sets in_index=0 on a paper or passage whose embedding input changed, and
     keeps its ID. Its old vector must not keep answering queries under the new text,
@@ -177,11 +177,15 @@ def retire_stale_vectors(conn, index, kind, index_path, faiss_lock, db_lock, loc
     all at once rebuilds an HNSW graph once per consume, not once per segment.
     """
     if not index.ntotal or not conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (kind,)
+        "SELECT 1 FROM sqlite_master WHERE name='merged_paper_revisions'"
     ).fetchone():
         return index
-    waiting = np.fromiter((row[0] for row in conn.execute(f"SELECT id FROM {kind} WHERE in_index=0")),
-                          dtype=np.int64)
+    # Only merges revise rows in place. A writer's own row at in_index=0 can have a
+    # current vector that its throttled save has not yet covered.
+    key = "id" if kind == "papers" else "paper_id"
+    waiting = np.fromiter((row[0] for row in conn.execute(
+        f"SELECT id FROM {kind} WHERE in_index=0 AND {key} IN (SELECT paper_id FROM merged_paper_revisions)"
+    )), dtype=np.int64)
     if not waiting.size:
         return index
     with lock_factory(faiss_lock):

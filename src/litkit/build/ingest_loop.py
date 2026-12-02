@@ -39,7 +39,6 @@ from litkit.index import (
     faiss_load,
     faiss_save,
     faiss_save_force,
-    kind_and_core,
 )
 from litkit.db import (
     already_processed as db_already_processed,
@@ -135,9 +134,7 @@ def _stage_index(cur, table, index, path, ids, vectors, removed, *, rebuild):
         return index, None, 0
     if not isinstance(index, faiss.IndexIDMap2):
         index = faiss.IndexIDMap2(index)
-    # A removal must reach disk with the rows that replace it. HNSW removes nothing (#7),
-    # so forcing a write of the whole graph there would cost much and change nothing.
-    force = not index.ntotal or (bool(removed) and kind_and_core(index)[0] != "hnsw")
+    force = not index.ntotal or bool(removed)
     if removed:
         stale = removed if rebuild else removed.union(ids)
         safe_remove_ids(index, make_id_selector(sorted(stale)))
