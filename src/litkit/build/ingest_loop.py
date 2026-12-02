@@ -49,6 +49,7 @@ from litkit.db import (
 from litkit.build.publication import BatchPublication
 from litkit.db.connection import batch_transaction, commit_transaction
 from litkit.db.handoff import completed_checkpoint, merged_checkpoints, readable_database
+from litkit.db.queries import available_citation_ids
 from litkit.db.publication import read_publication
 from litkit.db.schema import ensure_paper_embedding_column
 from litkit.db.sharding import producer_shard_lock
@@ -112,6 +113,19 @@ def iter_tar_articles(
                     fobj.close()
                 except Exception:
                     pass
+
+
+def _find_paper(cur, pmcid, pmid, path, *, merged=False):
+    # Older main databases may have no embedding_text column.
+    fields = "p.doc_id, p.pmid, p.pmcid" if merged else "p.id, p.doc_id, p.embedding_text"
+    for column, value in (("pmcid", pmcid), ("pmid", pmid)):
+        if value:
+            row = cur.execute(f"SELECT {fields} FROM papers p WHERE p.{column}=? AND p.{column}<>''",
+                              (value,)).fetchone()
+            if row:
+                return row
+    return cur.execute(f"SELECT {fields} FROM files f JOIN papers p ON p.id=f.paper_id WHERE f.path=?",
+                       (path,)).fetchone()
 
 
 def _stage_index(cur, table, index, path, ids, vectors, removed, *, rebuild):
@@ -514,21 +528,17 @@ def process_tar_files(
 
                     # Content-addressed doc_id: use DB's canonical doc_id when reusing
                     # an existing paper row.
-                    existing_row = None
+                    existing_row = _find_paper(cur, pmcid, pmid, f)
                     canonical = None
-                    if pmcid:
-                        existing_row = cur.execute(
-                            "SELECT id, doc_id, embedding_text FROM papers WHERE pmcid=? AND pmcid<>''", (pmcid,)
-                        ).fetchone()
-                    if (existing_row is None) and pmid:
-                        existing_row = cur.execute(
-                            "SELECT id, doc_id, embedding_text FROM papers WHERE pmid=? AND pmid<>''", (pmid,)
-                        ).fetchone()
-                    if existing_row is None:
-                        existing_row = cur.execute(
-                            "SELECT p.id, p.doc_id, p.embedding_text FROM files f JOIN papers p ON p.id=f.paper_id "
-                            "WHERE f.path=?", (f,)
-                        ).fetchone()
+                    if existing_row is None and merged is not None:
+                        canonical = _find_paper(merged, pmcid, pmid, f, merged=True)
+                        if canonical:
+                            doc_id, known_pmid, known_pmcid = canonical
+                            pmid, pmcid = known_pmid or pmid, known_pmcid or pmcid
+                            existing_row = cur.execute(
+                                "SELECT id, doc_id, embedding_text FROM papers WHERE doc_id=? AND doc_id<>''",
+                                (doc_id,),
+                            ).fetchone()
 
                     if existing_row:
                         pid, existing_doc_id, previous_text = existing_row
@@ -541,21 +551,11 @@ def process_tar_files(
                                 (canon_doc_id, pid)
                             )
                     else:
-                        # A previous consume may have removed the shard that
-                        # assigned this paper its canonical document ID.
-                        if merged is not None and pmcid:
-                            canonical = merged.execute(
-                                "SELECT doc_id FROM papers WHERE pmcid=? AND pmcid<>''", (pmcid,)
-                            ).fetchone()
-                        if merged is not None and not canonical and pmid:
-                            canonical = merged.execute(
-                                "SELECT doc_id FROM papers WHERE pmid=? AND pmid<>''", (pmid,)
-                            ).fetchone()
-                        if merged is not None and not canonical:
-                            canonical = merged.execute(
-                                "SELECT p.doc_id FROM files f JOIN papers p ON p.id=f.paper_id WHERE f.path=?", (f,)
-                            ).fetchone()
                         canon_doc_id = canonical[0] if canonical and canonical[0] else f
+                    shard_revision = embed_producer and (existing_row is not None or canonical is not None)
+                    if shard_revision:
+                        pmid, pmcid = available_citation_ids(canon_doc_id, pmid, pmcid, cur, merged)
+                    if not existing_row:
                         cur.execute(
                             "INSERT INTO papers(doc_id, pmid, pmcid, title, abstract, source_path) VALUES (?,?,?,?,?,?)",
                             (canon_doc_id, pmid, pmcid, meta["title"], meta["abstract"], meta.get("source_path")),
@@ -567,7 +567,6 @@ def process_tar_files(
                         is not None
                     )
                     old_ids = []
-                    shard_revision = embed_producer and (existing_row is not None or canonical is not None)
                     if seen_this_path or (shard_revision and existing_row):
                         old_ids = [row[0] for row in cur.execute(
                             "SELECT id FROM chunks WHERE paper_id=?", (pid,)
@@ -607,9 +606,10 @@ def process_tar_files(
                         paper_doc_ids_buf.append(canon_doc_id)
                     if shard_revision:
                         cur.execute(
-                            "UPDATE papers SET title=?, abstract=?, source_path=?, embedding_text=? WHERE id=?",
+                            "UPDATE papers SET title=?, abstract=?, source_path=?, embedding_text=?, "
+                            "pmid=COALESCE(NULLIF(pmid,''),?), pmcid=COALESCE(NULLIF(pmcid,''),?) WHERE id=?",
                             (meta["title"], meta["abstract"], meta.get("source_path"),
-                             previous_text if reuse_embedding else ta_ab, pid),
+                             previous_text if reuse_embedding else ta_ab, pmid, pmcid, pid),
                         )
 
                     body = pack_body(meta, chunk_target_chars, chunk_min_chars, chunk_overlap)

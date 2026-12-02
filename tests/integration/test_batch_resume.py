@@ -173,15 +173,27 @@ class Build:
                 assert ids == [r[0] for r in conn.execute(f"SELECT id FROM {table} ORDER BY id")]
                 yield ids, np.stack([index.reconstruct(i) for i in ids])
 
+    def ingest_merged(self, conn):
+        """Run the writer on already-merged rows while retaining the test's source shards."""
+        from litkit.index import faiss_save_force
+        from litkit.segments.ingest import mark_saved_segments
+
+        for table, ingest, path in (("papers", ingest_paper_segments, self.paper_path),
+                                    ("chunks", ingest_chunk_segments, self.chunk_path)):
+            index = faiss_load(path) if path.exists() else faiss.IndexIDMap2(flat_ip_index(32))
+            pending = []
+            index, _ = ingest(conn, index, self.segments, self.index_lock, path, self.db_lock,
+                              FileLock=self.lock, unsaved_ids=pending)
+            with self.lock(self.index_lock):
+                faiss_save_force(index, path)
+            mark_saved_segments(conn, table, pending)
+
 
 class InjectedFailure(Exception):
     pass
 
 
 def test_retained_shard_restores_its_earlier_text_after_another_shards_revision(tmp_path):
-    from litkit.index import faiss_save_force
-    from litkit.segments.ingest import mark_saved_segments
-
     embedder = FakeEmbedder()
     a = Build(tmp_path, tmp_path / "a.tar", shard_id=0)
     b = Build(tmp_path, tmp_path / "b.tar", shard_id=1)
@@ -193,18 +205,63 @@ def test_retained_shard_restores_its_earlier_text_after_another_shards_revision(
             write_tar(tar, members)
             build.run(tar_paths=[tar])
             merge_shard_databases(db, delete_after_merge=False, segment_dir=a.segments)
-            for table, ingest, path in (("papers", ingest_paper_segments, a.paper_path),
-                                        ("chunks", ingest_chunk_segments, a.chunk_path)):
-                index = faiss_load(path) if path.exists() else faiss.IndexIDMap2(flat_ip_index(32))
-                pending = []
-                index, _ = ingest(db, index, a.segments, a.index_lock, path, a.db_lock,
-                                  FileLock=a.lock, unsaved_ids=pending)
-                with a.lock(a.index_lock):
-                    faiss_save_force(index, path)
-                mark_saved_segments(db, table, pending)
+            a.ingest_merged(db)
+            for table, path in (("papers", a.paper_path), ("chunks", a.chunk_path)):
+                index = faiss_load(path)
                 row = db.execute(f"SELECT id, in_index FROM {table}").fetchone()
                 assert row[1] == 1 and index.ntotal == 1
-                np.testing.assert_allclose(faiss_load(path).reconstruct(row[0]), embedder.encode([title])[0], atol=3e-4)
+                np.testing.assert_allclose(index.reconstruct(row[0]), embedder.encode([title])[0], atol=3e-4)
+
+
+@pytest.mark.parametrize("retain", [False, True])
+@pytest.mark.parametrize("first_id", ["pmid", "pmcid"])
+def test_producer_enriches_citation_ids_and_replaces_duplicate_ordinal(tmp_path, retain, first_id):
+    build = Build(tmp_path, tmp_path / "original.tar")
+    both = {"pmid": "123", "pmcid": "PMC42"}
+    second_id = "pmcid" if first_id == "pmid" else "pmid"
+    with closing(init_db(tmp_path / "litkit.sqlite3")) as db:
+        for n, fields in enumerate(({first_id: both[first_id]}, both, {second_id: both[second_id]})):
+            title = f"Version {n}"
+            tar = tmp_path / f"{n}.tar"
+            write_tar(tar, {"article.xml": jats(title=title, **fields)})
+            build.run(tar_paths=[tar])
+            merge_shard_databases(db, delete_after_merge=not retain, segment_dir=build.segments)
+            build.ingest_merged(db)
+            metadata = fields if n == 0 else both
+            papers = db.execute("SELECT id, pmid, pmcid, title, in_index FROM papers").fetchall()
+            assert papers == [(1, metadata.get("pmid", ""), metadata.get("pmcid", ""), title, 1)]
+            chunks = db.execute("SELECT id, ord, text, in_index FROM chunks").fetchall()
+            assert [(ordinal, text, indexed) for _, ordinal, text, indexed in chunks] == [(-1, title, 1)]
+            for path, row_id in ((build.paper_path, 1), (build.chunk_path, chunks[0][0])):
+                index = faiss_load(path)
+                assert faiss.vector_to_array(index.id_map).tolist() == [row_id]
+                np.testing.assert_allclose(index.reconstruct(row_id), FakeEmbedder().encode([title])[0], atol=3e-4)
+            if n == 0:
+                # Older builds could have two independently indexed rows for this ordinal.
+                duplicate = db.execute("INSERT INTO chunks(paper_id,ord,text,in_index) VALUES (1,-1,?,1)",
+                                       (title,)).lastrowid
+                db.commit()
+                index = faiss_load(build.chunk_path)
+                index.add_with_ids(index.reconstruct(chunks[0][0]).reshape(1, -1), np.array([duplicate], dtype=np.int64))
+                faiss.write_index(index, str(build.chunk_path))
+
+
+@pytest.mark.parametrize("retain", [False, True])
+def test_link_between_two_existing_papers_preserves_both_identifier_owners(tmp_path, retain, capsys):
+    build = Build(tmp_path, tmp_path / "a.tar")
+    with closing(init_db(tmp_path / "litkit.sqlite3")) as db:
+        for n, fields in enumerate(({"pmid": "123"}, {"pmcid": "PMC42"}, {"pmid": "123", "pmcid": "PMC42"})):
+            tar = tmp_path / f"{n}.tar"
+            write_tar(tar, {"article.xml": jats(title=f"Edition {n}", **fields)})
+            build.run(tar_paths=[tar])
+            merge_shard_databases(db, delete_after_merge=not retain, segment_dir=build.segments)
+            build.ingest_merged(db)
+        assert "PMID 123 is already assigned" in capsys.readouterr().err
+        assert db.execute("SELECT pmid, pmcid, title, in_index FROM papers ORDER BY id").fetchall() == [
+            ("123", "", "Edition 0", 1), ("", "PMC42", "Edition 2", 1)
+        ]
+        assert db.execute("SELECT COUNT(*) FROM files").fetchone() == (3,)
+        assert faiss_load(build.paper_path).ntotal == faiss_load(build.chunk_path).ntotal == 2
 
 
 def test_throttled_backfill_embeds_each_row_once_and_recovers_unsaved_batches(tmp_path, monkeypatch):

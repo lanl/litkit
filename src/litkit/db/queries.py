@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sqlite3
 from typing import TYPE_CHECKING
+from litkit.progress import eprint
 
 if TYPE_CHECKING:
     import os
@@ -70,6 +71,26 @@ def register_file(
         "VALUES (?, ?, ?, ?)",
         (fpath, st.st_size, st.st_mtime, paper_id),
     )
+
+
+def available_citation_ids(doc_id, pmid, pmcid, *readers):
+    """Keep an established identifier with its owner when an archive links two records."""
+    def available(column, value):
+        if value:
+            for reader in readers:
+                if reader is None:
+                    continue
+                owner = reader.execute(
+                    f"SELECT doc_id FROM papers WHERE {column}=? AND {column}<>'' AND doc_id IS NOT ?",
+                    (value, doc_id),
+                ).fetchone()
+                if owner:
+                    eprint(f"[ingest] {column.upper()} {value} is already assigned to {owner[0]}. "
+                           f"Keeping its existing association while updating {doc_id}.")
+                    return ""
+        return value
+
+    return available("pmid", pmid), available("pmcid", pmcid)
 
 
 # ---------------------------------------------------------------------------

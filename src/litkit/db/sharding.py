@@ -14,6 +14,7 @@ from litkit.concurrent.locking import FileLock
 from litkit.db.connection import commit_transaction, rollback_transaction
 from litkit.db.handoff import finish_handoff, merged_checkpoints, readable_database, staged_shards, verify_checkpoint_revision, verify_output_markers
 from litkit.db.publication import unpublished_shards
+from litkit.db.queries import available_citation_ids
 from litkit.db.schema import citation_columns, ensure_paper_embedding_column, paper_embedding_column
 
 
@@ -201,18 +202,21 @@ def _merge_revised_papers(conn, shard, mapping, since):
         return 0
     inserted = 0
     revisions = conn.execute(f"""
-        SELECT m.main_pid, p.id, p.title, p.abstract, p.source_path, p.embedding_text
+        SELECT m.main_pid, p.id, p.doc_id, p.pmid, p.pmcid, p.title, p.abstract, p.source_path, p.embedding_text
         FROM {shard}.producer_revisions r JOIN {shard}.papers p ON p.id=r.paper_id
         JOIN {mapping} m ON m.shard_pid=p.id WHERE r.sequence > ?
     """, (since,))
-    for main_id, local_id, title, abstract, source_path, embedding_text in revisions:
+    for main_id, local_id, doc_id, pmid, pmcid, title, abstract, source_path, embedding_text in revisions:
+        pmid, pmcid = available_citation_ids(doc_id, pmid, pmcid, conn)
         conn.execute("INSERT OR IGNORE INTO merged_paper_revisions(paper_id) VALUES (?)", (main_id,))
         conn.execute("""
             UPDATE papers SET in_index=CASE WHEN COALESCE(embedding_text,
                 (SELECT text FROM chunks WHERE paper_id=:id AND ord=-1 ORDER BY id DESC LIMIT 1)
             ) IS :input THEN in_index ELSE 0 END,
-                title=:title, abstract=:abstract, source_path=:source, embedding_text=:input WHERE id=:id
-        """, {"title": title, "abstract": abstract, "source": source_path, "input": embedding_text, "id": main_id})
+                title=:title, abstract=:abstract, source_path=:source, embedding_text=:input,
+                pmid=COALESCE(NULLIF(pmid,''), :pmid), pmcid=COALESCE(NULLIF(pmcid,''), :pmcid) WHERE id=:id
+        """, {"title": title, "abstract": abstract, "source": source_path, "input": embedding_text,
+              "id": main_id, "pmid": pmid, "pmcid": pmcid})
         inserted += conn.execute(f"""
             INSERT INTO chunks(paper_id, ord, text, page, in_index)
             SELECT ?, c.ord, c.text, c.page, 0 FROM {shard}.chunks c WHERE c.paper_id=?
@@ -223,9 +227,11 @@ def _merge_revised_papers(conn, shard, mapping, since):
                          "text=?, page=? WHERE paper_id=? AND ord=?",
                          ((text, text, page, main_id, ordinal) for text, page, ordinal in source))
         obsolete = conn.execute(f"""
-            SELECT id FROM chunks WHERE paper_id=?
-            AND ord NOT IN (SELECT ord FROM {shard}.chunks WHERE paper_id=?)
-        """, (main_id, local_id)).fetchall()
+            SELECT id FROM chunks WHERE paper_id=? AND (
+                ord NOT IN (SELECT ord FROM {shard}.chunks WHERE paper_id=?)
+                OR id NOT IN (SELECT MAX(id) FROM chunks WHERE paper_id=? GROUP BY ord)
+            )
+        """, (main_id, local_id, main_id)).fetchall()
         if obsolete:
             # The FAISS writer can remove these IDs after this SQLite merge
             # commits, including on a retry after the source shard was deleted.
