@@ -773,6 +773,21 @@ def test_checkpoint_requires_matching_output_after_interruption_or_move(tmp_path
     assert [len(ids) for ids, _ in moved.consume()] == [3, 6]
 
 
+def test_merge_only_supports_separate_segment_directories(tmp_path, archive):
+    build = Build(tmp_path / "sqlite", archive)
+    papers, chunks = tmp_path / "paper-output", tmp_path / "chunk-output"
+    build.run(paper_seg_writer=SegmentWriter(papers), chunk_seg_writer=ChunkSegmentWriter(chunks))
+    with closing(init_db(build.root / "litkit.sqlite3")) as main:
+        assert merge_shard_databases(main)["papers"] == 3
+        for source, ingest, path, total in [
+            (papers, ingest_paper_segments, build.paper_path, 3),
+            (chunks, ingest_chunk_segments, build.chunk_path, 6),
+        ]:
+            index, added = ingest(main, flat_ip_index(32), source, build.index_lock, path,
+                                  build.db_lock, FileLock=build.lock)
+            assert added == index.ntotal == total
+
+
 def test_writer_backfill_uses_the_original_body_only_paper_text(tmp_path):
     from litkit.build.backfill import backfill_unindexed_vectors
 
