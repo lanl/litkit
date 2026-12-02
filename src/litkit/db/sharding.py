@@ -215,6 +215,9 @@ def _merge_revised_papers(conn, shard, mapping, since):
         FROM {shard}.papers p JOIN {mapping} m ON m.shard_pid=p.id
         JOIN papers dest ON dest.id=m.main_pid {join}
         WHERE m.new_alias OR {sequence} > ?
+        -- A later occurrence replaces its chunks even when its local paper_id
+        -- is older than another alias which resolves to the same main paper.
+        ORDER BY m.main_pid, (SELECT MAX(c.id) FROM {shard}.chunks c WHERE c.paper_id=p.id)
     """, (since,))
     for main_id, local_id, doc_id, pmid, pmcid, title, abstract, source_path, embedding_text in revisions:
         pmid, pmcid = available_citation_ids(doc_id, pmid, pmcid, conn)

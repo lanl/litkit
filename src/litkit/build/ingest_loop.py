@@ -539,6 +539,14 @@ def process_tar_files(
                                 "SELECT id, doc_id, embedding_text FROM papers WHERE doc_id=? AND doc_id<>''",
                                 (doc_id,),
                             ).fetchone()
+                            if existing_row is None:
+                                # A retained shard can know this paper under another
+                                # archive path and only one of its two citation IDs.
+                                local = _find_paper(cur, known_pmcid, known_pmid, doc_id)
+                                if local:
+                                    owner = _find_paper(merged, None, None, local[1], merged=True)
+                                    if owner is None or owner[0] == doc_id:
+                                        existing_row = local
 
                     if existing_row:
                         pid, existing_doc_id, previous_text = existing_row

@@ -233,6 +233,59 @@ def test_independent_shards_resolve_the_same_citation_before_first_merge(tmp_pat
             assert not list(first.segments.glob("*.unresolved.*"))
 
 
+@pytest.mark.parametrize("titles", [("Earlier", "Middle", "Last"), ("Same", "Same", "Same")])
+def test_parallel_citation_aliases_keep_the_last_input_and_one_vector(tmp_path, titles):
+    first = Build(tmp_path, tmp_path / "a.tar", shard_id=0)
+    second = Build(tmp_path, tmp_path / "b.tar", shard_id=1)
+    write_tar(first.tar, {"both.xml": jats(title="Initial", pmid="123", pmcid="PMC42")})
+    write_tar(second.tar, [
+        ("one.xml", jats(title=titles[0], pmid="123")),
+        ("two.xml", jats(title=titles[1], pmcid="PMC42")),
+        ("three.xml", jats(title=titles[2], pmid="123")),
+    ])
+    first.run()
+    second.run(paper_batch=10)
+    with closing(init_db(tmp_path / "litkit.sqlite3")) as db:
+        merge_shard_databases(db, segment_dir=first.segments)
+        first.ingest_merged(db)
+        assert db.execute("SELECT title FROM papers").fetchall() == [(titles[-1],)]
+        assert db.execute("SELECT text FROM chunks").fetchall() == [(titles[-1],)]
+        for table, path in (("papers", first.paper_path), ("chunks", first.chunk_path)):
+            [(row_id,)] = db.execute(f"SELECT id FROM {table}").fetchall()
+            index = faiss_load(path)
+            assert faiss.vector_to_array(index.id_map).tolist() == [row_id]
+            np.testing.assert_allclose(index.reconstruct(row_id), FakeEmbedder().encode([titles[-1]])[0], atol=3e-4)
+
+
+@pytest.mark.parametrize("retain", [False, True])
+def test_revision_under_linked_citation_reuses_a_shards_original_alias(tmp_path, retain):
+    first = Build(tmp_path, tmp_path / "a.tar", shard_id=0)
+    second = Build(tmp_path, tmp_path / "b.tar", shard_id=1)
+    write_tar(first.tar, {"a.xml": jats(title="First", pmid="123", pmcid="PMC42")})
+    write_tar(second.tar, {"b.xml": jats(title="Second", pmid="123")})
+    first.run()
+    second.run()
+    with closing(init_db(tmp_path / "litkit.sqlite3")) as db:
+        merge_shard_databases(db, delete_after_merge=not retain, segment_dir=first.segments)
+        first.ingest_merged(db)
+        tar = tmp_path / "both.tar"
+        write_tar(tar, [("pmc.xml", jats(title="Third", pmcid="PMC42")),
+                        ("pmid.xml", jats(title="Fourth", pmid="123"))])
+        second.run(tar_paths=[tar])
+        with closing(sqlite3.connect(second.db)) as shard:
+            assert shard.execute("SELECT COUNT(*) FROM papers").fetchone() == (1,)
+        merge_shard_databases(db, delete_after_merge=not retain, segment_dir=first.segments)
+        first.ingest_merged(db)
+        assert db.execute("SELECT title, pmid, pmcid FROM papers").fetchall() == [("Fourth", "123", "PMC42")]
+        assert db.execute("SELECT text FROM chunks").fetchall() == [("Fourth",)]
+        assert db.execute("SELECT COUNT(*), COUNT(DISTINCT paper_id) FROM files").fetchone() == (4, 1)
+        for table, path in (("papers", first.paper_path), ("chunks", first.chunk_path)):
+            [(row_id, flag)] = db.execute(f"SELECT id, in_index FROM {table}").fetchall()
+            index = faiss_load(path)
+            assert flag and faiss.vector_to_array(index.id_map).tolist() == [row_id]
+            np.testing.assert_allclose(index.reconstruct(row_id), FakeEmbedder().encode(["Fourth"])[0], atol=3e-4)
+
+
 @pytest.mark.parametrize("retain", [False, True])
 @pytest.mark.parametrize("first_id", ["pmid", "pmcid"])
 def test_producer_enriches_citation_ids_and_replaces_duplicate_ordinal(tmp_path, retain, first_id):

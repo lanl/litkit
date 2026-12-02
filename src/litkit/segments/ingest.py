@@ -125,9 +125,11 @@ def _read_segment(conn, path, kind, papers, chunks, revisions, numeric_ids):
                 raise ValueError("Invalid embedding text hashes in segment")
         else:
             hashes = [None] * len(ids)
-        keep, resolved = [], []
+        if vectors.ndim != 2 or len(vectors) != len(ids):
+            raise ValueError("Segment vector shape does not match its IDs")
+        resolved = {}
         unresolved = unverified = 0
-        for row_id, current, digest in zip(ids, expected, hashes, strict=True):
+        for position, (row_id, current, digest) in enumerate(zip(ids, expected, hashes, strict=True)):
             if current is not None and digest is None:
                 unverified += 1
             elif current is not None and current != bytes(digest):
@@ -135,17 +137,16 @@ def _read_segment(conn, path, kind, papers, chunks, revisions, numeric_ids):
             elif row_id is None:
                 unresolved += 1
             else:
-                resolved.append(row_id)
-                keep.append(True)
-                continue
-            keep.append(False)
+                # Different producer document IDs can now name the same paper.
+                # Only the final matching vector for a given index ID is needed.
+                resolved[row_id] = position
         if unresolved or unverified:
             disposition = "unverified" if unverified else "unresolved"
             _eprint(f"[segments] {path.name}: {unresolved} unresolved IDs, "
                     f"{unverified} vectors without evidence for the current text. Preserving the input file.")
         else:
             disposition = None
-        return np.asarray(resolved, dtype=np.int64), vectors[np.asarray(keep, dtype=bool)], disposition
+        return np.fromiter(resolved, dtype=np.int64), vectors[list(resolved.values())], disposition
 
 
 def _finish_segment(path, disposition):
