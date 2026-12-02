@@ -418,9 +418,10 @@ def _build(
 ):
     """Run one build over one tar, flushing papers every 2 articles. Chunks are flushed only
     at the tar boundary by the producer (shard 0, writing segments), and only after the tar
-    loop by the writer (adding to flat indices). The producer is asked to checkpoint after
-    every article, which it must not do before the tar boundary (#3); the writer isn't asked
-    to checkpoint before the tar boundary, so it commits only after its flushes and there."""
+    loop by the writer, which adds to the indices it saved before, if any, as a restart
+    does. The producer is asked to checkpoint after every article, which it must not do
+    before the tar boundary (#3); the writer isn't asked to checkpoint before the tar
+    boundary, so it commits only at its flushes and there."""
     sqlite_dir = tmp_path / "sqlite"
     seg_dir = tmp_path / "emb_segments"
     indices = tmp_path / "indices"
@@ -431,8 +432,8 @@ def _build(
         conn=conn,
         paper_embedder=paper_embedder,
         chunk_embedder=chunk_embedder,
-        paper_index=faiss.IndexIDMap2(flat_ip_index(DIM)) if writer else None,
-        chunk_index=faiss.IndexIDMap2(flat_ip_index(DIM)) if writer else None,
+        paper_index=_saved_or_empty(indices / "papers.faiss", "papers") if writer else None,
+        chunk_index=_saved_or_empty(indices / "chunks.faiss", "chunks") if writer else None,
         paper_seg_writer=None if writer else SegmentWriter(seg_dir, dtype="fp32"),
         chunk_seg_writer=None if writer else ChunkSegmentWriter(seg_dir, dtype="fp32"),
         ckpt_path=sqlite_dir / "build_checkpoint.json",
@@ -458,6 +459,10 @@ def _build(
         ckpt_shard_id=None if writer else 0,
         parse_workers=1,
     )
+
+
+def _saved_or_empty(path, kind):
+    return faiss_load(path) if path.exists() else _empty_index(kind)
 
 
 def _corpus_tar(tmp_path):
@@ -511,10 +516,10 @@ def test_producer_checkpoint_counts_no_article_whose_segment_is_deleted(tmp_path
 
 
 def test_writer_restart_indexes_every_article_after_a_failed_flush(tmp_path, monkeypatch):
-    """#13: a failed embedding or FAISS flush rolls back every row since the last commit.
-    When each article was committed on its own, the rows stayed at in_index=0 with no
-    vectors, and a restart without --rebuild skipped them through the files table, leaving
-    them to the backfill the CLI runs after the tar loop."""
+    """#13: a failed embedding rolls back every row since the last commit. When each
+    article was committed on its own, the rows stayed at in_index=0 with no vectors, and a
+    restart without --rebuild skipped them through the files table, leaving them to the
+    backfill the CLI runs after the tar loop."""
     monkeypatch.setattr(index_io, "_SAVE_MIN_SEC", 0)  # no throttle: each flush marks its rows
     tar = _corpus_tar(tmp_path)
     conn = _open_db(tmp_path, writer=True)
@@ -532,6 +537,37 @@ def test_writer_restart_indexes_every_article_after_a_failed_flush(tmp_path, mon
             assert _saved_ids(saved) == [i for i, _ in rows], table
     finally:
         conn.close()
+
+
+def test_writer_restart_after_a_failure_past_the_save_adds_no_second_vector(tmp_path, monkeypatch):
+    """#13: a writer commits a batch's rows once they are embedded, before a save can write
+    their vectors. Rolled back after the save, by an error or SIGTERM before the commit,
+    the rows would come back on the restart under the same ids, and the HNSW paper index,
+    which can't remove vectors, would hold two of each."""
+    monkeypatch.setattr(index_io, "_SAVE_MIN_SEC", 0)  # no throttle
+    flush_marks = ingest_loop.db_flush_pending_marks
+    failed = []
+
+    def fail_after_the_first_save(cur):
+        if not failed:
+            failed.append(True)
+            raise RuntimeError("killed after the save")
+        return flush_marks(cur)
+
+    monkeypatch.setattr(ingest_loop, "db_flush_pending_marks", fail_after_the_first_save)
+    tar = _corpus_tar(tmp_path)
+    conn = _open_db(tmp_path, writer=True)
+    try:
+        with pytest.raises(RuntimeError, match="after the save"):
+            _build(tmp_path, tar, conn, FakeEmbedder(DIM), FakeEmbedder(DIM), writer=True)
+        assert _saved_ids(faiss_load(tmp_path / "indices" / "papers.faiss")) == [1, 2]
+
+        _build(tmp_path, tar, conn, FakeEmbedder(DIM), FakeEmbedder(DIM), writer=True)
+        ids = [r[0] for r in conn.execute("SELECT id FROM papers ORDER BY id")]
+    finally:
+        conn.close()
+    assert ids == [1, 2, 3]
+    assert _saved_ids(faiss_load(tmp_path / "indices" / "papers.faiss")) == ids
 
 
 class Peeking(FakeEmbedder):
@@ -557,10 +593,9 @@ class Peeking(FakeEmbedder):
         # Papers mid-tar after articles 2, 4 and 6, then the 7th paper and all the chunks
         # at the tar boundary: all before the tar boundary's commit.
         (False, [0, 0, 0, 0, 0]),
-        # Papers after articles 2, 4 and 6, each flush committing its batch, then the 7th
-        # paper and all the chunks after the tar boundary's commit. The first save is
-        # forced and the others throttled: the batch commits all the same, before the
-        # next save writes its vectors.
+        # Papers after articles 2, 4 and 6, each flush committing its batch once it is
+        # embedded, then the 7th paper and all the chunks after the tar boundary's commit.
+        # Only the first save runs (it is forced): the commits don't wait for a save.
         (True, [0, 2, 4, 7, 7]),
     ],
     ids=["producer", "writer"],

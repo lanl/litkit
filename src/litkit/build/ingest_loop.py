@@ -194,11 +194,11 @@ def process_tar_files(
         Indices may be wrapped in IDMap2 during processing.
     """
     cur = conn.cursor()
-
+    
     # A batch that spilled from the page cache to the database file would hold an
-    # EXCLUSIVE lock until its commit, locking searches out through the embedding and
-    # the FAISS save. Keep it in memory until the next flush or checkpoint commits it
-    # (#13). A producer's tar can be large, and no one else reads its shard database.
+    # EXCLUSIVE lock until its commit, locking searches out through the embedding. Keep
+    # it in memory until the next flush, checkpoint or tar boundary commits it (#13). A
+    # producer's tar can be large, and no one else reads its shard database.
     if not embed_producer:
         conn.execute("PRAGMA cache_spill=OFF")
 
@@ -546,6 +546,10 @@ def process_tar_files(
                             batch_size=paper_embed_bs,
                             progress_done_summary=False,
                         )
+                        # Commit the rows before a save can write their vectors: rolled
+                        # back, they would get the same ids on the restart, and the HNSW
+                        # paper index can't remove the first copy (#13)
+                        conn.commit()
                         prior_ntotal = int(getattr(paper_index, "ntotal", 0) or 0)
                         with FileLock(faiss_lock):
                             # skip_dedup=rebuild: in rebuild mode, index starts empty, no dedup needed
@@ -562,9 +566,6 @@ def process_tar_files(
                                     db_mark_in_index(cur, "papers", [int(i) for i in ids_added])
                                     db_flush_pending_marks(cur)
                                     conn.commit()
-                        # Also when the save was throttled: the next save writes these
-                        # vectors, so a rollback must not remove their rows (#13)
-                        conn.commit()
                         papers_added_total += int(added)
                     except Exception as e:
                         conn.rollback()
@@ -641,6 +642,9 @@ def process_tar_files(
                             batch_size=chunk_embed_bs,
                             progress_done_summary=False,
                         )
+                        # Commit the rows before a save can write their vectors, as for
+                        # papers: every vector a save writes then has a committed row (#13)
+                        conn.commit()
                         prior_ntotal = int(getattr(chunk_index, "ntotal", 0) or 0)
                         with FileLock(faiss_lock):
                             # skip_dedup=rebuild: in rebuild mode, index starts empty, no dedup needed
@@ -657,9 +661,6 @@ def process_tar_files(
                                     db_mark_in_index(cur, "chunks", [int(i) for i in ids_added])
                                     db_flush_pending_marks(cur)
                                     conn.commit()
-                        # Also when the save was throttled: the next save writes these
-                        # vectors, so a rollback must not remove their rows (#13)
-                        conn.commit()
                         chunks_added_total += int(added)
                     except Exception as e:
                         conn.rollback()
@@ -881,7 +882,7 @@ def process_tar_files(
     conn.commit()
     if not embed_producer:
         conn.execute("PRAGMA cache_spill=ON")
-
+    
     # Return indices and counts (indices may have been wrapped)
     return paper_index, chunk_index, papers_added_total, chunks_added_total
 
