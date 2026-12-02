@@ -1,11 +1,13 @@
 """Tests for litkit.db: schema creation, file registration, chunk-to-paper lookups."""
 
 import sqlite3
+import sys
 from types import SimpleNamespace
 
 import pytest
 
-from litkit.db import already_processed, chunk_ids_to_paper_ids, init_db, register_file
+from conftest import SCHEMA_0_3_33
+from litkit.db import already_processed, chunk_ids_to_paper_ids, init_db, register_file, schema
 
 
 @pytest.fixture
@@ -57,28 +59,238 @@ def test_pmcid_is_unique_but_empty_ids_may_repeat(conn):
     conn.execute("INSERT INTO papers(doc_id, pmid, pmcid) VALUES ('d', '4', '')")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#10: missing doc_id column")
-def test_init_db_upgrades_database_created_before_doc_id(tmp_path):
-    path = tmp_path / "old.sqlite3"
-    old = sqlite3.connect(path)
-    old.executescript(
+# Databases created before doc_id was added in 0.3.34 (#10): the 0.3.33 schema, and
+# an older one without in_index. Paper 2 has no files row.
+PRE_DOC_ID_SCHEMAS = {
+    "0.3.33": SCHEMA_0_3_33
+    + "INSERT INTO papers(pmid, pmcid, title, in_index) VALUES ('1', 'PMC1', 'kept', 1);"
+    "INSERT INTO papers(pmid, pmcid, title, in_index) VALUES ('2', '', 'no file', 1);"
+    "INSERT INTO chunks(paper_id, ord, text, in_index) VALUES (1, 0, 'body', 1);",
+    "no in_index": (
         "CREATE TABLE papers (id INTEGER PRIMARY KEY AUTOINCREMENT, pmid TEXT, pmcid TEXT,"
         " title TEXT, abstract TEXT);"
         "CREATE TABLE chunks (id INTEGER PRIMARY KEY AUTOINCREMENT, paper_id INTEGER NOT NULL,"
         " ord INTEGER NOT NULL, text TEXT NOT NULL);"
         "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, mtime REAL, paper_id INTEGER);"
         "INSERT INTO papers(pmid, pmcid, title) VALUES ('1', 'PMC1', 'kept');"
-    )
+        "INSERT INTO papers(pmid, pmcid, title) VALUES ('2', '', 'no file');"
+        "INSERT INTO chunks(paper_id, ord, text) VALUES (1, 0, 'body');"
+    ),
+}
+# Paper 1 was seen under two member paths; the build keeps the first as its doc_id.
+OLD_FILES = [("tar:///data/a.tar!/x/PMC1.nxml", 1), ("tar:///data/b.tar!/y/PMC1.nxml", 1)]
+
+
+def _old_db(path, version, files=OLD_FILES):
+    old = sqlite3.connect(path)
+    old.executescript(PRE_DOC_ID_SCHEMAS[version])
+    old.executemany("INSERT INTO files(path, size, mtime, paper_id) VALUES (?, 1, 1.0, ?)", files)
     old.commit()
     old.close()
-    try:
+
+
+# A build keeps the doc_id of the archive it read a paper from first, which need not be
+# the alphabetically first path.
+@pytest.mark.parametrize("files", [OLD_FILES, OLD_FILES[::-1]], ids=["a first", "b first"])
+@pytest.mark.parametrize("version", PRE_DOC_ID_SCHEMAS)
+def test_init_db_upgrades_database_created_before_doc_id(tmp_path, version, files):
+    """#10: SCHEMA created the doc_id index before the migration added the column, so
+    these databases failed to open with "no such column: doc_id". Old papers get the
+    doc_id a build gives them, the path they were first read from, so multi-node merges
+    and segment ingestion can find them."""
+    path = tmp_path / "old.sqlite3"
+    _old_db(path, version, files)
+    in_index = 1 if version == "0.3.33" else 0  # the migration must not reset it
+    for _ in range(2):  # the upgrade, then a normal reopen
         c = init_db(path)
-    except sqlite3.OperationalError as e:
-        # Only #10's own error counts as the expected failure; any other SQL error
-        # in the migration propagates and fails the test.
-        assert "no such column: doc_id" not in str(e), str(e)
-        raise
-    assert c.execute("SELECT title, in_index FROM papers").fetchall() == [("kept", 0)]
+        assert c.execute("SELECT title, in_index, doc_id FROM papers ORDER BY id").fetchall() == [
+            ("kept", in_index, files[0][0]),
+            ("no file", in_index, None),
+        ]
+        assert c.execute("SELECT text, in_index FROM chunks").fetchall() == [("body", in_index)]
+        assert {"papers_doc_id_uq", "chunks_paper_ord"} <= _names(c, "index")
+        with pytest.raises(sqlite3.IntegrityError):
+            c.execute("INSERT INTO papers(doc_id) VALUES (?)", (files[0][0],))
+        c.close()
+
+
+def test_doc_id_migration_is_redone_after_a_crash(tmp_path, monkeypatch):
+    """#10: the column and its values are added in one transaction. A crash between
+    adding the column and filling it in must not leave old papers at NULL."""
+    path = tmp_path / "old.sqlite3"
+    _old_db(path, "0.3.33")
+
+    def crash(cur):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(schema, "_fill_doc_ids", crash)
+    with pytest.raises(KeyboardInterrupt):
+        init_db(path)
+    with sqlite3.connect(path) as c:
+        assert "doc_id" not in {r[1] for r in c.execute("PRAGMA table_info(papers)")}
+    monkeypatch.undo()
+    c = init_db(path)
+    assert c.execute("SELECT doc_id FROM papers WHERE id = 1").fetchone() == (OLD_FILES[0][0],)
+    c.close()
+
+
+@pytest.mark.parametrize("mode", ["deferred", "autocommit"])
+def test_doc_id_migration_joins_a_transaction_the_caller_has_open(tmp_path, mode):
+    """#10: a caller with uncommitted work, in legacy or autocommit mode, upgrades the
+    database without "cannot start a transaction within a transaction", and its work
+    still commits or rolls back with it."""
+    path = tmp_path / "old.sqlite3"
+    _old_db(path, "0.3.33")
+    for keep in (False, True):
+        c = sqlite3.connect(path, **({"autocommit": True} if mode == "autocommit" else {}))
+        if mode == "autocommit":
+            c.execute("BEGIN")
+        c.execute("INSERT INTO papers(title) VALUES ('caller')")
+        schema.ensure_in_index_columns(c)
+        (c.commit if keep else c.rollback)()
+        if mode == "autocommit":
+            c.execute("COMMIT" if keep else "ROLLBACK")
+        c.close()
+        with sqlite3.connect(path) as check:
+            titles = [r[0] for r in check.execute("SELECT title FROM papers ORDER BY id")]
+            cols = {r[1] for r in check.execute("PRAGMA table_info(papers)")}
+        assert titles == ["kept", "no file"] + ["caller"] * keep
+        assert ("doc_id" in cols) == keep
+    c = init_db(path)
+    assert c.execute("SELECT doc_id FROM papers WHERE id = 1").fetchone() == (OLD_FILES[0][0],)
+    c.close()
+
+
+def test_doc_id_migration_commits_on_an_autocommit_connection(tmp_path):
+    """#10: with autocommit=True, Connection.commit() does nothing, so an explicit BEGIN
+    left open would lose the upgrade when the connection closes."""
+    path = tmp_path / "old.sqlite3"
+    _old_db(path, "0.3.33")
+    c = sqlite3.connect(path, autocommit=True)
+    schema._add_doc_id_column(c)
+    assert not c.in_transaction
+    c.close()
+    with sqlite3.connect(path) as check:
+        assert check.execute("SELECT doc_id FROM papers WHERE id = 1").fetchone() == (
+            OLD_FILES[0][0],
+        )
+    check.close()
+
+
+@pytest.mark.parametrize("mode", ["autocommit", "caller transaction"])
+def test_doc_id_migration_rolls_back_only_itself_after_a_crash(tmp_path, monkeypatch, mode):
+    """#10: a crash while filling in doc_id undoes the column, and leaves neither an open
+    transaction nor the caller's own uncommitted work undone."""
+    path = tmp_path / "old.sqlite3"
+    _old_db(path, "0.3.33")
+
+    def crash(cur):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(schema, "_fill_doc_ids", crash)
+    c = sqlite3.connect(path, autocommit=True)
+    if mode == "caller transaction":
+        c.execute("BEGIN")
+        c.execute("INSERT INTO papers(title) VALUES ('caller')")
+    with pytest.raises(KeyboardInterrupt):
+        schema._add_doc_id_column(c)
+    assert c.in_transaction == (mode == "caller transaction")
+    if c.in_transaction:
+        c.execute("COMMIT")
+    c.close()
+    with sqlite3.connect(path) as check:
+        titles = [r[0] for r in check.execute("SELECT title FROM papers ORDER BY id")]
+        cols = {r[1] for r in check.execute("PRAGMA table_info(papers)")}
+    check.close()
+    assert "doc_id" not in cols
+    assert titles == ["kept", "no file"] + ["caller"] * (mode == "caller transaction")
+
+
+def test_doc_id_migration_waits_for_another_process_migrating_the_same_database(
+    tmp_path, monkeypatch
+):
+    """#10: two jobs opening the same old database at once. The second waits for the
+    first's migration and finds the column there, instead of failing with "database is
+    locked" or "duplicate column name: doc_id"."""
+    import threading
+
+    path = tmp_path / "old.sqlite3"
+    _old_db(path, "0.3.33")
+    fill, second = schema._fill_doc_ids, {}
+
+    def open_second():
+        try:
+            init_db(path, busy_timeout_ms=30000).close()
+            second["ok"] = True
+        except Exception as e:  # reported by the assertion below
+            second["error"] = e
+
+    def fill_then_race(cur):
+        fill(cur)
+        monkeypatch.setattr(schema, "_fill_doc_ids", fill)
+        second["thread"] = threading.Thread(target=open_second)
+        second["thread"].start()
+        second["thread"].join(1.0)  # the first still holds its transaction
+
+    monkeypatch.setattr(schema, "_fill_doc_ids", fill_then_race)
+    init_db(path).close()
+    second["thread"].join(60)
+    assert second.get("ok"), second.get("error")
+    c = init_db(path)
+    assert c.execute("SELECT doc_id FROM papers WHERE id = 1").fetchone() == (OLD_FILES[0][0],)
+    c.close()
+
+
+OPEN_AT = """\
+import sys, time
+from litkit.db.schema import init_db, init_shard_db
+kind, path, start = sys.argv[1], sys.argv[2], float(sys.argv[3])
+while time.time() < start:
+    pass
+(init_db(path) if kind == "db" else init_shard_db(path, 0)).close()
+"""
+
+
+def test_old_database_opened_by_many_processes_at_once_is_upgraded_by_one(tmp_path):
+    """#10: jobs started together (a consumer and producers, or several workers) each
+    check for the missing columns and add them. Unlocked, the late ones failed with
+    "duplicate column name". Every opener must succeed, three times over."""
+    import subprocess
+    import time
+
+    for attempt in range(3):
+        path = tmp_path / f"old{attempt}.sqlite3"
+        _old_db(path, "0.3.33")
+        start = str(time.time() + 3)
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", OPEN_AT, ("db", "shard")[i % 2], str(path), start],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            for i in range(16)
+        ]
+        outs = [p.communicate(timeout=120)[0] for p in procs]
+        assert [p.returncode for p in procs] == [0] * 16, "\n".join(o for o in outs if o)
+        c = init_db(path)
+        assert c.execute("SELECT doc_id FROM papers WHERE id = 1").fetchone() == (OLD_FILES[0][0],)
+        c.close()
+
+
+def test_doc_id_migration_skips_a_column_another_process_added(tmp_path):
+    """#10: the column is checked again once the migration holds the write lock."""
+    path = tmp_path / "old.sqlite3"
+    _old_db(path, "0.3.33")
+    with sqlite3.connect(path) as c:
+        c.execute("ALTER TABLE papers ADD COLUMN doc_id TEXT")
+        c.execute("UPDATE papers SET doc_id = 'set elsewhere' WHERE id = 1")
+    c = sqlite3.connect(path)
+    schema._add_doc_id_column(c)
+    assert c.execute("SELECT doc_id FROM papers ORDER BY id").fetchall() == [
+        ("set elsewhere",),
+        (None,),
+    ]
     c.close()
 
 

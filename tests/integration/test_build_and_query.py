@@ -16,7 +16,7 @@ from pathlib import Path
 import faiss
 import pytest
 
-from conftest import CORPUS, jats, write_tar
+from conftest import CORPUS, downgrade_to_0_3_33, jats, write_tar
 from litkit.index import faiss_load, kind_and_core
 
 RUNNER = Path(__file__).with_name("run_litkit_fake.py")
@@ -387,6 +387,35 @@ def test_update_adds_new_tar(built, corpus_dir):
     assert _count(ws, "SELECT COUNT(*) FROM chunks") == EXPECTED_CHUNKS + 2
     assert _ntotal(ws, "papers.faiss") == EXPECTED_PAPERS + 1
     assert _ntotal(ws, "chunks.faiss") == EXPECTED_CHUNKS + 2
+
+
+def test_update_upgrades_workspace_created_before_doc_id(built, corpus_dir):
+    """#10: a workspace built before 0.3.34 failed every build with "no such column:
+    doc_id". After the upgrade, --update adds only the new paper, and queries work."""
+    ws, _ = built
+    downgrade_to_0_3_33(ws)
+    extra = dict(
+        pmcid="PMC100009",
+        pmid="900009",
+        title="Prion folding",
+        abstract="Prions misfold.",
+        paragraphs=[],
+    )
+    write_tar(corpus_dir / "b.tar", {"x/PMC100009.nxml": jats(**extra)})
+    _ok(
+        litkit(
+            ws, "--build-only", "--faiss-writer", "--update", "--tar-dir", str(corpus_dir), *FLAT
+        )
+    )
+    # The old papers are neither re-embedded nor re-chunked: one paper and 2 chunks more.
+    assert _count(ws, "SELECT COUNT(*) FROM papers") == EXPECTED_PAPERS + 1
+    assert _count(ws, "SELECT COUNT(*) FROM chunks") == EXPECTED_CHUNKS + 2
+    assert _ntotal(ws, "papers.faiss") == EXPECTED_PAPERS + 1
+    assert _ntotal(ws, "chunks.faiss") == EXPECTED_CHUNKS + 2
+    assert _count(ws, "SELECT COUNT(*) FROM papers WHERE in_index = 0") == 0
+    title = CORPUS["hiv"]["title"]
+    proc = _ok(litkit(ws, "--no-llm", "--top-papers", "1", "--per-paper-cap", "0", title))
+    assert set(_context_titles(proc.stdout)) == {title}
 
 
 # The paper index type matters for #7: HNSW, the default, can't remove vectors.
