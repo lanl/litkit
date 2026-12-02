@@ -751,6 +751,12 @@ def test_retained_local_shard_cannot_replace_newer_progress(isolated_env, tmp_pa
         assert db.execute("SELECT title FROM papers WHERE in_index=1 ORDER BY title").fetchall() == [("A",), ("B",)]
     assert _ntotal(shared, "papers.faiss") == 2
     assert not list((shared / "emb_segments").glob("*.unresolved.*"))
+    # A requeue can land on a node whose cleanup removed only the database.
+    (retained / "sqlite" / "litkit_shard_00.sqlite3").unlink()
+    assert list((retained / "emb_segments").glob("*.npz"))
+    with producer_shard_lock(sql, 0):
+        assert not handoff.prepare_local_shard(retained, shared, 0)
+    assert not list((shared / "emb_segments").glob("*.npz"))
 
 
 @pytest.mark.parametrize("stale", ["segments", "sqlite", "checkpoint", "merged_segments"])

@@ -819,6 +819,65 @@ def test_first_failed_batch_backup_cannot_claim_completed_rows(tmp_path, archive
     assert build.rows() == (0, 0, 0)
 
 
+def test_a_complete_old_shard_cannot_revert_its_merged_successor(tmp_path):
+    from litkit.segments import shard_ckpt_path
+
+    a, b = tmp_path / "a.tar", tmp_path / "b.tar"
+    write_tar(a, {"a.xml": jats(title="A")})
+    write_tar(b, {"b.xml": jats(title="B")})
+    build = Build(tmp_path / "source", a)
+    build.run()
+    old = tmp_path / "older"
+    shutil.copytree(build.root, old)
+    main_path = build.root / "litkit.sqlite3"
+    # A retained shard may legitimately advance beyond the last merged batch.
+    with closing(init_db(main_path)) as main:
+        assert merge_shard_databases(main, False, segment_dir=build.segments)["papers"] == 1
+    build.run(tar_paths=[a, b])
+    with closing(init_db(main_path)) as main:
+        assert merge_shard_databases(main, segment_dir=build.segments)["papers"] == 1
+    shutil.copyfile(old / build.db.name, build.db)
+    shutil.rmtree(build.segments)
+    shutil.copytree(old / build.segments.name, build.segments)
+    shard_ckpt_path(build.root, 0).unlink()
+    with pytest.raises(RuntimeError, match="does not descend"):
+        build.run(tar_paths=[a, b])
+    with closing(init_db(main_path)) as main:
+        with pytest.raises(RuntimeError, match="does not descend"):
+            merge_shard_databases(main, segment_dir=build.segments)
+        assert main.execute("SELECT title FROM papers ORDER BY title").fetchall() == [("A",), ("B",)]
+    assert build.db.is_file()
+
+
+def test_failed_legacy_upgrade_checks_inherited_rows_again(tmp_path, monkeypatch):
+    from litkit.segments import save_checkpoint
+
+    a, b = tmp_path / "a.tar", tmp_path / "b.tar"
+    write_tar(a, {"a.xml": jats(title="Legacy")})
+    write_tar(b, {"b.xml": jats(title="New")})
+    build = Build(tmp_path / "sqlite", a)
+    build.run()
+    with closing(connect_db(build.db)) as old:
+        old.execute("DROP TABLE ingest_checkpoint")
+        old.execute("DROP TABLE ingest_publication")
+        old.commit()
+    save_checkpoint({"build_stream": {str(a): 1}}, build.checkpoint, build.root / "ckpt.lock", 0)
+    def crash(*args, **kwargs):
+        raise InjectedFailure
+    with monkeypatch.context() as fault:
+        fault.setattr(ChunkSegmentWriter, "stage", crash)
+        with pytest.raises(InjectedFailure):
+            build.run(tar_paths=[b])
+    wrong = tmp_path / "empty"
+    with pytest.raises(RuntimeError, match="fresh workspace"):
+        build.run(tar_paths=[a, b], paper_seg_writer=SegmentWriter(wrong), chunk_seg_writer=ChunkSegmentWriter(wrong))
+    with closing(init_db(build.root / "litkit.sqlite3")) as main:
+        with pytest.raises(RuntimeError, match="fresh workspace"):
+            merge_shard_databases(main, segment_dir=wrong)
+    assert build.run(tar_paths=[a, b])[2:] == (1, 1)
+    assert [len(ids) for ids, _ in build.consume()] == [2, 2]
+
+
 def test_restart_finishes_an_interrupted_output_revision(tmp_path, archive, monkeypatch):
     build = Build(tmp_path / "producer", archive)
     replace = os.replace

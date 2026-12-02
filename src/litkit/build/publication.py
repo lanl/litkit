@@ -135,6 +135,11 @@ class BatchPublication:
             "VALUES (1, ?, ?, ?, ?)",
             owner,
         )
+        if self.producer and self.checkpoint.get("producer_revision"):
+            self.conn.execute("CREATE TABLE IF NOT EXISTS ingest_ancestors (revision TEXT PRIMARY KEY)")
+            self.conn.execute(
+                "INSERT OR IGNORE INTO ingest_ancestors VALUES (?)", (self.checkpoint["producer_revision"],)
+            )
         if not in_transaction:
             commit_transaction(self.conn)
         self.token = token

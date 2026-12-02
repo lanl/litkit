@@ -10,6 +10,8 @@ from contextlib import closing, nullcontext
 from itertools import chain
 from pathlib import Path
 
+from litkit.db.handoff import completed_checkpoint
+from litkit.db.publication import read_publication
 from litkit.segments.constants import BUILD_META_FILENAME
 from litkit.segments.discovery import is_pending_segment, iter_segment_files
 
@@ -33,9 +35,12 @@ def verify_legacy_shard(
     *, merged_db: sqlite3.Connection | None = None,
 ) -> None:
     """Account for old producer rows, including rows committed before the first checkpoint."""
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingest_publication'"
-    ).fetchone() or not conn.execute("SELECT 1 FROM files LIMIT 1").fetchone():
+    if completed_checkpoint(conn) or not conn.execute("SELECT 1 FROM files LIMIT 1").fetchone():
+        return
+    journal = read_publication(conn)
+    if journal and journal.tar is not None:
+        # The first verified modern batch has committed but still needs its
+        # two staged outputs. Publication recovery checks their recorded roots.
         return
 
     import numpy as np

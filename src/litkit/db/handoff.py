@@ -135,11 +135,11 @@ def prepare_local_shard(local, workspace, shard_id):
             legacy = not db.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='ingest_publication'"
             ).fetchone()
-            if legacy and db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
-                return False  # Verify old segments and any already-consumed rows on shared storage.
             if not legacy and db.execute("SELECT 1 FROM ingest_publication").fetchone():
                 return False  # Recover private staging in its original workspace.
             saved = completed_checkpoint(db)
+            if not saved and db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
+                return False  # Verify inherited rows even if the first modern reservation rolled back.
     if saved is None and not checkpoint.is_file() and (sqlite_dir / "litkit.sqlite3").is_file():
         uri = (sqlite_dir / "litkit.sqlite3").resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as main:
@@ -162,6 +162,10 @@ def prepare_local_shard(local, workspace, shard_id):
         version = _shared_version(sqlite_dir, shard_id)
         expected = json.loads(base.read_text()) if base.is_file() else {}
         return expected == version
+    if any(target.parent.iterdir()) or any((local / "emb_segments").iterdir()):
+        # Cleanup of a completed job can remove its database before its old
+        # segments. A new local seed must start in empty directories.
+        return False
     if source.is_file():
         _backup(source, target.with_suffix(".seed"))
     if checkpoint.is_file():

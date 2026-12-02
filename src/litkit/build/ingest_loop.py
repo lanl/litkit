@@ -48,7 +48,8 @@ from litkit.db import (
 )
 from litkit.build.publication import BatchPublication
 from litkit.db.connection import batch_transaction, commit_transaction
-from litkit.db.handoff import merged_checkpoints
+from litkit.db.handoff import completed_checkpoint, merged_checkpoints
+from litkit.db.publication import read_publication
 from litkit.db.schema import ensure_paper_embedding_column
 from litkit.db.sharding import producer_shard_lock
 from litkit.segments.metadata import verify_legacy_shard
@@ -694,9 +695,9 @@ def process_tar_files(
             # A legacy checkpoint can arrive without all of its shard rows.
             # After a merge the checkpoint can also outlive its database.
             # In both cases verify file records as the archives are replayed.
-            if publication.checkpoint.get("build_stream") and not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingest_publication'"
-            ).fetchone():
+            journal = read_publication(conn)
+            if (publication.checkpoint.get("build_stream") and not completed_checkpoint(conn)
+                    and not (journal and journal.tar is not None)):
                 publication.checkpoint.pop("build_stream")
                 publication.save_checkpoint()
         if embed_producer or faiss_writer:
