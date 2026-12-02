@@ -126,23 +126,22 @@ def merged_shard_databases(
                 f"Cannot merge: {names} has unfinished batch publication or cleanup. "
                 "Resume the interrupted producer in its original workspace and segment directory."
             )
-        if segment_dir is None and sqlite_dir.name == "sqlite":
-            segment_dir = sqlite_dir.parent / "emb_segments"
+        default_segments = sqlite_dir.parent / "emb_segments"
+        if segment_dir is None and sqlite_dir.name == "sqlite" and (
+            default_segments.is_dir() or any(sqlite_dir.glob("build_checkpoint_shard_*.json"))
+        ):
+            segment_dir = default_segments
         if segment_dir is not None:
-            from litkit.segments.checkpoint import load_checkpoint
-            from litkit.segments.metadata import verify_legacy_checkpoint
+            from litkit.segments.metadata import verify_legacy_shard
 
             for shard in shards:
                 suffix = shard.stem.removeprefix("litkit_shard_")
                 if not suffix.isdecimal():
                     continue
                 shard_id = int(suffix)
-                checkpoint = load_checkpoint(sqlite_dir / "build_checkpoint.json", shard_id)
-                if checkpoint:
-                    uri = shard.resolve().as_uri() + "?mode=ro"
-                    with closing(sqlite3.connect(uri, uri=True)) as source:
-                        verify_legacy_checkpoint(source, checkpoint, shard_id, segment_dir, segment_dir,
-                                                 merged_db=main_conn)
+                uri = shard.resolve().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True)) as source:
+                    verify_legacy_shard(source, shard_id, segment_dir, segment_dir, merged_db=main_conn)
         yield _merge_locked_shards(main_conn, shards, delete_after_merge)
 
 

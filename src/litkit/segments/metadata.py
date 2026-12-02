@@ -28,13 +28,11 @@ def has_segment_files(seg_dir: Path) -> bool:
     return any(path for kind in ("papers", "chunks") for path in iter_segment_files(Path(seg_dir), kind))
 
 
-def verify_legacy_checkpoint(
-    conn: sqlite3.Connection, checkpoint: dict, shard_id: int, paper_dir: Path, chunk_dir: Path,
+def verify_legacy_shard(
+    conn: sqlite3.Connection, shard_id: int, paper_dir: Path, chunk_dir: Path,
     *, merged_db: sqlite3.Connection | None = None,
 ) -> None:
-    """Before trusting an old producer checkpoint, account for its unindexed rows."""
-    if not any(checkpoint.get("build_stream", {}).values()):
-        return
+    """Account for old producer rows, including rows committed before the first checkpoint."""
     if conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingest_publication'"
     ).fetchone() or not conn.execute("SELECT 1 FROM files LIMIT 1").fetchone():
@@ -43,10 +41,16 @@ def verify_legacy_checkpoint(
     import numpy as np
 
     message = (
-        f"Cannot verify the checkpoint for legacy producer shard {shard_id}. "
+        f"Cannot verify the embeddings for legacy producer shard {shard_id}. "
         "Use its original segment directory. If the producer was interrupted, "
         "rebuild from the original archives in a fresh workspace."
     )
+    # Old files carry only (doc_id, ord). They cannot identify which text was
+    # embedded after a replacement deleted chunk rows or an alias reused an ordinal.
+    replaced = conn.execute("SELECT MAX(id) > COUNT(*) FROM chunks").fetchone()[0]
+    different_texts = conn.execute(
+        "SELECT 1 FROM chunks GROUP BY paper_id, ord HAVING MIN(text) <> MAX(text) LIMIT 1"
+    ).fetchone()
     for kind, directory, prefix, query in (
         ("papers", paper_dir, "paper_seg", "SELECT id, doc_id FROM papers WHERE in_index=0"),
         ("chunks", chunk_dir, "chunk_seg", "SELECT c.id, p.doc_id, c.ord FROM chunks c "
@@ -62,6 +66,8 @@ def verify_legacy_checkpoint(
         for path in iter_segment_files(directory, kind):
             if path.name.startswith(prefix + "_") and not path.name.startswith(f"{prefix}_{shard_id}_"):
                 continue
+            if replaced or different_texts:
+                raise RuntimeError(f"Legacy segment files do not identify the stored revision. {message}")
             with np.load(path, allow_pickle=True) as segment:
                 if "vecs" not in segment.files and "emb" not in segment.files:
                     continue

@@ -49,7 +49,7 @@ from litkit.build.publication import BatchPublication
 from litkit.db.connection import batch_transaction, commit_transaction
 from litkit.db.schema import ensure_paper_embedding_column
 from litkit.db.sharding import producer_shard_lock
-from litkit.segments.metadata import verify_legacy_checkpoint
+from litkit.segments.metadata import verify_legacy_shard
 from litkit.build.helpers import (
     pack_body,
     dedupe_papers_with_doc_ids,
@@ -661,8 +661,8 @@ def process_tar_files(
             chunk_seg_writer.outdir if embed_producer else chunk_index_path.parent,
         )
         if embed_producer:
-            verify_legacy_checkpoint(
-                conn, publication.checkpoint, paper_seg_writer.shard_id,
+            verify_legacy_shard(
+                conn, paper_seg_writer.shard_id,
                 paper_seg_writer.outdir, chunk_seg_writer.outdir,
             )
         if embed_producer or faiss_writer:

@@ -275,18 +275,27 @@ def test_ingest_and_merge_through_existing_pre_embedding_text_connections(tmp_pa
         assert reopened.execute("SELECT embedding_text FROM papers").fetchall() == [("Revised",)]
 
 
-@pytest.mark.parametrize("legacy_files", ["ready", "pending", "missing"])
+@pytest.mark.parametrize("legacy_files", ["ready", "pending", "missing", "stale_revision", "changed_alias"])
+@pytest.mark.parametrize("has_checkpoint", [True, False])
 def test_upgrade_verifies_old_producer_checkpoint_before_resume_or_merge(
-    tmp_path, archive, legacy_files, monkeypatch
+    tmp_path, archive, legacy_files, has_checkpoint, monkeypatch
 ):
-    from litkit.segments import save_checkpoint
+    from litkit.segments import save_checkpoint, shard_ckpt_path
 
     build = Build(tmp_path / "producer", archive)
     build.run(paper_batch=1)
     with closing(connect_db(build.db)) as old:
         old.execute("DROP TABLE ingest_publication")
         old.execute("ALTER TABLE papers DROP COLUMN embedding_text")
-    save_checkpoint({"build_stream": {str(archive): 3}}, build.checkpoint, build.root / "ckpt.lock", 0)
+        if legacy_files in {"stale_revision", "changed_alias"}:
+            if legacy_files == "stale_revision":
+                old.execute("DELETE FROM chunks WHERE paper_id=1 AND ord=-1")
+            old.execute("INSERT INTO chunks(paper_id, ord, text) VALUES (1, -1, 'Changed after the save')")
+            old.commit()
+    if has_checkpoint:
+        save_checkpoint({"build_stream": {str(archive): 3}}, build.checkpoint, build.root / "ckpt.lock", 0)
+    else:
+        shard_ckpt_path(build.root, 0).unlink()
     for kind, prefix in [("papers", "paper_seg"), ("chunks", "chunk_seg")]:
         for i, current in enumerate(_glob_segment_files(build.segments, kind)):
             old = current.rename(build.segments / f"{prefix}_0_{i}_legacy.npz")
@@ -312,7 +321,7 @@ def test_upgrade_verifies_old_producer_checkpoint_before_resume_or_merge(
             with pytest.raises(RuntimeError, match="fresh workspace"):
                 merge_shard_databases(main, segment_dir=build.segments)
             assert build.db.is_file()
-            assert build.progress() == 3
+            assert build.progress() == (3 if has_checkpoint else 0)
             assert main.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
 
 
