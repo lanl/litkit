@@ -28,6 +28,7 @@ from litkit.segments.discovery import iter_segment_files, segment_order
 from litkit.index.dedup import add_with_ids_dedup
 from litkit.index.io import faiss_save, faiss_save_force
 from litkit.index.ids import make_id_selector, safe_remove_ids
+from litkit.index.introspection import faiss_present_ids, kind_and_core
 
 if TYPE_CHECKING:
     from litkit.config.paths import WorkspacePaths
@@ -81,6 +82,33 @@ def _report_segment_error(errors: list[str] | None, path: Path, error: Exception
     _eprint(f"[segments] ERROR ingesting {message}")
     if errors is not None:
         errors.append(message)
+
+
+def _remove_obsolete_chunks(conn, index, path, faiss_lock, db_lock, lock_factory):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='obsolete_chunk_vectors'").fetchone():
+        return
+    ids = [row[0] for row in conn.execute("SELECT id FROM obsolete_chunk_vectors")]
+    if ids:
+        with lock_factory(faiss_lock):
+            index.remove_ids(np.asarray(ids, dtype=np.int64))
+            faiss_save_force(index, path)
+        with lock_factory(db_lock) if db_lock else nullcontext(), conn:
+            conn.executemany("DELETE FROM obsolete_chunk_vectors WHERE id=?", ((i,) for i in ids))
+
+
+def _hnsw_without_ids(index, replacing):
+    """Rebuild a graph without the old revisions. HNSW cannot remove individual nodes."""
+    replacement = faiss.clone_index(index)
+    replacement.reset()
+    old_ids = faiss.vector_to_array(index.id_map)
+    core = faiss.downcast_index(index.index)
+    for start in range(0, len(old_ids), 4096):
+        batch = old_ids[start:start + 4096]
+        keep = np.array([i not in replacing for i in batch], dtype=bool)
+        if keep.any():
+            vectors = core.reconstruct_n(start, len(batch))
+            replacement.add_with_ids(vectors[keep], batch[keep])
+    return replacement
 
 
 def ingest_paper_segments(
@@ -152,6 +180,9 @@ def ingest_paper_segments(
     
     if unsaved_ids is None:
         unsaved_ids = []
+    hnsw_ids = None
+    if kind_and_core(paper_index)[0] == "hnsw":
+        hnsw_ids = faiss_present_ids(paper_index) or set()
     cur = conn.cursor()
     added_total = 0
     batch_counter = 0
@@ -236,12 +267,20 @@ def ingest_paper_segments(
             added, ids_added, saved = 0, [], False
             
             with FileLock(faiss_lock_path):
+                target = paper_index
+                if hnsw_ids is not None:
+                    replacing = hnsw_ids.intersection(ids)
+                    if replacing:
+                        target = _hnsw_without_ids(paper_index, replacing)
                 # add_with_ids_dedup handles removal internally - no explicit safe_remove_ids needed
-                added, ids_added = add_with_ids_dedup(paper_index, ids, X)
+                added, ids_added = add_with_ids_dedup(target, ids, X)
                 if added:
                     # Force save on first vectors, throttled save otherwise
-                    saved = faiss_save_force(paper_index, paper_index_path) if prior_ntotal == 0 \
-                            else faiss_save(paper_index, paper_index_path)
+                    saved = faiss_save_force(target, paper_index_path) if prior_ntotal == 0 \
+                            else faiss_save(target, paper_index_path)
+                    paper_index = target
+                    if hnsw_ids is not None:
+                        hnsw_ids.update(ids_added)
             
             if added:
                 unsaved_ids.append(ids_added)
@@ -333,6 +372,8 @@ def ingest_chunk_segments(
     outdir = Path(outdir)
     if not outdir.exists():
         return chunk_index, 0
+
+    _remove_obsolete_chunks(conn, chunk_index, chunk_index_path, faiss_lock_path, db_lock_path, FileLock)
     
     # Ensure external ID mapping is present for robust remove and add
     if not isinstance(chunk_index, faiss.IndexIDMap2):

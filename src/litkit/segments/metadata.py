@@ -32,13 +32,15 @@ def has_segment_files(seg_dir: Path) -> bool:
 
 def verify_legacy_shard(
     conn: sqlite3.Connection, shard_id: int, paper_dir: Path, chunk_dir: Path,
-    *, merged_db: sqlite3.Connection | None = None,
+    *, merged_db: sqlite3.Connection | None = None, before_rebuild: bool = False,
 ) -> None:
     """Account for old producer rows, including rows committed before the first checkpoint."""
-    if completed_checkpoint(conn) or not conn.execute("SELECT 1 FROM files LIMIT 1").fetchone():
+    if not before_rebuild and completed_checkpoint(conn):
+        return
+    if not conn.execute("SELECT 1 FROM files LIMIT 1").fetchone():
         return
     journal = read_publication(conn)
-    if journal and journal.tar is not None:
+    if not before_rebuild and journal and journal.tar is not None:
         # The first verified modern batch has committed but still needs its
         # two staged outputs. Publication recovery checks their recorded roots.
         return
@@ -50,6 +52,11 @@ def verify_legacy_shard(
         "Use its original segment directory. If the producer was interrupted, "
         "rebuild from the original archives in a fresh workspace."
     )
+    if before_rebuild:
+        message = (
+            f"Retained shard {shard_id} still depends on vectors in the current indices. "
+            "Finish the previous --consume-only run to merge and detach it, or rebuild in a fresh workspace."
+        )
     # Old files carry only (doc_id, ord). They cannot identify which text was
     # embedded after a replacement deleted chunk rows or an alias reused an ordinal.
     replaced = conn.execute("SELECT MAX(id) > COUNT(*) FROM chunks").fetchone()[0]
@@ -57,9 +64,9 @@ def verify_legacy_shard(
         "SELECT 1 FROM chunks GROUP BY paper_id, ord HAVING MIN(text) <> MAX(text) LIMIT 1"
     ).fetchone()
     for kind, directory, prefix, query in (
-        ("papers", paper_dir, "paper_seg", "SELECT id, doc_id FROM papers WHERE in_index=0"),
+        ("papers", paper_dir, "paper_seg", "SELECT id, doc_id FROM papers WHERE in_index=0 OR ?"),
         ("chunks", chunk_dir, "chunk_seg", "SELECT c.id, p.doc_id, c.ord FROM chunks c "
-         "JOIN papers p ON p.id=c.paper_id WHERE c.in_index=0"),
+         "JOIN papers p ON p.id=c.paper_id WHERE c.in_index=0 OR ?"),
     ):
         if any(is_pending_segment(path.name) and path.is_file()
                for path in directory.glob(f"{prefix}_{shard_id}_*")):
@@ -69,6 +76,8 @@ def verify_legacy_shard(
         ready_keys = set()
         for path in iter_shard_segment_files(directory, kind, shard_id):
             if replaced or different_texts:
+                if before_rebuild:
+                    raise RuntimeError(message)
                 raise RuntimeError(f"Legacy segment files do not identify the stored revision. {message}")
             with np.load(path, allow_pickle=True) as segment:
                 if "vecs" not in segment.files and "emb" not in segment.files:
@@ -81,10 +90,12 @@ def verify_legacy_shard(
                     # The consumer interprets these IDs in the main database.
                     # A shard-local integer can refer to a different main row.
                     raise RuntimeError(f"{path.name} has only numeric IDs and cannot verify a shard merge. {message}")
-        missing = (row for row in conn.execute(query) if tuple(row[1:]) not in ready_keys)
+        missing = (row for row in conn.execute(query, (before_rebuild,)) if tuple(row[1:]) not in ready_keys)
         first = next(missing, None)
         if first is None:
             continue
+        if before_rebuild:
+            raise RuntimeError(message)
         # A retained shard may have already been merged and its segments
         # consumed. Verify the indexed content before accepting that history.
         target = nullcontext(merged_db)

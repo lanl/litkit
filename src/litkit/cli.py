@@ -1307,7 +1307,7 @@ def _build_or_update_indices(args):
 
         with conn:
             conn.execute("BEGIN")
-            reset_publication(conn, SQLITE_DIR)
+            reset_publication(conn, SQLITE_DIR, seg_dir)
             for table in ("chunks", "papers", "files"):
                 cur.execute(f"DELETE FROM {table}")
             for path in (PAPER_INDEX_PATH, CHUNK_INDEX_PATH, CHUNK_TRAINED_FLAG, CKPT_PATH):

@@ -9,8 +9,8 @@ internal versions are summarized under 0.3.33.
 ### Fixed
 - Resubmitting a cluster build preserves populated FAISS indexes. A writer rebuild also retires detached shard checkpoints so producers can add new archives afterward.
 - Shard merges commit and detach each database before deleting it. Builds with more than ten producer shards can now merge every shard. Node-local transfers publish the checkpoint, database, segments and completion marker from a recoverable copy on shared storage. (#1)
-- Completed consumers now mark every saved paper and chunk as indexed when FAISS saves are throttled.
-- Tar builds commit articles in batches. Interrupted producers resume with complete paper and chunk segments, and consumers ignore unfinished files. For a producer already interrupted on an older release, rebuild from the original archives in a fresh workspace. (#13, #3, #4)
+- Completed consumers now mark every saved paper and chunk as indexed when FAISS saves are throttled. Incremental producers embed files recorded by SQLite-only workers and keep revised documents, passages and vectors together after a shard merge.
+- Tar builds commit articles in batches. Interrupted producers resume with complete paper and chunk segments, and consumers ignore unfinished files. If a shard interrupted on an older release has unverifiable or missing embeddings, rebuild from the original archives in a fresh workspace. (#13, #3, #4)
 - Keyword search now matches Unicode forms such as `ﬁbrosis`, `CD４`, and `marker²` in existing indexes. Applications executing `sqlite_norm_expr()` on their own SQLite connections can call `litkit.retrieval.register_search_normalizer(conn)` once. LitKit handles registration for its own searches. (#20)
 - Capped Stage-2 searches keep newly fetched chunks inside the paper shortlist. Sparse-shortlist fallback and explicit global lexical searches can still return other papers. (#25)
 - Corpus manifests accept dotted shard names without a tar extension. The CLI reports entries it cannot resolve. (#19)

@@ -19,15 +19,20 @@ from litkit.segments.discovery import segment_order
 from litkit.segments.writer import finalized_name
 
 
-def reset_publication(conn: sqlite3.Connection, sqlite_dir: Path) -> None:
+def reset_publication(conn: sqlite3.Connection, sqlite_dir: Path, seg_dir: Path) -> None:
     """Retire writer and detached shard progress while producer admission is held."""
     from litkit.db.sharding import shard_db_path
+    from litkit.db.handoff import readable_database
+    from litkit.segments.metadata import verify_legacy_shard
 
     if read_publication(conn):
         conn.execute("UPDATE ingest_publication SET tar=NULL WHERE singleton=1")
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='merged_shard_checkpoints'").fetchone():
         for (shard_id,) in conn.execute("SELECT shard_id FROM merged_shard_checkpoints").fetchall():
-            if shard_db_path(sqlite_dir, shard_id).exists():
+            source = shard_db_path(sqlite_dir, shard_id)
+            if source.exists():
+                with readable_database(source) as shard:
+                    verify_legacy_shard(shard, shard_id, seg_dir, seg_dir, before_rebuild=True)
                 continue  # A retained shard can still depend on its last merged revision.
             checkpoint = shard_ckpt_path(sqlite_dir, shard_id)
             checkpoint.unlink(missing_ok=True)

@@ -18,6 +18,8 @@ def already_processed(
     cur: sqlite3.Cursor,
     fpath: str,
     st,
+    *,
+    require_indexed: bool = False,
 ) -> bool:
     """Check if file at `fpath` with current stat `st` was already ingested.
     
@@ -32,10 +34,16 @@ def already_processed(
     Returns:
         True if file was already processed with same size/mtime
     """
-    cur.execute(
-        "SELECT size, mtime FROM files WHERE path = ?",
-        (fpath,)
-    )
+    if require_indexed:
+        # A SQLite-only worker can register files without ever writing vectors.
+        cur.execute("""
+            SELECT f.size, f.mtime FROM files f JOIN papers p ON p.id=f.paper_id
+            WHERE f.path=? AND p.in_index=1
+              AND EXISTS (SELECT 1 FROM chunks c WHERE c.paper_id=p.id)
+              AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.paper_id=p.id AND c.in_index IS NOT 1)
+        """, (fpath,))
+    else:
+        cur.execute("SELECT size, mtime FROM files WHERE path=?", (fpath,))
     row = cur.fetchone()
     if row is None:
         return False

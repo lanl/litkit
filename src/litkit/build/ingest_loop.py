@@ -239,6 +239,7 @@ def process_tar_files(
 
     replaced_papers: set[int] = set()
     replaced_chunks: set[int] = set()
+    revised_shard_papers: set[int] = set()
 
     def flush_batch(tar: str, members: int) -> None:
         nonlocal paper_index, chunk_index, papers_added_total, chunks_added_total
@@ -284,6 +285,13 @@ def process_tar_files(
             # Chunk rowids increase across commits, including when a revision
             # replaces old rows. The checkpoint also survives shard handoff.
             sequence = max(max(cids, default=0), publication.checkpoint.get("segment_sequence", 0) + 1)
+            if revised_shard_papers:
+                # Only replay metadata for revisions produced since the last
+                # merge. A retained shard may be merged more than once.
+                conn.execute("CREATE TABLE IF NOT EXISTS producer_revisions "
+                             "(paper_id INTEGER PRIMARY KEY, sequence INTEGER NOT NULL)")
+                conn.executemany("INSERT OR REPLACE INTO producer_revisions VALUES (?, ?)",
+                                 ((pid, sequence) for pid in revised_shard_papers))
 
             def stage_segments(paper_dir, chunk_dir):
                 return (
@@ -358,6 +366,7 @@ def process_tar_files(
             buf.clear()
         replaced_papers.clear()
         replaced_chunks.clear()
+        revised_shard_papers.clear()
 
     def process_tar(tpath: Path) -> None:
         rebuilding_tar = str(tpath) in rebuild_tars
@@ -467,7 +476,7 @@ def process_tar_files(
                 # Fast path 1: already processed (vast majority in --update mode)
                 if not rebuilding_tar:
                     known = db_already_processed(cur, f, st)
-                    if not known and merged is not None and db_already_processed(merged, f, st):
+                    if not known and merged is not None and db_already_processed(merged, f, st, require_indexed=True):
                         known = not cur.execute("SELECT 1 FROM files WHERE path=?", (f,)).fetchone()
                     if known:
                         processed_count += 1
@@ -506,13 +515,19 @@ def process_tar_files(
                     # Content-addressed doc_id: use DB's canonical doc_id when reusing
                     # an existing paper row.
                     existing_row = None
+                    canonical = None
                     if pmcid:
                         existing_row = cur.execute(
-                            "SELECT id, doc_id, embedding_text FROM papers WHERE pmcid=?", (pmcid,)
+                            "SELECT id, doc_id, embedding_text FROM papers WHERE pmcid=? AND pmcid<>''", (pmcid,)
                         ).fetchone()
                     if (existing_row is None) and pmid:
                         existing_row = cur.execute(
-                            "SELECT id, doc_id, embedding_text FROM papers WHERE pmid=?", (pmid,)
+                            "SELECT id, doc_id, embedding_text FROM papers WHERE pmid=? AND pmid<>''", (pmid,)
+                        ).fetchone()
+                    if existing_row is None:
+                        existing_row = cur.execute(
+                            "SELECT p.id, p.doc_id, p.embedding_text FROM files f JOIN papers p ON p.id=f.paper_id "
+                            "WHERE f.path=?", (f,)
                         ).fetchone()
 
                     if existing_row:
@@ -528,14 +543,17 @@ def process_tar_files(
                     else:
                         # A previous consume may have removed the shard that
                         # assigned this paper its canonical document ID.
-                        canonical = None
                         if merged is not None and pmcid:
                             canonical = merged.execute(
-                                "SELECT doc_id FROM papers WHERE pmcid=?", (pmcid,)
+                                "SELECT doc_id FROM papers WHERE pmcid=? AND pmcid<>''", (pmcid,)
                             ).fetchone()
                         if merged is not None and not canonical and pmid:
                             canonical = merged.execute(
-                                "SELECT doc_id FROM papers WHERE pmid=?", (pmid,)
+                                "SELECT doc_id FROM papers WHERE pmid=? AND pmid<>''", (pmid,)
+                            ).fetchone()
+                        if merged is not None and not canonical:
+                            canonical = merged.execute(
+                                "SELECT p.doc_id FROM files f JOIN papers p ON p.id=f.paper_id WHERE f.path=?", (f,)
                             ).fetchone()
                         canon_doc_id = canonical[0] if canonical and canonical[0] else f
                         cur.execute(
@@ -549,7 +567,8 @@ def process_tar_files(
                         is not None
                     )
                     old_ids = []
-                    if seen_this_path:
+                    shard_revision = embed_producer and (existing_row is not None or canonical is not None)
+                    if seen_this_path or (shard_revision and existing_row):
                         old_ids = [row[0] for row in cur.execute(
                             "SELECT id FROM chunks WHERE paper_id=?", (pid,)
                         )]
@@ -584,6 +603,12 @@ def process_tar_files(
                         paper_ids_buf.append(pid)
                         paper_texts_buf.append(ta_ab)
                         paper_doc_ids_buf.append(canon_doc_id)
+                    if shard_revision:
+                        cur.execute(
+                            "UPDATE papers SET title=?, abstract=?, source_path=?, embedding_text=? WHERE id=?",
+                            (meta["title"], meta["abstract"], meta.get("source_path"),
+                             previous_text if reuse_embedding else ta_ab, pid),
+                        )
 
                     body = pack_body(meta, chunk_target_chars, chunk_min_chars, chunk_overlap)
                     proposed_chunks = [(-1, ta_ab, None)] if ta_ab else []
@@ -606,8 +631,9 @@ def process_tar_files(
                     if existing_row and not reuse_embedding:
                         # A saved ID alone cannot distinguish two revisions after restart.
                         replaced_papers.add(pid)
-                    if seen_this_path:
-                        replaced_chunks.update(old_ids)
+                    replaced_chunks.update(old_ids)
+                    if shard_revision:
+                        revised_shard_papers.add(pid)
 
                 except Exception as e:
                     _eprint(f"[ingest] ERROR tar://{tpath}!/{m.name}: {e.__class__.__name__}: {e}")

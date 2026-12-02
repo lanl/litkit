@@ -47,8 +47,11 @@ def list_shard_dbs(sqlite_dir: Path) -> list[Path]:
     if not sqlite_dir.exists():
         return []
     
-    shards = sorted(sqlite_dir.glob("litkit_shard_*.sqlite3"))
-    return shards
+    def shard_order(path):
+        suffix = path.stem.removeprefix("litkit_shard_")
+        return (int(suffix) if suffix.isdecimal() else -1, path.name)
+
+    return sorted(sqlite_dir.glob("litkit_shard_*.sqlite3"), key=shard_order)
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +195,38 @@ def merge_drained_shards(main_conn, sqlite_dir, delete_after_merge, segment_dir)
     return _merge_locked_shards(main_conn, shards, delete_after_merge, to_record)
 
 
+def _merge_revised_papers(conn, shard, mapping, since):
+    """Refresh retrieval text only for articles revised since this shard's last merge."""
+    if not conn.execute(f"SELECT 1 FROM {shard}.sqlite_master WHERE name='producer_revisions'").fetchone():
+        return
+    revisions = conn.execute(f"""
+        SELECT m.main_pid, p.id, p.title, p.abstract, p.source_path, p.embedding_text
+        FROM {shard}.producer_revisions r JOIN {shard}.papers p ON p.id=r.paper_id
+        JOIN {mapping} m ON m.shard_pid=p.id WHERE r.sequence > ?
+    """, (since,))
+    for main_id, local_id, title, abstract, source_path, embedding_text in revisions:
+        conn.execute("""
+            UPDATE papers SET in_index=CASE WHEN COALESCE(embedding_text,
+                (SELECT text FROM chunks WHERE paper_id=:id AND ord=-1 ORDER BY id DESC LIMIT 1)
+            ) IS :input THEN in_index ELSE 0 END,
+                title=:title, abstract=:abstract, source_path=:source, embedding_text=:input WHERE id=:id
+        """, {"title": title, "abstract": abstract, "source": source_path, "input": embedding_text, "id": main_id})
+        source = conn.execute(f"SELECT text, page, ord FROM {shard}.chunks WHERE paper_id=?", (local_id,))
+        conn.executemany("UPDATE chunks SET in_index=CASE WHEN text=? THEN in_index ELSE 0 END, "
+                         "text=?, page=? WHERE paper_id=? AND ord=?",
+                         ((text, text, page, main_id, ordinal) for text, page, ordinal in source))
+        obsolete = conn.execute(f"""
+            SELECT id FROM chunks WHERE paper_id=?
+            AND ord NOT IN (SELECT ord FROM {shard}.chunks WHERE paper_id=?)
+        """, (main_id, local_id)).fetchall()
+        if obsolete:
+            # The FAISS writer can remove these IDs after this SQLite merge
+            # commits, including on a retry after the source shard was deleted.
+            conn.execute("CREATE TABLE IF NOT EXISTS obsolete_chunk_vectors (id INTEGER PRIMARY KEY)")
+            conn.executemany("INSERT OR IGNORE INTO obsolete_chunk_vectors VALUES (?)", obsolete)
+            conn.executemany("DELETE FROM chunks WHERE id=?", obsolete)
+
+
 def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
     if not shard_dbs:
         return {"papers": 0, "chunks": 0, "files": 0, "shards": 0}
@@ -226,9 +261,6 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 # Count rows before merge for statistics
                 papers_before = main_cur.execute(
                     "SELECT COUNT(*) FROM papers"
-                ).fetchone()[0]
-                chunks_before = main_cur.execute(
-                    "SELECT COUNT(*) FROM chunks"
                 ).fetchone()[0]
                 files_before = main_cur.execute(
                     "SELECT COUNT(*) FROM files"
@@ -275,6 +307,12 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                         WHERE mc.paper_id = pm.main_pid AND mc.ord = c.ord
                     )
                 """)
+                chunks_merged = main_cur.rowcount
+
+                if shard_db in to_record:
+                    shard_id = to_record[shard_db][0]
+                    previous = merged_checkpoints(main_conn, shard_id).get(shard_id, {})
+                    _merge_revised_papers(main_conn, shard_alias, temp_map_table, previous.get("segment_sequence", 0))
                 
                 # 3) BULK MERGE FILES
                 # Insert/replace files with remapped paper_id
@@ -292,15 +330,11 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 papers_after = main_cur.execute(
                     "SELECT COUNT(*) FROM papers"
                 ).fetchone()[0]
-                chunks_after = main_cur.execute(
-                    "SELECT COUNT(*) FROM chunks"
-                ).fetchone()[0]
                 files_after = main_cur.execute(
                     "SELECT COUNT(*) FROM files"
                 ).fetchone()[0]
                 
                 papers_merged = papers_after - papers_before
-                chunks_merged = chunks_after - chunks_before
                 files_merged = files_after - files_before
                 
                 stats["papers"] += papers_merged

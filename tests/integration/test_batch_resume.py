@@ -307,7 +307,8 @@ def test_ingest_and_merge_through_existing_pre_embedding_text_connections(tmp_pa
             conn.execute("ALTER TABLE papers DROP COLUMN embedding_text")
     with closing(connect_db(build.db)) as producer:
         producer.autocommit = autocommit
-        assert build.run(conn=producer)[2:] == (1, 2)
+        # Both aliases are in the same batch, so only the final chunk is published.
+        assert build.run(conn=producer)[2:] == (1, 1)
         assert producer.execute("SELECT embedding_text FROM papers").fetchall() == [("Revised",)]
     with closing(connect_db(main_db)) as main:
         main.autocommit = autocommit
