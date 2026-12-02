@@ -1,13 +1,16 @@
 """Exercise writer ownership across independent processes using the same workspace."""
 
 import os
+import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
 from litkit.concurrent import FileLock
+from litkit.config.paths import WorkspacePaths
 
 GUARD_OWNER = """
 import sys
@@ -102,3 +105,40 @@ with FileLock(Path(sys.argv[1])):
         finally:
             if waiter.poll() is None:
                 waiter.kill()
+
+
+REPO = Path(__file__).resolve().parents[2]
+# Batch scripts and docs that ship in the repository (the PDF is built from the guides).
+# CHANGELOG.md is history: its #15 entry names the old path.
+SCRIPTS = sorted(REPO.glob("*.sbatch"))
+DOCS = [p for p in sorted(REPO.glob("*.md")) if p.name != "CHANGELOG.md"]
+DOCS += sorted(REPO.glob("*.sh")) + [REPO / "justfile"]
+# ".writer_guard" not preceded by a name, so attributes such as paths.writer_guard don't count
+WRONG_GUARD = re.compile(r"(?<![\w)\]])\.writer_guard\b")
+
+
+def _read(path):
+    return path.read_text(encoding="utf-8")
+
+
+def test_scripts_and_docs_name_the_guard_the_writer_creates(tmp_path):
+    """#15: the batch scripts and the cluster guide removed workspace/.writer_guard, which
+    litkit never creates, so a guard left by a crashed job blocked the next build."""
+    paths = WorkspacePaths(root=tmp_path, workspace=tmp_path / "workspace")
+    guard = paths.writer_guard.relative_to(paths.workspace).as_posix()
+    assert guard == "sqlite/faiss_writer.guard"
+    assert SCRIPTS, f"no batch scripts in {REPO}"
+
+    files = SCRIPTS + DOCS + sorted((REPO / "src").rglob("*.py"))
+    wrong = [p.relative_to(REPO).as_posix() for p in files if WRONG_GUARD.search(_read(p))]
+    assert wrong == []
+    no_cleanup = [
+        p.name
+        for p in SCRIPTS
+        if not any(
+            line.lstrip().startswith("rm -f") and f"/{guard}" in line
+            for line in _read(p).splitlines()
+        )
+    ]
+    assert no_cleanup == []
+    assert f"rm workspace/{guard}\n" in _read(REPO / "LITKIT_CLUSTER_GUIDE.md")

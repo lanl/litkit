@@ -18,7 +18,7 @@ from litkit.db import (
     merge_shard_databases,
     flush_pending_marks,
 )
-from litkit.index import faiss_load, faiss_save_force
+from litkit.index import faiss_load
 from litkit.segments import (
     ConsumerCoordinator,
     ingest_paper_segments,
@@ -119,14 +119,16 @@ def run_consume_only_mode(
     )
     eprint(f"[consumer] Ingested {p_added} paper vectors and {c_added} chunk vectors")
     
-    # Force save indices after ingestion
-    with FileLock(faiss_lock_path):
-        faiss_save_force(paper_index, paper_index_path)
-        faiss_save_force(chunk_index, chunk_index_path)
+    # No save here: each ingest function saves what it added before it returns,
+    # and the segment files it consumed are deleted only after that save (#2).
     
     with FileLock(db_lock_path):
         flush_pending_marks(conn.cursor())
         conn.commit()
     
+    # The next multi-node job in this workspace must wait for its own producers,
+    # and --rebuild refuses to run while these markers exist (#5).
+    consumer_coordinator.cleanup_done_files()
+
     eprint("[consumer] Consume-only mode completed")
     return True
