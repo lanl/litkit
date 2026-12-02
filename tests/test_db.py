@@ -267,3 +267,24 @@ def test_merge_drains_producers_one_at_a_time_and_accepts_unpadded_shards(tmp_pa
             assert stats["papers"] == stats["shards"] == len(names)
             assert held == {tmp_path / "producer-admission.lock"}
     assert acquired == {"producer-admission.lock", *(f"producer_{i}.lock" for i in range(12))}
+
+
+def test_merge_rejects_unverified_shard_local_numeric_segment_ids(tmp_path):
+    from contextlib import closing
+    import numpy as np
+    from litkit.db import merge_shard_databases, shard_db_path
+
+    segments = tmp_path / "segments"
+    segments.mkdir()
+    for i in range(2):
+        with closing(init_db(shard_db_path(tmp_path, i))) as shard, shard:
+            shard.execute("INSERT INTO papers(id, doc_id) VALUES (1, ?)", (f"doc-{i}",))
+            shard.execute("INSERT INTO chunks(id, paper_id, ord, text) VALUES (1, 1, -1, ?)", (f"text-{i}",))
+            shard.execute("INSERT INTO files(path, paper_id) VALUES ('paper.xml', 1)")
+    for table in ("papers", "chunks"):
+        np.savez(segments / f"{table}_sh0_001.npz", ids=[1], vecs=[[1., 0.]])
+    with closing(init_db(tmp_path / "main.sqlite3")) as main:
+        with pytest.raises(RuntimeError, match="numeric IDs"):
+            merge_shard_databases(main, segment_dir=segments)
+        assert main.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
+    assert all(shard_db_path(tmp_path, i).is_file() for i in range(2))

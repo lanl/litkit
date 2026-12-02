@@ -62,7 +62,6 @@ def verify_legacy_shard(
         # Healthy completed shards can be upgraded. The old checkpoint alone
         # cannot distinguish a completed archive from a batch whose files were deleted.
         ready_keys = set()
-        numeric_ids = set()
         for path in iter_segment_files(directory, kind):
             if path.name.startswith(prefix + "_") and not path.name.startswith(f"{prefix}_{shard_id}_"):
                 continue
@@ -76,9 +75,10 @@ def verify_legacy_shard(
                 elif kind == "chunks" and {"paper_doc_ids", "ords"} <= set(segment.files):
                     ready_keys.update(zip(segment["paper_doc_ids"], segment["ords"], strict=True))
                 elif "ids" in segment.files:
-                    numeric_ids.update(segment["ids"])
-        missing = (row for row in conn.execute(query)
-                   if row[0] not in numeric_ids and tuple(row[1:]) not in ready_keys)
+                    # The consumer interprets these IDs in the main database.
+                    # A shard-local integer can refer to a different main row.
+                    raise RuntimeError(f"{path.name} has only numeric IDs and cannot verify a shard merge. {message}")
+        missing = (row for row in conn.execute(query) if tuple(row[1:]) not in ready_keys)
         first = next(missing, None)
         if first is None:
             continue

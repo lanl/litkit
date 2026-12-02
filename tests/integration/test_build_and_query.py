@@ -601,6 +601,65 @@ def test_writer_consume_segments_reports_partial_pass_and_retries_in_order(isola
     np.testing.assert_array_equal(faiss_load(path).reconstruct(pid), vectors[2])
 
 
+@pytest.mark.parametrize("interruption", ["copy", "publish"])
+def test_local_shard_transfer_survives_interruption(isolated_env, corpus_dir, monkeypatch, interruption):
+    from litkit.db import handoff
+
+    shared = isolated_env
+    local = shared.parent / "node-local"
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(shared, "--init-indices-only", "--faiss-writer", *FLAT))
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(corpus_dir)]
+    consume = ["--build-only", "--consume-only", "--faiss-writer"]
+    _ok(litkit(local, *produce))
+
+    copy = handoff._copy_file
+    rename = Path.replace
+    with monkeypatch.context() as fault:
+        def fail_copy(path, dest):
+            if path.suffix == ".npz":
+                raise OSError("transfer interrupted")
+            return copy(path, dest)
+
+        def fail_publish(path, dest):
+            if path.suffix == ".done":
+                raise OSError("transfer interrupted")
+            return rename(path, dest)
+
+        if interruption == "copy":
+            fault.setattr(handoff, "_copy_file", fail_copy)
+        else:
+            fault.setattr(Path, "replace", fail_publish)
+        with pytest.raises(OSError, match="transfer interrupted"):
+            handoff.copy_handoff(local, shared, 0)
+
+    assert not (shared / "emb_segments" / "producer_0.done").exists()
+    if interruption == "copy":
+        assert not (shared / "sqlite" / "litkit_shard_00.sqlite3").exists()
+        assert not list((shared / "emb_segments").glob("*.npz"))
+        _ok(litkit(shared, *produce))  # Supported fallback to direct shared storage
+    _ok(litkit(shared, *consume))
+    assert not list(shared.glob("*/.litkit-handoff-*"))
+    with _db(shared) as db:
+        for table in ("papers", "chunks"):
+            rows = db.execute(f"SELECT id, in_index FROM {table} ORDER BY id").fetchall()
+            assert rows and all(flag == 1 for _, flag in rows)
+            assert sorted(faiss.vector_to_array(faiss_load(shared / "indices" / f"{table}.faiss").id_map)) == [
+                pid for pid, _ in rows
+            ]
+    if interruption == "publish":
+        (shared / "emb_segments" / "producer_0.done").unlink()
+        handoff.copy_handoff(local, shared, 0)  # Retrying the same transfer after consumption is harmless.
+        assert (shared / "emb_segments" / "producer_0.done").is_file()
+        assert not list((shared / "emb_segments").glob("*.npz"))
+        fresh = shared.parent / "next-node"
+        (fresh / "sqlite").mkdir(parents=True)
+        (fresh / "emb_segments").mkdir()
+        assert handoff.prepare_local_shard(fresh, shared, 0)
+        _ok(litkit(fresh, *produce))
+        assert not list((fresh / "emb_segments").glob("*.npz"))
+
+
 @pytest.mark.parametrize("interruption", ["before-commit", "before-publish", "after-commit"])
 def test_two_producers_resume_after_process_exit(
     isolated_env, corpus_dir, monkeypatch, interruption

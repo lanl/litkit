@@ -130,7 +130,7 @@ echo "Chunks index: flat (no IVF-PQ training)"
 echo "======================================"
 
 # Function to run producer in Charliecloud container
-# If USE_LOCAL_STAGING=1, writes to node-local SSD then rsyncs to NFS
+# If USE_LOCAL_STAGING=1, writes to node-local SSD then publishes the completed shard on NFS
 #
 # Key design principles:
 #   - Race-safe: no shared global exports; everything passed via srun --export=...
@@ -221,6 +221,23 @@ run_producer() {
                 echo "[Producer ${PRODUCER_NODE_ID}] [staging] Using node-local SSD: ${PRODUCER_LOCAL_STAGE_HOST}"
                 mkdir -p "${PRODUCER_LOCAL_STAGE_HOST}/sqlite" "${PRODUCER_LOCAL_STAGE_HOST}/emb_segments"
                 rm -f "${PRODUCER_LOCAL_STAGE_HOST}/.writer_guard" 2>/dev/null || true
+                # Hold ownership from the shared checkpoint read through the final handoff.
+                exec 7>>"${LITKIT_WORKSPACE}/sqlite/producer_${PRODUCER_NODE_ID}.queue"
+                exec 8>>"${LITKIT_WORKSPACE}/sqlite/producer-admission.lock"
+                exec 9>>"${LITKIT_WORKSPACE}/sqlite/producer_${PRODUCER_NODE_ID}.lock"
+                flock -x 7
+                flock -x 8
+                flock -x 9
+                flock -u 8
+                handoff="${LITKIT_REPO}/src/litkit/db/handoff.py"
+                location=$(python3 "${handoff}" prepare "${PRODUCER_LOCAL_STAGE_HOST}" "${LITKIT_WORKSPACE}" "${PRODUCER_NODE_ID}")
+                if [[ "${location}" == "shared" ]]; then
+                    echo "[Producer ${PRODUCER_NODE_ID}] Resuming an interrupted batch on NFS"
+                    ACTUAL_USE_LOCAL_STAGING=0
+                    CONTAINER_WS="${CONTAINER_NFS_WS}"
+                    EMBED_OUTDIR="${CONTAINER_WS}/emb_segments"
+                    exec 9>&- 8>&- 7>&-
+                fi
             else
                 echo "[Producer ${PRODUCER_NODE_ID}] [staging] Using NFS directly (no local staging)"
             fi
@@ -299,24 +316,11 @@ EOF
                 if [[ "${rc}" -eq 0 ]]; then
                     echo "[Producer ${PRODUCER_NODE_ID}] [staging] Syncing local outputs -> NFS (flat)"
                     mkdir -p "${LITKIT_WORKSPACE}/sqlite" "${LITKIT_WORKSPACE}/emb_segments"
-                    # Use absolute path to rsync for deterministic behavior across nodes
-                    rsync_ver="$(/usr/bin/rsync --version 2>/dev/null | head -1 || true)"
-                    echo "[Producer ${PRODUCER_NODE_ID}] [staging] rsync version: ${rsync_ver:-unknown}"
-                    # Publish into the shared workspace under the same shard lock as the
-                    # consumer. The local lock inode stays local. The done marker travels last.
-                    (
-                        flock -x 7
-                        flock -x 8
-                        flock -x 9
-                        flock -u 8
-                        /usr/bin/rsync -a --delay-updates --exclude="producer-admission.lock" --exclude="producer_*.lock" --exclude="producer_*.queue" "${PRODUCER_LOCAL_STAGE_HOST}/sqlite/" "${LITKIT_WORKSPACE}/sqlite/"
-                        /usr/bin/rsync -a --delay-updates --exclude="producer_*.done" "${PRODUCER_LOCAL_STAGE_HOST}/emb_segments/" "${LITKIT_WORKSPACE}/emb_segments/"
-                        /usr/bin/rsync -a "${PRODUCER_LOCAL_STAGE_HOST}/emb_segments/producer_${PRODUCER_NODE_ID}.done" "${LITKIT_WORKSPACE}/emb_segments/"
-                    ) 7>>"${LITKIT_WORKSPACE}/sqlite/producer_${PRODUCER_NODE_ID}.queue" 8>>"${LITKIT_WORKSPACE}/sqlite/producer-admission.lock" 9>>"${LITKIT_WORKSPACE}/sqlite/producer_${PRODUCER_NODE_ID}.lock"
+                    python3 "${handoff}" copy "${PRODUCER_LOCAL_STAGE_HOST}" "${LITKIT_WORKSPACE}" "${PRODUCER_NODE_ID}"
                     echo "[Producer ${PRODUCER_NODE_ID}] [staging] Cleanup local staging dir"
                     rm -rf "${PRODUCER_LOCAL_STAGE_HOST}"
                 else
-                    echo "[Producer ${PRODUCER_NODE_ID}] [staging] Not rsyncing (litkit failed). Preserving: ${PRODUCER_LOCAL_STAGE_HOST}" >&2
+                    echo "[Producer ${PRODUCER_NODE_ID}] [staging] Preserving failed producer output: ${PRODUCER_LOCAL_STAGE_HOST}" >&2
                 fi
             fi
 

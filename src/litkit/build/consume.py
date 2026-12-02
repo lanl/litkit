@@ -15,7 +15,7 @@ from sqlite3 import Connection
 from typing import TYPE_CHECKING, Callable
 
 from litkit.db import flush_pending_marks
-from litkit.db.sharding import merged_shard_databases
+from litkit.db.sharding import merged_shard_databases, recover_staged_shards
 from litkit.index import faiss_load, faiss_save_force
 from litkit.segments import (
     ConsumerCoordinator,
@@ -72,6 +72,12 @@ def run_consume_only_mode(
         eprint(f"[consumer] Progress: {complete}/{total} producers complete")
     
     cb = progress_callback or default_progress
+    sqlite_dir = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
+
+    def poll_progress(complete: int, total: int) -> None:
+        if complete < total:
+            recover_staged_shards(sqlite_dir, FileLock)
+        cb(complete, total)
     
     eprint("[consumer] Starting consume-only mode")
     
@@ -84,10 +90,11 @@ def run_consume_only_mode(
     
     eprint("[consumer] Waiting for producers to complete...")
     
+    recover_staged_shards(sqlite_dir, FileLock)
     completed = consumer_coordinator.wait_for_completion(
         poll_interval=poll_interval,
         timeout=timeout,
-        progress_callback=cb,
+        progress_callback=poll_progress,
     )
     
     if not completed:

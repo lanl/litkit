@@ -647,7 +647,7 @@ def process_tar_files(
     # Different shards can run in parallel. Two starts of the same shard must
     # serialize recovery, scanning, and publication against the same checkpoint.
     owner_lock = (
-        producer_shard_lock(sqlite_dir, ckpt_shard_id, FileLock)
+        producer_shard_lock(sqlite_dir, ckpt_shard_id, FileLock, database_open=True)
         if embed_producer and not _producer_locked else nullcontext()
     )
     with owner_lock:

@@ -1233,6 +1233,9 @@ def _build_or_update_indices(args):
         # Guard: --rebuild with unconsumed segments or active producers can corrupt data
         # This check is here (not in main()) because it requires heavy deps for segment functions
         if not getattr(args, "force_rebuild", False):
+            from litkit.db.sharding import recover_staged_shards
+
+            recover_staged_shards(SQLITE_DIR, FileLock)
             seg_dir = args.embed_outdir or EMBED_SEGMENTS_DIR
             conflict_reasons = []
             

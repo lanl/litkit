@@ -11,6 +11,7 @@ from pathlib import Path
 
 from litkit.concurrent.locking import FileLock
 from litkit.db.connection import commit_transaction, rollback_transaction
+from litkit.db.handoff import finish_handoff, staged_shards
 from litkit.db.publication import unpublished_shards
 from litkit.db.schema import citation_columns, ensure_paper_embedding_column, paper_embedding_column
 
@@ -92,13 +93,21 @@ def merge_shard_databases(
 
 
 @contextmanager
-def producer_shard_lock(sqlite_dir, shard_id, lock_factory=FileLock):
+def producer_shard_lock(sqlite_dir, shard_id, lock_factory=FileLock, *, database_open=False):
     """Register the shard under the admission lock before opening its database."""
     # A duplicate producer waits outside admission so other shards can start.
     with lock_factory(sqlite_dir / f"producer_{shard_id}.queue"), ExitStack() as owner:
         with lock_factory(sqlite_dir / "producer-admission.lock"):
             owner.enter_context(lock_factory(sqlite_dir / f"producer_{shard_id}.lock"))
+        finish_handoff(sqlite_dir, shard_id, database_open=database_open)
         yield
+
+
+def recover_staged_shards(sqlite_dir, lock_factory=FileLock):
+    """Complete interrupted transfers before checking the producers' completion markers."""
+    for shard_id in staged_shards(sqlite_dir):
+        with producer_shard_lock(sqlite_dir, shard_id, lock_factory):
+            pass
 
 
 @contextmanager
@@ -118,6 +127,8 @@ def merged_shard_databases(
         for path in sqlite_dir.glob("producer_*.lock"):
             with lock_factory(path):
                 pass
+        for shard_id in staged_shards(sqlite_dir):
+            finish_handoff(sqlite_dir, shard_id)
         shards = list_shard_dbs(sqlite_dir)
         pending = unpublished_shards(shards, include_reservations=True)
         if pending:

@@ -1,0 +1,183 @@
+"""Publish a completed node-local shard on shared storage. The caller holds the shard lock.
+
+The cluster script also runs this module directly on hosts without LitKit installed.
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+
+def _staging(sqlite_dir, shard_id):
+    name = ".litkit-handoff-" + str(shard_id)
+    return sqlite_dir / name, sqlite_dir.parent / "emb_segments" / name
+
+
+def staged_shards(sqlite_dir):
+    for path in sqlite_dir.glob(".litkit-handoff-*"):
+        suffix = path.name.rsplit("-", 1)[-1]
+        if suffix.isdecimal() and path.is_dir():
+            yield int(suffix)
+
+
+def _sync_dir(directory):
+    if os.name != "nt":
+        fd = os.open(str(directory), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _backup(source, target):
+    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(sqlite3.connect(str(target))) as backup:
+            db.backup(backup)
+
+
+def _copy_file(source, target):
+    shutil.copyfile(source, target)
+    # Flush while the private copy is writable, before restoring its source permissions.
+    with target.open("r+b") as stream:
+        os.fsync(stream.fileno())
+    shutil.copystat(source, target)
+
+
+def prepare_local_shard(local, workspace, shard_id):
+    """Seed an empty local workspace from shared progress before running the producer."""
+    sqlite_dir = workspace / "sqlite"
+    finish_handoff(sqlite_dir, shard_id)
+    target = local / "sqlite" / f"litkit_shard_{shard_id:02d}.sqlite3"
+    source = sqlite_dir / target.name
+    checkpoint = sqlite_dir / f"build_checkpoint_shard_{shard_id:02d}.json"
+    if source.is_file():
+        with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=rw", uri=True)) as db:
+            legacy = not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='ingest_publication'"
+            ).fetchone()
+            if legacy and db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
+                return False  # Verify old segments and any already-consumed rows on shared storage.
+            if not legacy and db.execute("SELECT 1 FROM ingest_publication").fetchone():
+                return False  # Recover private staging in its original workspace.
+    if checkpoint.is_file():
+        try:
+            progress = json.loads(checkpoint.read_text())
+        except (ValueError, OSError):
+            return False
+        if not isinstance(progress, dict) or "batch_reservation" in progress:
+            return False
+    if target.is_file():
+        return True  # This job may have progressed beyond the shared checkpoint.
+    if source.is_file():
+        _backup(source, target.with_suffix(".seed"))
+    if checkpoint.is_file():
+        dest = target.parent / checkpoint.name
+        _copy_file(checkpoint, dest.with_suffix(".seed"))
+        dest.with_suffix(".seed").replace(dest)
+    if source.is_file():
+        target.with_suffix(".seed").replace(target)
+    _sync_dir(target.parent)
+    return True
+
+
+def finish_handoff(sqlite_dir, shard_id, *, database_open=False):
+    """Finish all renames after a complete copy, or discard an interrupted private copy."""
+    db_stage, seg_stage = _staging(sqlite_dir, shard_id)
+    if not db_stage.exists():
+        return
+    ready = db_stage / "READY"
+    if ready.is_file():
+        if database_open:
+            raise RuntimeError("Close the shard connection and resume the producer CLI to finish its staged transfer.")
+        done = seg_stage / f"producer_{shard_id}.done"
+        for stage in (seg_stage, db_stage):
+            if stage == db_stage:
+                # The staged SQLite backup is self-contained. Sidecars left by
+                # an older copy do not belong to this snapshot.
+                for suffix in ("-journal", "-wal", "-shm"):
+                    sidecar = sqlite_dir / f"litkit_shard_{shard_id:02d}.sqlite3{suffix}"
+                    if sidecar.exists():
+                        sidecar.unlink()
+            for source in stage.iterdir():
+                if source != ready and source != done:
+                    source.replace(stage.parent / source.name)
+            _sync_dir(stage.parent)
+            _sync_dir(stage)
+        if done.exists():
+            done.replace(seg_stage.parent / done.name)
+        _sync_dir(seg_stage.parent)
+        _sync_dir(seg_stage)
+        ready.replace(sqlite_dir / f"producer_{shard_id}.transfer")
+        _sync_dir(sqlite_dir)
+        _sync_dir(db_stage)
+    # Keep the discoverable database-side directory until all cleanup succeeds.
+    if seg_stage.exists():
+        shutil.rmtree(seg_stage)
+        _sync_dir(seg_stage.parent)
+    shutil.rmtree(db_stage)
+    _sync_dir(db_stage.parent)
+
+
+def copy_handoff(source, workspace, shard_id):
+    """Receive both directories privately before publishing any checkpoint or segment."""
+    sqlite_dir = workspace / "sqlite"
+    finish_handoff(sqlite_dir, shard_id)
+    db_stage, seg_stage = _staging(sqlite_dir, shard_id)
+    source_db = source / "sqlite" / f"litkit_shard_{shard_id:02d}.sqlite3"
+    checkpoint = source / "sqlite" / f"build_checkpoint_shard_{shard_id:02d}.json"
+    segment_dir = source / "emb_segments"
+    done = segment_dir / f"producer_{shard_id}.done"
+    segments = sorted(segment_dir.glob(f"*_seg_{shard_id}_*.npz"))
+    if not source_db.is_file() or not done.is_file():
+        raise RuntimeError(f"Incomplete local producer output for shard {shard_id} in {source}")
+    digest = hashlib.sha256(checkpoint.read_bytes() if checkpoint.is_file() else b"")
+    for path in segments:
+        digest.update(b"\0" + os.fsencode(path.name))
+    receipt = sqlite_dir / f"producer_{shard_id}.transfer"
+    identity = digest.hexdigest()
+    if receipt.is_file() and receipt.read_text() == identity and (
+        (sqlite_dir / source_db.name).is_file() or (sqlite_dir / "litkit.sqlite3").is_file()
+    ):
+        final_done = workspace / "emb_segments" / done.name
+        if not final_done.is_file():
+            temporary = final_done.with_suffix(".done.tmp")
+            _copy_file(done, temporary)
+            temporary.replace(final_done)
+            _sync_dir(final_done.parent)
+        return
+    db_stage.mkdir(parents=True)
+    seg_stage.mkdir(parents=True)
+    _backup(source_db, db_stage / source_db.name)
+    for path in (checkpoint, source / "sqlite" / "ingest_failures.jsonl"):
+        if path.is_file():
+            _copy_file(path, db_stage / path.name)
+    meta = segment_dir / "build_meta.json"
+    for path in [*segments, done]:
+        _copy_file(path, seg_stage / path.name)
+    if meta.is_file():
+        _copy_file(meta, seg_stage / meta.name)
+    for stage in (db_stage, seg_stage):
+        _sync_dir(stage)
+        _sync_dir(stage.parent)
+    # Publish the complete receipt atomically too. A crash during its write
+    # leaves an uncommitted copy which a new producer may safely discard.
+    temporary = db_stage / "READY.tmp"
+    with temporary.open("x") as ready:
+        ready.write(identity)
+        ready.flush()
+        os.fsync(ready.fileno())
+    temporary.replace(db_stage / "READY")
+    _sync_dir(db_stage)
+    finish_handoff(sqlite_dir, shard_id)
+
+
+if __name__ == "__main__":
+    operation, source, workspace, shard = sys.argv[1:]
+    result = {"prepare": prepare_local_shard, "copy": copy_handoff}[operation](Path(source), Path(workspace), int(shard))
+    if operation == "prepare":
+        print("local" if result else "shared")
