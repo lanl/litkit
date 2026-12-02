@@ -63,8 +63,9 @@ SEG_DIR="${LITKIT_WORKSPACE}/emb_segments"
 # Debug mode for parallelism verification (set to 0 for quiet production runs)
 export LITKIT_DEBUG="${LITKIT_DEBUG:-1}"
 
-# Count remaining segment files
-n_segs=$(find "$SEG_DIR" -name '*.npz' 2>/dev/null | wc -l)
+# Count remaining segment files, including *.npz.ingesting ones that a stopped
+# consumer claimed and kept because no save covered them yet (#2)
+n_segs=$(find "$SEG_DIR" \( -name '*.npz' -o -name '*.npz.ingesting' \) 2>/dev/null | wc -l)
 echo "[resume] Found $n_segs segment files to ingest"
 
 if [[ "$n_segs" -eq 0 ]]; then
@@ -86,7 +87,7 @@ echo "[resume] Detected $n_shards shard(s) from segment filenames"
 #   1. This runs at job START (no concurrent writer for this workspace)
 #   2. Any prior writer is dead (SLURM guarantees our allocation is exclusive)
 # WARNING: Do NOT add this mid-job or if running concurrent writers.
-rm -f "${LITKIT_WORKSPACE}/.writer_guard" 2>/dev/null || true
+rm -f "${LITKIT_WORKSPACE}/sqlite/faiss_writer.guard" 2>/dev/null || true
 
 # Create fake completion markers so consume-only doesn't wait
 echo "[resume] Creating producer completion markers..."

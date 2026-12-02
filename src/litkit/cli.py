@@ -367,11 +367,12 @@ def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
     1. Cross-host guard handling:
        - On same host: we check PID liveness via os.kill(pid, 0) before evicting
        - On different host: we REFUSE to auto-evict (cannot verify PID liveness)
-         * Exit with instructions to manually remove the guard: rm .writer_guard
+         * Exit with instructions to manually remove the guard:
+           rm $WORKSPACE/sqlite/faiss_writer.guard
          * This prevents data corruption from evicting a legitimately running build
        - TTL only applies to same-host scenarios where we can verify PID is dead
        - Mitigations for stale cross-host guards:
-         * SLURM scripts should include `rm -f $WORKSPACE/.writer_guard` at job start
+         * SLURM scripts include `rm -f $WORKSPACE/sqlite/faiss_writer.guard` at job start
          * Users can manually remove stale guards if certain the other job is dead
        - Rationale: false eviction is catastrophic; manual intervention is safer
     
@@ -540,7 +541,7 @@ def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
                                 is_live = True  # Unknown error, be conservative
                     # Different host: NEVER auto-evict. We cannot verify PID liveness,
                     # so auto-eviction could corrupt data if a build is still running.
-                    # User must manually remove the guard: rm .writer_guard
+                    # User must manually remove the guard: rm $WORKSPACE/sqlite/faiss_writer.guard
                     if guard_host != socket.gethostname():
                         sys.stderr.write(
                             f"[writer] Guard held by DIFFERENT HOST ({guard_host}); cannot verify if process is alive.\n"
@@ -1122,6 +1123,11 @@ def build_or_update_indices(args):
             if meta is None and not args.init_indices_only:
                 manifest_path = str(args.tar_manifest) if args.tar_manifest else None
                 d.seg_write_build_meta(seg_dir, args.num_shards, manifest_path, mode="single")
+
+    # A producer's done marker from an earlier run would tell the consumer that this
+    # shard is finished while it is still running (#5).
+    if args.embed_producer:
+        d.SegProducerCoordinator(seg_dir, args.shard_id, args.num_shards).clear_stale_marker()
 
     # ═══════════════════════════════════════════════════════════════════════════
     # DATABASE CONCURRENCY CONTRACT

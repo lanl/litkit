@@ -13,6 +13,7 @@ from litkit.segments.constants import (
     CHUNK_SEGMENT_PREFIX,
     SEGMENT_EXTENSION,
 )
+from litkit.segments.writer import PENDING_SUFFIX
 
 
 def _eprint(msg: str = "", *, end: str = "\n") -> None:
@@ -31,19 +32,18 @@ def has_segment_files(seg_dir: Path) -> bool:
         seg_dir: Directory to check
     
     Returns:
-        True if any paper or chunk segment files exist
+        True if any finalized paper or chunk segment files exist
     """
     seg_dir = Path(seg_dir)
     if not seg_dir.exists():
         return False
     
-    # Check for paper segments
-    if list(seg_dir.glob(f"{PAPER_SEGMENT_PREFIX}_*{SEGMENT_EXTENSION}")):
-        return True
-    
-    # Check for chunk segments
-    if list(seg_dir.glob(f"{CHUNK_SEGMENT_PREFIX}_*{SEGMENT_EXTENSION}")):
-        return True
+    # Unfinished *_pending.npz files also match the globs, but aren't segments yet (#4)
+    pending = f"{PENDING_SUFFIX}{SEGMENT_EXTENSION}"
+    for prefix in (PAPER_SEGMENT_PREFIX, CHUNK_SEGMENT_PREFIX):
+        for p in seg_dir.glob(f"{prefix}_*{SEGMENT_EXTENSION}"):
+            if not p.name.endswith(pending):
+                return True
     
     return False
 

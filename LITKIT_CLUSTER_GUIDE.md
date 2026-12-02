@@ -628,7 +628,7 @@ Check producer logs for errors. If a producer crashes:
 
 If a previous job crashed without cleanup:
 ```bash
-rm workspace/.writer_guard
+rm workspace/sqlite/faiss_writer.guard
 ```
 
 The batch script does this automatically at job start.

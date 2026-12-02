@@ -54,6 +54,22 @@ class ProducerCoordinator:
         
         _eprint(f"[producer] Shard {self.shard_id} marked complete")
     
+    def clear_stale_marker(self) -> bool:
+        """Remove this shard's done file left by an earlier run.
+
+        Call when the producer starts: until it finishes, an old done file
+        would tell the consumer that this shard is already complete (#5).
+
+        Returns:
+            True if a done file was removed
+        """
+        try:
+            self._done_file.unlink()
+        except FileNotFoundError:
+            return False
+        _eprint(f"[producer] Removed stale {self._done_file.name} from an earlier run")
+        return True
+
     def is_complete(self) -> bool:
         """Check if this producer has marked completion."""
         return self._done_file.exists()

@@ -60,6 +60,10 @@ def _eprint(msg: str = "", *, end: str = "\n") -> None:
         pass
 
 
+class ShardDetachError(sqlite3.OperationalError):
+    """A merged shard database could not be detached from the main connection."""
+
+
 def merge_shard_databases(
     main_conn: sqlite3.Connection,
     delete_after_merge: bool = True,
@@ -80,6 +84,9 @@ def merge_shard_databases(
     Returns:
         Dict with merge statistics: {"papers": N, "chunks": M, "files": F, 
         "shards": S}
+
+    Raises:
+        ShardDetachError: A shard could not be detached after its merge.
     """
     # Derive sqlite_dir from main database path
     # The main_conn is typically to sqlite_dir/litkit.sqlite3
@@ -176,7 +183,11 @@ def merge_shard_databases(
                 
                 # Drop temp table immediately after use
                 main_cur.execute(f"DROP TABLE IF EXISTS {temp_map_table}")
-                
+
+                # Commit this shard before DETACH: the INSERTs above opened a
+                # transaction, and DETACH fails while it holds the shard (#1).
+                main_conn.commit()
+
                 # Count rows after merge for statistics
                 papers_after = main_cur.execute(
                     "SELECT COUNT(*) FROM papers"
@@ -203,14 +214,20 @@ def merge_shard_databases(
                     f"+{chunks_merged} chunks, +{files_merged} files "
                     f"({elapsed:.1f}s)"
                 )
-                
+
+            except Exception:
+                # Merge a shard completely or not at all, and end the transaction
+                # so the shard can be detached.
+                main_conn.rollback()
+                raise
             finally:
-                # Always detach the shard database
+                # Always detach the shard database. A failure ends the merge: a
+                # shard left attached makes every ATTACH after the tenth fail (#1).
                 try:
                     main_cur.execute(f"DETACH DATABASE {shard_alias}")
-                except Exception:
-                    pass
-            
+                except sqlite3.Error as e:
+                    raise ShardDetachError(f"could not detach {shard_db.name}: {e}") from e
+
             # Delete shard DB after successful merge
             if delete_after_merge:
                 try:
@@ -220,7 +237,9 @@ def merge_shard_databases(
                     _eprint(
                         f"[merge] WARNING: could not delete {shard_db.name}: {e}"
                     )
-            
+
+        except ShardDetachError:
+            raise
         except Exception as e:
             _eprint(
                 f"[merge] ERROR processing {shard_db.name}: "

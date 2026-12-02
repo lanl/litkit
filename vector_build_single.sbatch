@@ -460,7 +460,7 @@ fi
 #   1. This runs at job START (no concurrent writer for this workspace)
 #   2. Any prior writer is dead (SLURM guarantees our allocation is exclusive)
 # WARNING: Do NOT add this mid-job or if running concurrent writers.
-rm -f "${WORKSPACE:-$LITKIT_WORKSPACE}/.writer_guard" 2>/dev/null || true
+rm -f "${WORKSPACE:-$LITKIT_WORKSPACE}/sqlite/faiss_writer.guard" 2>/dev/null || true
 
 ### ----- RUN BUILD ------------------------------------------------------------
 echo "[info] Starting build in Charliecloud..."

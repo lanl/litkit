@@ -514,11 +514,8 @@ def process_tar_files(
                         paper_seg_writer.write(doc_ids=u_doc_ids, vecs=Xp)
                         conn.commit()
                         papers_added_total += len(u_ids)
-                        
-                        ckpt_stream[str(tpath)] = processed_count
-                        ckpt["build_stream"] = ckpt_stream
-                        seg_save_checkpoint(ckpt, ckpt_path, ckpt_lock, shard_id=ckpt_shard_id)
-                        persisted_count = processed_count
+                        # No checkpoint until the tar-boundary finalize(): this segment
+                        # is pending, and cleanup_pending() deletes it if that fails (#3)
                     except Exception as e:
                         conn.rollback()
                         _eprint(f"[flush] FATAL: paper segment flush failed: {e.__class__.__name__}: {e}")
@@ -594,11 +591,8 @@ def process_tar_files(
                         t_db = time.time() - t_db_start
                         
                         chunks_added_total += len(u_ids)
-                        
-                        ckpt_stream[str(tpath)] = processed_count
-                        ckpt["build_stream"] = ckpt_stream
-                        seg_save_checkpoint(ckpt, ckpt_path, ckpt_lock, shard_id=ckpt_shard_id)
-                        persisted_count = processed_count
+                        # No checkpoint until the tar-boundary finalize(): this segment
+                        # is pending, and cleanup_pending() deletes it if that fails (#3)
                         
                         # --- CYCLE TIMING: emit summary ---
                         total_docs_for_avg += cycle_docs
@@ -669,7 +663,7 @@ def process_tar_files(
                 # Persist every ckpt_every handled members
                 if (processed_count - persisted_count) >= ckpt_every:
                     if embed_producer:
-                        pass  # Producer checkpoints only after segment flush
+                        pass  # Producer checkpoints only after the tar-boundary finalize()
                     else:
                         conn.commit()
                         ckpt_stream[str(tpath)] = processed_count

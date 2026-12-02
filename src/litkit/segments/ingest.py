@@ -24,7 +24,11 @@ import numpy as np
 from litkit.db.queries import preload_paper_id_map, preload_chunk_id_map
 from litkit.index.dedup import add_with_ids_dedup
 from litkit.index.io import faiss_save, faiss_save_force
+from litkit.index.constants import INDEX_KIND_HNSW
 from litkit.index.ids import make_id_selector, safe_remove_ids
+from litkit.index.introspection import kind_and_core
+from litkit.segments.constants import SEGMENT_EXTENSION
+from litkit.segments.writer import PENDING_SUFFIX
 
 if TYPE_CHECKING:
     from litkit.config.paths import WorkspacePaths
@@ -57,7 +61,8 @@ def _glob_segment_files(outdir: Path, kind: str) -> list[Path]:
         kind: Either "papers" or "chunks"
     
     Returns:
-        Sorted list of segment file paths (including .ingesting files)
+        Sorted list of segment file paths (including .ingesting files, excluding
+        pending ones that a producer has not finalized)
     """
     cand = []
     
@@ -82,7 +87,44 @@ def _glob_segment_files(outdir: Path, kind: str) -> list[Path]:
         cand.extend(outdir.glob("chunks_*.npz.ingesting"))
         cand.extend(outdir.glob("chunks.seg.*.npz.ingesting"))
     
-    return sorted(cand)
+    # paper_seg_*.npz also matches unfinished *_pending.npz files; a segment is
+    # visible only after the producer's finalize() renames it (#4).
+    pending = f"{PENDING_SUFFIX}{SEGMENT_EXTENSION}"
+    return sorted(p for p in cand if not p.name.endswith(pending))
+
+
+def _drop_ids_already_indexed(
+    index: faiss.Index, ids: np.ndarray, X: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Drop the vectors whose IDs an HNSW index already holds.
+
+    For a claimed (.ingesting) file left by an earlier run, which may have been
+    killed after a save covered the file but before it deleted the file. HNSW
+    can't remove vectors, so adding them again would duplicate them (#2). Other
+    indexes replace them, as add_with_ids_dedup() does for any segment.
+    """
+    if not isinstance(index, faiss.IndexIDMap2) or index.ntotal == 0:
+        return ids, X
+    if kind_and_core(index)[0] != INDEX_KIND_HNSW:
+        return ids, X
+    keep = ~np.isin(ids, faiss.vector_to_array(index.id_map))
+    return ids[keep], X[keep]
+
+
+def _remove_saved_segments(paths: list[Path]) -> None:
+    """Delete consumed segment files once a successful save covers them (#2).
+
+    A file that can't be deleted stays claimed, and the next run skips the
+    vectors it already holds (see _drop_ids_already_indexed).
+    """
+    for path in paths:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            _eprint(f"[segments] WARNING: could not remove consumed segment {path.name}: {e}")
+    paths.clear()
 
 
 def ingest_paper_segments(
@@ -151,6 +193,10 @@ def ingest_paper_segments(
     cur = conn.cursor()
     added_total = 0
     batch_counter = 0
+    # Claimed files whose vectors are in the index but not yet in a saved copy of
+    # it. They are deleted only once a save covers them, so that a job killed
+    # before its next save can be rerun (#2).
+    unsaved: list[Path] = []
     
     for p in cand:
         is_ingesting = p.name.endswith(".npz.ingesting")
@@ -227,12 +273,19 @@ def ingest_paper_segments(
             if not isinstance(paper_index, faiss.IndexIDMap2):
                 paper_index = faiss.IndexIDMap2(paper_index)
             
+            if is_ingesting:
+                ids, X = _drop_ids_already_indexed(paper_index, ids, X)
+                if ids.size == 0:
+                    unsaved.append(tmp)  # Already indexed; delete after the next save
+                    continue
+
             prior_ntotal = int(getattr(paper_index, "ntotal", 0) or 0)
             added, ids_added, saved = 0, [], False
             
             with FileLock(faiss_lock_path):
                 # add_with_ids_dedup handles removal internally - no explicit safe_remove_ids needed
                 added, ids_added = add_with_ids_dedup(paper_index, ids, X)
+                unsaved.append(tmp)
                 if added:
                     # Force save on first vectors, throttled save otherwise
                     saved = faiss_save_force(paper_index, paper_index_path) if prior_ntotal == 0 \
@@ -250,17 +303,19 @@ def ingest_paper_segments(
                         if len(ids_added) > 0:
                             mark_in_index(cur, "papers", [int(i) for i in ids_added])
                         conn.commit()
-                # else: save failed, reconcile+backfill will repair
+                # else: throttled; the file is kept until a later save covers it (#2)
             
             added_total += int(added or 0)
             batch_counter += 1
-            os.remove(tmp)
+            if saved:
+                _remove_saved_segments(unsaved)  # This save covers every file so far
             
             # Periodic save
             if (batch_counter % max(1, int(save_every))) == 0:
                 with FileLock(faiss_lock_path):
                     saved_now = faiss_save(paper_index, paper_index_path)
                 if saved_now:
+                    _remove_saved_segments(unsaved)
                     from litkit.db.indexing import flush_pending_marks
                     if db_lock_path:
                         with FileLock(db_lock_path):
@@ -271,14 +326,21 @@ def ingest_paper_segments(
                         conn.commit()
         
         except Exception as e:
-            # On error, rename file back so it can be retried next run
-            if not is_ingesting:
+            # On error, rename file back so it can be retried next run, unless its
+            # vectors are already in the index and it waits for a save
+            if not is_ingesting and tmp not in unsaved:
                 try:
                     os.replace(tmp, p)
                 except Exception:
                     pass
             _eprint(f"[segments] ERROR ingesting {p.name}: {e.__class__.__name__}: {e}")
     
+    # Save what the throttled saves skipped, then delete those files (#2)
+    if unsaved:
+        with FileLock(faiss_lock_path):
+            faiss_save_force(paper_index, paper_index_path)
+        _remove_saved_segments(unsaved)
+
     return paper_index, added_total
 
 
@@ -304,8 +366,8 @@ def ingest_chunk_segments(
     
     Safe file-handling:
       - rename "<file>.npz" -> "<file>.npz.ingesting" before reading (atomic)
-      - if already ".npz.ingesting", read in place
-      - on success, delete the .ingesting file
+      - if already ".npz.ingesting", read in place, skipping IDs an HNSW index holds
+      - once a successful save covers its vectors, delete the .ingesting file
       - on failure, rename back so it can be retried next run
 
     Args:
@@ -363,6 +425,10 @@ def ingest_chunk_segments(
     cur = conn.cursor()
     added_total = 0
     batch_counter = 0
+    # Claimed files whose vectors are in the index but not yet in a saved copy of
+    # it. They are deleted only once a save covers them, so that a job killed
+    # before its next save can be rerun (#2).
+    unsaved: list[Path] = []
     
     for p in cand:
         # Normalize to a working path "tmp" that we always read from:
@@ -449,12 +515,19 @@ def ingest_chunk_segments(
                 os.remove(tmp)
                 continue
             
+            if is_ingesting:
+                ids, X = _drop_ids_already_indexed(chunk_index, ids, X)
+                if ids.size == 0:
+                    unsaved.append(tmp)  # Already indexed; delete after the next save
+                    continue
+
             prior_ntotal = int(getattr(chunk_index, "ntotal", 0) or 0)
             added, ids_added, saved = 0, [], False
             
             with FileLock(faiss_lock_path):
                 # add_with_ids_dedup handles removal internally - no explicit safe_remove_ids needed
                 added, ids_added = add_with_ids_dedup(chunk_index, ids, X)
+                unsaved.append(tmp)
                 if added:
                     saved = faiss_save_force(chunk_index, chunk_index_path) if prior_ntotal == 0 \
                             else faiss_save(chunk_index, chunk_index_path)
@@ -471,17 +544,19 @@ def ingest_chunk_segments(
                         if len(ids_added) > 0:
                             mark_in_index(cur, "chunks", [int(i) for i in ids_added])
                         conn.commit()
-                # else: save failed, reconcile+backfill will repair
+                # else: throttled; the file is kept until a later save covers it (#2)
             
             added_total += int(added)
             batch_counter += 1
-            os.remove(tmp)
+            if saved:
+                _remove_saved_segments(unsaved)  # This save covers every file so far
             
             # Periodic save
             if (batch_counter % max(1, int(save_every))) == 0:
                 with FileLock(faiss_lock_path):
                     saved_now = faiss_save(chunk_index, chunk_index_path)
                 if saved_now:
+                    _remove_saved_segments(unsaved)
                     from litkit.db.indexing import flush_pending_marks
                     if db_lock_path:
                         with FileLock(db_lock_path):
@@ -492,12 +567,19 @@ def ingest_chunk_segments(
                         conn.commit()
         
         except Exception as e:
-            # If we claimed it, put it back so another run can retry.
-            if not is_ingesting:
+            # If we claimed it, put it back so another run can retry, unless its
+            # vectors are already in the index and it waits for a save.
+            if not is_ingesting and tmp not in unsaved:
                 try:
                     os.replace(tmp, p)
                 except Exception:
                     pass
             _eprint(f"[segments] ERROR ingesting {p.name}: {e.__class__.__name__}: {e}")
     
+    # Save what the throttled saves skipped, then delete those files (#2)
+    if unsaved:
+        with FileLock(faiss_lock_path):
+            faiss_save_force(chunk_index, chunk_index_path)
+        _remove_saved_segments(unsaved)
+
     return chunk_index, added_total
