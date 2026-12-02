@@ -7,6 +7,7 @@ internal versions are summarized under 0.3.33.
 ## [Unreleased]
 
 ### Fixed
+- Resubmitting a cluster build preserves populated FAISS indexes. A writer rebuild also retires detached shard checkpoints so producers can add new archives afterward.
 - Shard merges commit and detach each database before deleting it. Builds with more than ten producer shards can now merge every shard. Node-local transfers publish the checkpoint, database, segments and completion marker from a recoverable copy on shared storage. (#1)
 - Completed consumers now mark every saved paper and chunk as indexed when FAISS saves are throttled.
 - Tar builds commit articles in batches. Interrupted producers resume with complete paper and chunk segments, and consumers ignore unfinished files. For a producer already interrupted on an older release, rebuild from the original archives in a fresh workspace. (#13, #3, #4)

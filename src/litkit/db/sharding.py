@@ -104,13 +104,6 @@ def producer_shard_lock(sqlite_dir, shard_id, lock_factory=FileLock, *, database
         yield
 
 
-def recover_staged_shards(sqlite_dir, lock_factory=FileLock):
-    """Complete interrupted transfers before checking the producers' completion markers."""
-    for shard_id in staged_shards(sqlite_dir):
-        with producer_shard_lock(sqlite_dir, shard_id, lock_factory):
-            pass
-
-
 @contextmanager
 def merged_shard_databases(
     main_conn: sqlite3.Connection,

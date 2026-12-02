@@ -14,17 +14,26 @@ from litkit.build.helpers import maybe_fsync_dir
 from litkit.db.connection import batch_transaction, commit_transaction, rollback_transaction
 from litkit.db.handoff import output_markers, verify_checkpoint_revision, verify_output_markers
 from litkit.db.publication import PublicationRecord, read_publication
-from litkit.segments.checkpoint import load_checkpoint, save_checkpoint
+from litkit.segments.checkpoint import load_checkpoint, save_checkpoint, shard_ckpt_path
 from litkit.segments.discovery import segment_order
 from litkit.segments.writer import finalized_name
 
 
-def reset_publication(conn: sqlite3.Connection) -> None:
-    """Invalidate the active batch in the same transaction as an explicit rebuild."""
+def reset_publication(conn: sqlite3.Connection, sqlite_dir: Path) -> None:
+    """Retire writer and detached shard progress while producer admission is held."""
+    from litkit.db.sharding import shard_db_path
+
     if read_publication(conn):
         conn.execute("UPDATE ingest_publication SET tar=NULL WHERE singleton=1")
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='merged_shard_checkpoints'").fetchone():
-        conn.execute("DELETE FROM merged_shard_checkpoints")
+        for (shard_id,) in conn.execute("SELECT shard_id FROM merged_shard_checkpoints").fetchall():
+            if shard_db_path(sqlite_dir, shard_id).exists():
+                continue  # A retained shard can still depend on its last merged revision.
+            checkpoint = shard_ckpt_path(sqlite_dir, shard_id)
+            checkpoint.unlink(missing_ok=True)
+            # If the reset rolls back, the SQLite receipt can restore the JSON.
+            maybe_fsync_dir(checkpoint)
+            conn.execute("DELETE FROM merged_shard_checkpoints WHERE shard_id=?", (shard_id,))
 
 
 def _same_path(first, second):

@@ -36,7 +36,7 @@ def init_empty_indices(
     paper_dim: int = 768,
     chunk_dim: int = 768,
 ) -> None:
-    """Create empty FAISS indices for bootstrap mode (--init-indices-only).
+    """Create any missing FAISS indices for bootstrap mode (--init-indices-only).
     
     This is used in multi-node setups where the consumer needs pre-existing
     indices before producers start. Creates both paper and chunk indices
@@ -59,37 +59,26 @@ def init_empty_indices(
     if not cfg.faiss_writer:
         raise ValueError("--init-indices-only requires --faiss-writer")
     
-    _eprint("[bootstrap] Creating empty FAISS indices...")
-    
-    # Create paper index (HNSW or FLAT based on config)
-    if cfg.papers_index == "flat":
-        paper_base = flat_ip_index(paper_dim)
-    else:  # hnsw (default)
-        paper_base = hnsw_index(
-            paper_dim,
-            M=cfg.hnsw_m,
-            ef_construction=cfg.efconstruction,
-            ef_search=cfg.efsearch,
-        )
-    paper_index = faiss.IndexIDMap2(paper_base)
-    
-    ensure_parent(cfg.paper_index_path)
     with FileLock(cfg.faiss_lock):
-        faiss_save_force(paper_index, cfg.paper_index_path)
-    
-    # Create chunk index (FLAT or IVF-PQ based on config)
-    if cfg.chunks_index == "flat":
-        chunk_base = flat_ip_index(chunk_dim)
-    else:  # ivfpq (default)
-        m_safe = safe_pq_m(chunk_dim, cfg.pq_m)
-        chunk_base = ivfpq_index(chunk_dim, nlist=cfg.ivf_nlist, m=m_safe)
-    chunk_index = faiss.IndexIDMap2(chunk_base)
-    
-    ensure_parent(cfg.chunk_index_path)
-    with FileLock(cfg.faiss_lock):
-        faiss_save_force(chunk_index, cfg.chunk_index_path)
-    
-    _eprint("[bootstrap] Empty indices created. Exiting.")
+        if not cfg.paper_index_path.exists():
+            if cfg.papers_index == "flat":
+                paper_base = flat_ip_index(paper_dim)
+            else:
+                paper_base = hnsw_index(
+                    paper_dim, M=cfg.hnsw_m, ef_construction=cfg.efconstruction, ef_search=cfg.efsearch,
+                )
+            ensure_parent(cfg.paper_index_path)
+            faiss_save_force(faiss.IndexIDMap2(paper_base), cfg.paper_index_path)
+        if not cfg.chunk_index_path.exists():
+            if cfg.chunks_index == "flat":
+                chunk_base = flat_ip_index(chunk_dim)
+            else:
+                m_safe = safe_pq_m(chunk_dim, cfg.pq_m)
+                chunk_base = ivfpq_index(chunk_dim, nlist=cfg.ivf_nlist, m=m_safe)
+            ensure_parent(cfg.chunk_index_path)
+            faiss_save_force(faiss.IndexIDMap2(chunk_base), cfg.chunk_index_path)
+
+    _eprint("[bootstrap] FAISS indices ready.")
 
 
 def load_or_create_paper_index(

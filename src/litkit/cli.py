@@ -1071,6 +1071,14 @@ def build_or_update_indices(args):
         # lock may commit the merge and unlink the previous database.
         with producer_shard_lock(SQLITE_DIR, args.shard_id, FileLock):
             return _build_or_update_indices(args)
+    if args.rebuild and not args.init_indices_only:
+        get_runtime()
+        from litkit.db.sharding import drained_producers
+
+        # A producer consults the main database for previously merged files.
+        # Let it see either the previous build or the finished replacement.
+        with drained_producers(SQLITE_DIR, FileLock):
+            return _build_or_update_indices(args)
     return _build_or_update_indices(args)
 
 
@@ -1124,8 +1132,10 @@ def _build_or_update_indices(args):
     build_mode = "multi" if is_multi_node else "single"
     seg_dir = args.embed_outdir or EMBED_SEGMENTS_DIR
     
-    # Always validate if segment directory exists with prior work
-    if d.seg_has_segment_files(seg_dir) or d.seg_read_build_meta(seg_dir) is not None:
+    # Bootstrap doesn't assign archives to producers or change the shard count.
+    if not args.init_indices_only and (
+        d.seg_has_segment_files(seg_dir) or d.seg_read_build_meta(seg_dir) is not None
+    ):
         d.seg_validate_shard_consistency(seg_dir, args.num_shards, current_mode=build_mode)
     
     # Write build metadata if this is a fresh start
@@ -1175,10 +1185,17 @@ def _build_or_update_indices(args):
         conn = d.db_init_db(DB_PATH, args.sqlite_journal_mode, args.sqlite_busy_timeout_ms)
     cur = conn.cursor()
 
-    if args.faiss_writer and not args.rebuild:
+    if args.faiss_writer and (not args.rebuild or args.init_indices_only):
         _recover_writer_batch(conn)
 
     if args.init_indices_only:
+        for table, path in (("papers", PAPER_INDEX_PATH), ("chunks", CHUNK_INDEX_PATH)):
+            if not path.exists() and conn.execute(f"SELECT 1 FROM {table} WHERE in_index=1 LIMIT 1").fetchone():
+                conn.close()
+                raise SystemExit(
+                    f"[bootstrap] {path} is missing but SQLite records indexed {table}. "
+                    "Restore the index or run a writer update with the original archives to recover its vectors."
+                )
         # Build a minimal config for the module function
         cfg = BuildConfig(
             faiss_writer=args.faiss_writer,
@@ -1233,9 +1250,6 @@ def _build_or_update_indices(args):
         # Guard: --rebuild with unconsumed segments or active producers can corrupt data
         # This check is here (not in main()) because it requires heavy deps for segment functions
         if not getattr(args, "force_rebuild", False):
-            from litkit.db.sharding import recover_staged_shards
-
-            recover_staged_shards(SQLITE_DIR, FileLock)
             seg_dir = args.embed_outdir or EMBED_SEGMENTS_DIR
             conflict_reasons = []
             
@@ -1288,21 +1302,16 @@ def _build_or_update_indices(args):
         _eprint(
             "[rebuild] hard reset: deleting FAISS indices, clearing DB tables, removing checkpoint"
         )
-        for p in [PAPER_INDEX_PATH, CHUNK_INDEX_PATH, CHUNK_TRAINED_FLAG]:
-            if p.exists():
-                p.unlink()
-        # also clear checkpoint
-        if CKPT_PATH.exists():
-            CKPT_PATH.unlink()
-
         # wipe tables (DELETE in transaction, VACUUM outside)
         from litkit.build.publication import reset_publication
 
         with conn:
             conn.execute("BEGIN")
+            reset_publication(conn, SQLITE_DIR)
             for table in ("chunks", "papers", "files"):
                 cur.execute(f"DELETE FROM {table}")
-            reset_publication(conn)
+            for path in (PAPER_INDEX_PATH, CHUNK_INDEX_PATH, CHUNK_TRAINED_FLAG, CKPT_PATH):
+                path.unlink(missing_ok=True)
 
         # VACUUM must run outside any transaction (autocommit mode)
         # Without this, sqlite3.OperationalError: cannot VACUUM from within a transaction
@@ -1819,7 +1828,7 @@ def main():
     ap.add_argument(
         "--init-indices-only",
         action="store_true",
-        help="Create empty FAISS indices and exit immediately (for multi-node bootstrap). "
+        help="Create missing FAISS indices and exit immediately (for multi-node bootstrap). "
         "Requires --faiss-writer. Does not process any documents.",
     )
     ap.add_argument("--update", action="store_true", help="Append-only update (skip seen files)")

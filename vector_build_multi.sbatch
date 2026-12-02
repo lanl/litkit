@@ -232,7 +232,7 @@ run_producer() {
                 handoff="${LITKIT_REPO}/src/litkit/db/handoff.py"
                 location=$(python3 "${handoff}" prepare "${PRODUCER_LOCAL_STAGE_HOST}" "${LITKIT_WORKSPACE}" "${PRODUCER_NODE_ID}")
                 if [[ "${location}" == "shared" ]]; then
-                    echo "[Producer ${PRODUCER_NODE_ID}] Resuming an interrupted batch on NFS"
+                    echo "[Producer ${PRODUCER_NODE_ID}] Using NFS directly"
                     ACTUAL_USE_LOCAL_STAGING=0
                     CONTAINER_WS="${CONTAINER_NFS_WS}"
                     EMBED_OUTDIR="${CONTAINER_WS}/emb_segments"
@@ -386,7 +386,7 @@ srun -N1 -n1 -w "$CONSUMER_NODE" \
             --chunks-index flat
     '
 
-echo "=== Bootstrap Complete (empty indices created) ==="
+echo "=== Bootstrap Complete (indices ready) ==="
 echo ""
 
 # Wait for filesystem sync

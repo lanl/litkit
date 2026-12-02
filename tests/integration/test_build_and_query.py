@@ -935,6 +935,104 @@ def test_node_local_transfer_includes_verified_legacy_files_and_claims(isolated_
     assert not (dest / paper.name).exists() and not (dest / claim.name).exists()
 
 
+def test_cluster_host_without_sqlite_backup_selects_shared_storage(isolated_env, corpus_dir, tmp_path, monkeypatch):
+    from litkit.db import handoff
+
+    shared = isolated_env
+    local = tmp_path / "old-host"
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(shared, "--init-indices-only", "--faiss-writer", *FLAT))
+    script = """
+import runpy, sqlite3, sys
+sqlite3.Connection = type("LegacyConnection", (), {})
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    prep = subprocess.run([sys.executable, "-I", "-c", script, handoff.__file__, "prepare",
+                           str(local), str(shared), "0"], capture_output=True, text=True, timeout=30)
+    assert _ok(prep).stdout.strip() == "shared"
+    assert "SQLite backup" in prep.stderr and not local.exists()
+    _ok(litkit(shared, "--build-only", "--embed-producer", "--tar-dir", str(corpus_dir)))
+    _ok(litkit(shared, "--consume-only", "--faiss-writer"))
+    assert _ntotal(shared, "papers.faiss") == EXPECTED_PAPERS
+
+
+@pytest.mark.parametrize("num_shards", [1, 2])
+def test_cluster_bootstrap_preserves_existing_indices(isolated_env, corpus_dir, monkeypatch, num_shards):
+    ws = isolated_env
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    bootstrap = ["--init-indices-only", "--faiss-writer", *FLAT]
+    _ok(litkit(ws, *bootstrap))
+    paper = ws / "indices" / "papers.faiss"
+    chunk = ws / "indices" / "chunks.faiss"
+    chunk.unlink()  # A bootstrap interrupted between its two saves can resume.
+    _ok(litkit(ws, *bootstrap))
+    assert _ntotal(ws, "chunks.faiss") == 0
+
+    shards = ["--num-shards", str(num_shards)]
+    for shard in range(num_shards):
+        _ok(litkit(ws, "--build-only", "--embed-producer", "--tar-dir", str(corpus_dir),
+                   "--shard-id", str(shard), *shards))
+    _ok(litkit(ws, "--consume-only", "--faiss-writer", *shards))
+    assert _ntotal(ws, "papers.faiss") == EXPECTED_PAPERS
+    assert _ntotal(ws, "chunks.faiss") == EXPECTED_CHUNKS
+    meta = ws / "emb_segments" / "build_meta.json"
+    expected = [path.read_bytes() for path in (paper, chunk, meta)]
+    _ok(litkit(ws, *bootstrap))  # The cluster script omits shard flags on resubmission.
+    assert [path.read_bytes() for path in (paper, chunk, meta)] == expected
+
+    chunk.unlink()
+    failed = litkit(ws, *bootstrap)
+    assert failed.returncode != 0 and "SQLite records indexed chunks" in failed.stderr
+    assert paper.read_bytes() == expected[0] and not chunk.exists()
+
+
+def test_incremental_producers_after_forced_writer_rebuild(isolated_env, corpus_dir, monkeypatch):
+    from contextlib import closing
+
+    ws = isolated_env
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    shard_args = ["--num-shards", "2"]
+    writer = ["--faiss-writer", *shard_args, *FLAT]
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(corpus_dir), *shard_args]
+    consume = ["--consume-only", *writer]
+    rebuild = ["--build-only", "--rebuild", "--force-rebuild", "--tar-dir", str(corpus_dir), *writer]
+    _ok(litkit(ws, "--init-indices-only", *writer))
+    for shard in ("0", "1"):
+        _ok(litkit(ws, *produce, "--shard-id", shard))
+    _ok(litkit(ws, *consume))
+    checkpoint = ws / "sqlite" / "build_checkpoint_shard_00.json"
+    before = json.loads(checkpoint.read_bytes())
+    with closing(_db(ws)) as db:
+        db.execute("CREATE TRIGGER stop_reset BEFORE DELETE ON merged_shard_checkpoints "
+                   "BEGIN SELECT RAISE(ABORT, 'interrupted reset'); END")
+    failed = litkit(ws, *rebuild)
+    assert failed.returncode != 0 and "interrupted reset" in failed.stderr
+    assert not checkpoint.exists()
+    with closing(_db(ws)) as db:
+        restored = db.execute("SELECT checkpoint FROM merged_shard_checkpoints WHERE shard_id=0").fetchone()
+        assert json.loads(restored[0]) == before
+        db.execute("DROP TRIGGER stop_reset")
+    _ok(litkit(ws, *produce, "--shard-id", "0"))
+    assert json.loads(checkpoint.read_bytes())["producer_revision"] == before["producer_revision"]
+    _ok(litkit(ws, *consume))
+    assert _ntotal(ws, "papers.faiss") == EXPECTED_PAPERS
+    _ok(litkit(ws, *rebuild))
+    assert not checkpoint.exists()
+    assert _count(ws, "SELECT COUNT(*) FROM merged_shard_checkpoints") == 0
+
+    write_tar(corpus_dir / "b.tar", {"new.xml": jats(title="Incremental paper")})
+    for shard in ("0", "1"):
+        _ok(litkit(ws, *produce, "--shard-id", shard))
+    _ok(litkit(ws, *consume))
+    with closing(_db(ws)) as db:
+        for table, expected in (("papers", EXPECTED_PAPERS + 1), ("chunks", EXPECTED_CHUNKS + 1)):
+            rows = db.execute(f"SELECT id, in_index FROM {table} ORDER BY id").fetchall()
+            assert len(rows) == expected and all(flag for _, flag in rows)
+            index = faiss_load(ws / "indices" / f"{table}.faiss")
+            assert sorted(faiss.vector_to_array(index.id_map)) == [row[0] for row in rows]
+
+
 @pytest.mark.parametrize("interruption", ["before-commit", "before-publish", "after-commit"])
 def test_two_producers_resume_after_process_exit(
     isolated_env, corpus_dir, monkeypatch, interruption

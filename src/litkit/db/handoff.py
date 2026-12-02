@@ -187,6 +187,11 @@ def _transfer_checkpoint(database, progress, merged):
 
 def prepare_local_shard(local, workspace, shard_id):
     """Seed an empty local workspace from shared progress before running the producer."""
+    if not hasattr(sqlite3.Connection, "backup"):
+        # RHEL 8 hosts can run Python 3.6. The container handles shared
+        # storage directly when the host cannot take a consistent SQLite copy.
+        print("Host Python lacks SQLite backup support. Using shared storage.", file=sys.stderr)
+        return False
     sqlite_dir = workspace / "sqlite"
     finish_handoff(sqlite_dir, shard_id)
     target = local / "sqlite" / f"litkit_shard_{shard_id:02d}.sqlite3"
