@@ -31,12 +31,18 @@ class BatchPublication:
         self.ckpt_path = ckpt_path
         self.ckpt_lock = ckpt_lock
         self.shard_id = shard_id
-        self.outputs = (Path(paper_dir), Path(chunk_dir))
+        paper_root, chunk_root = Path(paper_dir).resolve(), Path(chunk_dir).resolve()
+        if (paper_root != chunk_root and paper_root.exists() and chunk_root.exists()
+                and paper_root.samefile(chunk_root)):
+            chunk_root = paper_root
+        self.outputs = paper_root, chunk_root
         self.checkpoint = load_checkpoint(ckpt_path, shard_id=shard_id)
         self.token: str | None = None
 
     def checkpoint_tar(self, tar: str, members: int) -> None:
         self.checkpoint.setdefault("build_stream", {})[tar] = members
+        if self.shard_id is not None and self.token is not None:
+            self.checkpoint["producer_revision"] = self.token
         self.checkpoint.pop("batch_reservation", None)
         self.save_checkpoint()
 
@@ -203,6 +209,7 @@ class BatchPublication:
                 "This database copy shares staging with its original database. "
                 "Resume the original workspace, or use a matching copy of its segment directory."
             )
+        self.token = record.token
         self._finish(
             self._directories(record.token), record.tar, record.members, record.paper, record.chunk
         )

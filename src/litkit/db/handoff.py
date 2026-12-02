@@ -48,6 +48,34 @@ def _copy_file(source, target):
     shutil.copystat(source, target)
 
 
+def _shared_version(sqlite_dir, shard_id):
+    """Identify the shared state a local job is allowed to replace under the shard lock."""
+    checkpoint = sqlite_dir / f"build_checkpoint_shard_{shard_id:02d}.json"
+    receipt = sqlite_dir / f"producer_{shard_id}.transfer"
+    db = sqlite_dir / f"litkit_shard_{shard_id:02d}.sqlite3"
+    version = {}
+    for path in (checkpoint, receipt):
+        if path.is_file():
+            version[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    # A direct shared-storage producer can have a live SQLite publication
+    # before its checkpoint advances. Include the database and recovery files.
+    for path in (db, db.with_name(db.name + "-journal"), db.with_name(db.name + "-wal")):
+        if path.is_file():
+            stat = path.stat()
+            version[path.name] = [stat.st_size, stat.st_mtime_ns]
+    return version
+
+
+def _remember_version(base, version):
+    temporary = base.with_suffix(".tmp")
+    with temporary.open("w") as stream:
+        json.dump(version, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(base)
+    _sync_dir(base.parent)
+
+
 def prepare_local_shard(local, workspace, shard_id):
     """Seed an empty local workspace from shared progress before running the producer."""
     sqlite_dir = workspace / "sqlite"
@@ -71,14 +99,20 @@ def prepare_local_shard(local, workspace, shard_id):
             return False
         if not isinstance(progress, dict) or "batch_reservation" in progress:
             return False
+    base = target.parent / f"producer_{shard_id}.base"
     if target.is_file():
-        return True  # This job may have progressed beyond the shared checkpoint.
+        # A requeued job can retain an older local directory after another
+        # node has published new work. Resume from shared storage in that case.
+        version = _shared_version(sqlite_dir, shard_id)
+        expected = json.loads(base.read_text()) if base.is_file() else {}
+        return expected == version
     if source.is_file():
         _backup(source, target.with_suffix(".seed"))
     if checkpoint.is_file():
         dest = target.parent / checkpoint.name
         _copy_file(checkpoint, dest.with_suffix(".seed"))
         dest.with_suffix(".seed").replace(dest)
+    _remember_version(base, _shared_version(sqlite_dir, shard_id))
     if source.is_file():
         target.with_suffix(".seed").replace(target)
     _sync_dir(target.parent)
@@ -135,12 +169,17 @@ def copy_handoff(source, workspace, shard_id):
     segments = sorted(segment_dir.glob(f"*_seg_{shard_id}_*.npz"))
     if not source_db.is_file() or not done.is_file():
         raise RuntimeError(f"Incomplete local producer output for shard {shard_id} in {source}")
-    digest = hashlib.sha256(checkpoint.read_bytes() if checkpoint.is_file() else b"")
+    checkpoint_bytes = checkpoint.read_bytes() if checkpoint.is_file() else None
+    digest = hashlib.sha256(checkpoint_bytes or b"")
     for path in segments:
         digest.update(b"\0" + os.fsencode(path.name))
     receipt = sqlite_dir / f"producer_{shard_id}.transfer"
     identity = digest.hexdigest()
-    if receipt.is_file() and receipt.read_text() == identity and (
+    shared_checkpoint = sqlite_dir / checkpoint.name
+    same_checkpoint = checkpoint_bytes == (
+        shared_checkpoint.read_bytes() if shared_checkpoint.is_file() else None
+    )
+    if same_checkpoint and receipt.is_file() and receipt.read_text() == identity and (
         (sqlite_dir / source_db.name).is_file() or (sqlite_dir / "litkit.sqlite3").is_file()
     ):
         final_done = workspace / "emb_segments" / done.name
@@ -150,6 +189,13 @@ def copy_handoff(source, workspace, shard_id):
             temporary.replace(final_done)
             _sync_dir(final_done.parent)
         return
+    base = source_db.parent / f"producer_{shard_id}.base"
+    expected = json.loads(base.read_text()) if base.is_file() else {}
+    if expected != _shared_version(sqlite_dir, shard_id):
+        raise RuntimeError(
+            f"Shared progress changed since local shard {shard_id} was prepared. "
+            "Resume the producer from shared storage before copying this shard."
+        )
     db_stage.mkdir(parents=True)
     seg_stage.mkdir(parents=True)
     _backup(source_db, db_stage / source_db.name)

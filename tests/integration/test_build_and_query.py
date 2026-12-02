@@ -709,6 +709,49 @@ def test_detached_checkpoint_and_incremental_alias(isolated_env, tmp_path, monke
         assert not list((shared / "emb_segments").glob("*.unresolved.*"))
 
 
+@pytest.mark.parametrize("newer_local", [True, False])
+def test_retained_local_shard_cannot_replace_newer_progress(isolated_env, tmp_path, monkeypatch, newer_local):
+    from litkit.db import handoff
+    from litkit.db.sharding import producer_shard_lock
+
+    shared = isolated_env
+    sql = shared / "sqlite"
+    tars = tmp_path / "archives"
+    tars.mkdir()
+    write_tar(tars / "a.tar", {"a.xml": jats(title="A")})
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(tars)]
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    monkeypatch.setenv("LITKIT_MERGED_DB", str(sql / "litkit.sqlite3"))
+    _ok(litkit(shared, "--init-indices-only", "--faiss-writer", *FLAT))
+
+    def run_local(name):
+        local = tmp_path / name
+        (local / "sqlite").mkdir(parents=True)
+        (local / "emb_segments").mkdir()
+        with producer_shard_lock(sql, 0):
+            assert handoff.prepare_local_shard(local, shared, 0)
+            _ok(litkit(local, *produce))
+            handoff.copy_handoff(local, shared, 0)
+        return local
+
+    retained = run_local("first-node")
+    write_tar(tars / "b.tar", {"b.xml": jats(title="B")})
+    if newer_local:
+        run_local("second-node")
+    else:
+        _ok(litkit(shared, *produce))
+    with producer_shard_lock(sql, 0):
+        assert not handoff.prepare_local_shard(retained, shared, 0)
+        with pytest.raises(RuntimeError, match="Shared progress changed"):
+            handoff.copy_handoff(retained, shared, 0)
+    _ok(litkit(shared, *produce))  # The cluster script falls back to shared storage.
+    _ok(litkit(shared, "--consume-only", "--faiss-writer"))
+    with _db(shared) as db:
+        assert db.execute("SELECT title FROM papers WHERE in_index=1 ORDER BY title").fetchall() == [("A",), ("B",)]
+    assert _ntotal(shared, "papers.faiss") == 2
+    assert not list((shared / "emb_segments").glob("*.unresolved.*"))
+
+
 @pytest.mark.parametrize("interruption", ["before-commit", "before-publish", "after-commit"])
 def test_two_producers_resume_after_process_exit(
     isolated_env, corpus_dir, monkeypatch, interruption

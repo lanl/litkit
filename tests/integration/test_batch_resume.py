@@ -66,6 +66,20 @@ def archive(tmp_path):
     return tar
 
 
+def test_producer_resolves_equivalent_output_directories(tmp_path, archive):
+    build = Build(tmp_path / "producer", archive)
+    build.segments.mkdir(parents=True)
+    alias = tmp_path / "segment-link"
+    try:
+        alias.symlink_to(build.segments, target_is_directory=True)
+    except OSError:
+        alias = build.segments / ".." / build.segments.name
+    assert build.run(chunk_seg_writer=ChunkSegmentWriter(alias))[2:] == (3, 6)
+    assert build.progress() == 3
+    assert [len(ids) for ids, _ in build.consume()] == [3, 6]
+    assert not list(build.segments.glob(".litkit-batch-*"))
+
+
 class Build:
     def __init__(self, root, tar, *, producer=True):
         self.root = root
