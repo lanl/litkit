@@ -7,12 +7,12 @@ import json
 import sqlite3
 import sys
 import time
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from litkit.concurrent.locking import FileLock
 from litkit.db.connection import commit_transaction, rollback_transaction
-from litkit.db.handoff import finish_handoff, merged_checkpoints, staged_shards, verify_output_markers
+from litkit.db.handoff import finish_handoff, merged_checkpoints, readable_database, staged_shards, verify_output_markers
 from litkit.db.publication import unpublished_shards, verify_checkpoint_revision
 from litkit.db.schema import citation_columns, ensure_paper_embedding_column, paper_embedding_column
 
@@ -178,8 +178,7 @@ def merge_drained_shards(main_conn, sqlite_dir, delete_after_merge, segment_dir)
         shard_id = int(suffix)
         checkpoint = external.pop(shard_id, {})
         merged = receipts.pop(shard_id, None)
-        uri = shard.resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as source:
+        with readable_database(shard) as source:
             saved = verify_checkpoint_revision(source, checkpoint, merged=merged)
             if outputs:
                 verify_output_markers(saved or checkpoint, *outputs)

@@ -646,11 +646,15 @@ def test_failed_writer_handles_cannot_duplicate_a_new_hnsw_id(tmp_path, monkeypa
         assert sorted(faiss.vector_to_array(index.id_map)) == ([1, 2] if existing else [1])
 
 
-def test_rebuild_can_inspect_a_shard_with_a_hot_rollback_journal(tmp_path):
+@pytest.mark.parametrize("entry", ["rebuild", "producer", "node-local"])
+def test_readers_recover_hot_rollback_journals(tmp_path, archive, entry):
+    from litkit.db.handoff import prepare_local_shard
     from litkit.db.publication import unpublished_shards
 
-    db = shard_db_path(tmp_path, 0)
-    init_shard_db(db, 0).close()
+    shared = tmp_path / "shared"
+    build = Build(shared / "sqlite", archive)
+    db = build.db if entry == "rebuild" else build.root / "litkit.sqlite3"
+    init_db(db).close()
     script = """
 import os, sqlite3, sys
 conn = sqlite3.connect(sys.argv[1])
@@ -661,8 +665,16 @@ os._exit(86)
     proc = subprocess.run([sys.executable, "-c", script, str(db)], timeout=30)
     assert proc.returncode == 86
     assert db.with_name(db.name + "-journal").stat().st_size > 0
-    assert unpublished_shards([db]) == []
-    with closing(sqlite3.connect(db)) as conn:
+    if entry == "rebuild":
+        assert unpublished_shards([db]) == []
+    elif entry == "producer":
+        assert build.run()[2:] == (3, 6)
+    else:
+        local = tmp_path / "fresh-node"
+        (local / "sqlite").mkdir(parents=True)
+        (local / "emb_segments").mkdir()
+        assert prepare_local_shard(local, shared, 0)
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
 
 

@@ -9,9 +9,31 @@ import os
 import shutil
 import sqlite3
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import UUID
+
+
+@contextmanager
+def readable_database(path):
+    """Open an existing database read-only, allowing SQLite to recover a hot journal first."""
+    uri = path.resolve().as_uri()
+    with closing(sqlite3.connect(uri + "?mode=ro", uri=True)) as reader:
+        try:
+            reader.execute("PRAGMA schema_version").fetchone()
+        except sqlite3.OperationalError as error:
+            # Older cluster-host Pythons do not expose sqlite_errorcode.
+            code = getattr(error, "sqlite_errorcode", None)
+            read_only = "readonly" in str(error).lower() if code is None else (code & 0xff) == sqlite3.SQLITE_READONLY
+            if not read_only:
+                raise
+        else:
+            yield reader
+            return
+    with closing(sqlite3.connect(uri + "?mode=rw", uri=True)) as recovery:
+        recovery.execute("PRAGMA schema_version").fetchone()
+    with closing(sqlite3.connect(uri + "?mode=ro", uri=True)) as reader:
+        yield reader
 
 
 def completed_checkpoint(db):
@@ -81,7 +103,7 @@ def _sync_dir(directory):
 
 
 def _backup(source, target):
-    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    with readable_database(source) as db:
         with closing(sqlite3.connect(str(target))) as backup:
             db.backup(backup)
 
@@ -131,7 +153,7 @@ def prepare_local_shard(local, workspace, shard_id):
     checkpoint = sqlite_dir / f"build_checkpoint_shard_{shard_id:02d}.json"
     saved = None
     if source.is_file():
-        with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=rw", uri=True)) as db:
+        with readable_database(source) as db:
             legacy = not db.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='ingest_publication'"
             ).fetchone()
@@ -141,8 +163,7 @@ def prepare_local_shard(local, workspace, shard_id):
             if not saved and db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
                 return False  # Verify inherited rows even if the first modern reservation rolled back.
     if saved is None and not checkpoint.is_file() and (sqlite_dir / "litkit.sqlite3").is_file():
-        uri = (sqlite_dir / "litkit.sqlite3").resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as main:
+        with readable_database(sqlite_dir / "litkit.sqlite3") as main:
             saved = merged_checkpoints(main, shard_id).get(shard_id)
     if saved and not checkpoint.is_file():
         # Recover the JSON and verify the output revisions on shared storage
@@ -236,7 +257,7 @@ def copy_handoff(source, workspace, shard_id):
         raise RuntimeError(f"Incomplete local producer output for shard {shard_id} in {source}")
     checkpoint_bytes = checkpoint.read_bytes() if checkpoint.is_file() else None
     if not checkpoint_bytes:
-        with closing(sqlite3.connect(source_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        with readable_database(source_db) as db:
             saved = completed_checkpoint(db)
         if saved:
             checkpoint_bytes = json.dumps(saved, indent=2).encode()

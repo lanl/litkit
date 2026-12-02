@@ -11,7 +11,7 @@ import os
 import sqlite3
 import sys
 import time
-from contextlib import ExitStack, closing, nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Iterator, Sequence
@@ -48,7 +48,7 @@ from litkit.db import (
 )
 from litkit.build.publication import BatchPublication
 from litkit.db.connection import batch_transaction, commit_transaction
-from litkit.db.handoff import completed_checkpoint, merged_checkpoints
+from litkit.db.handoff import completed_checkpoint, merged_checkpoints, readable_database
 from litkit.db.publication import read_publication
 from litkit.db.schema import ensure_paper_embedding_column
 from litkit.db.sharding import producer_shard_lock
@@ -682,8 +682,7 @@ def process_tar_files(
             main_db = None
             shard_path = conn.execute("PRAGMA database_list").fetchone()[2]
             if main_path.is_file() and str(main_path.resolve()) != shard_path:
-                main_uri = main_path.resolve().as_uri() + "?mode=ro"
-                main_db = readers.enter_context(closing(sqlite3.connect(main_uri, uri=True)))
+                main_db = readers.enter_context(readable_database(main_path))
                 if main_db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
                     merged = main_db.cursor()
             producer_id = paper_seg_writer.shard_id

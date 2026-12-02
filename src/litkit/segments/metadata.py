@@ -6,11 +6,11 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 from itertools import chain
 from pathlib import Path
 
-from litkit.db.handoff import completed_checkpoint
+from litkit.db.handoff import completed_checkpoint, readable_database
 from litkit.db.publication import read_publication
 from litkit.segments.constants import BUILD_META_FILENAME
 from litkit.segments.discovery import is_pending_segment, iter_segment_files
@@ -95,7 +95,7 @@ def verify_legacy_shard(
             main_path = source_path.with_name("litkit.sqlite3") if source_path.name else None
             if main_path is None or not main_path.is_file() or main_path == source_path:
                 raise RuntimeError(message)
-            target = closing(sqlite3.connect(main_path.resolve().as_uri() + "?mode=ro", uri=True))
+            target = readable_database(main_path)
         with target as main:
             for row in chain([first], missing):
                 if kind == "papers":

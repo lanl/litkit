@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
 from pathlib import Path
 from typing import NamedTuple
 
-from litkit.db.handoff import completed_checkpoint
+from litkit.db.handoff import completed_checkpoint, readable_database
 
 
 class PublicationRecord(NamedTuple):
@@ -62,16 +61,8 @@ def unpublished_shards(shards: list[Path], *, include_reservations: bool = False
     """Find committed publications and, before a merge, journals needed for staging cleanup."""
     pending = []
     for shard in shards:
-        uri = shard.resolve().as_uri()
-        try:
-            with closing(sqlite3.connect(uri + "?mode=ro", uri=True)) as conn:
-                row = read_publication(conn)
-        except sqlite3.OperationalError as error:
-            if error.sqlite_errorcode & 0xFF != sqlite3.SQLITE_READONLY:
-                raise
-            # Inspecting a hot rollback journal requires SQLite to undo uncommitted pages.
-            with closing(sqlite3.connect(uri + "?mode=rw", uri=True)) as conn:
-                row = read_publication(conn)
+        with readable_database(shard) as conn:
+            row = read_publication(conn)
         if row and (include_reservations or row.tar is not None):
             pending.append(shard)
     return pending
