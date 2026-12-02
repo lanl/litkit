@@ -849,6 +849,48 @@ def test_requeued_handoff_checks_shared_segment_revision(isolated_env, tmp_path,
     assert _count(shared, "SELECT COUNT(*) FROM papers WHERE in_index=1") == _ntotal(shared, "papers.faiss") == 3
 
 
+@pytest.mark.parametrize("invalid_source", ["pending", "stale-marker"])
+def test_matching_transfer_receipt_checks_retained_source(isolated_env, tmp_path, monkeypatch, invalid_source):
+    from litkit.db.handoff import copy_handoff
+
+    shared = isolated_env
+    local, tars = tmp_path / "local", tmp_path / "archives"
+    tars.mkdir()
+    write_tar(tars / "a.tar", {"a.xml": jats(title="A")})
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(shared, "--init-indices-only", "--faiss-writer", *FLAT))
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(tars)]
+    _ok(litkit(local, *produce))
+    copy_handoff(local, shared, 0)
+    final_done = shared / "emb_segments" / "producer_0.done"
+    final_done.unlink()
+    if invalid_source == "pending":
+        write_tar(tars / "b.tar", {"b.xml": jats(title="B")})
+        interrupt = """
+import os, runpy, sys
+from pathlib import Path
+replace = Path.replace
+def stop(src, dst):
+    if src.name.startswith("paper_seg_"):
+        os._exit(86)
+    return replace(src, dst)
+Path.replace = stop
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        failed = subprocess.run([sys.executable, "-c", interrupt, str(RUNNER), *produce],
+                                env=dict(os.environ, LITKIT_WORKSPACE=str(local)), timeout=30)
+        assert failed.returncode == 86
+        message = "pending publication"
+    else:
+        next((local / "emb_segments").glob(".litkit-output-*-chunks")).write_text("stale")
+        message = "different batches"
+    with pytest.raises(RuntimeError, match=message):
+        copy_handoff(local, shared, 0)
+    assert not final_done.exists()
+    assert (local / "sqlite" / "litkit_shard_00.sqlite3").is_file()
+
+
 @pytest.mark.parametrize("interruption", ["before-commit", "before-publish", "after-commit"])
 def test_two_producers_resume_after_process_exit(
     isolated_env, corpus_dir, monkeypatch, interruption

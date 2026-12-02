@@ -320,6 +320,10 @@ def copy_handoff(source, workspace, shard_id):
     shared_segments = workspace / "emb_segments"
     verify_output_markers(shared_progress, shared_segments, shared_segments)
     progress = json.loads(checkpoint_bytes) if checkpoint_bytes else {}
+    # A previous transfer can match the public filenames while a newer
+    # committed batch is still private in the retained source database.
+    _transfer_checkpoint(source_db, progress, merged)
+    markers = verify_output_markers(progress, segment_dir, segment_dir)
     same_checkpoint = progress == shared_progress
     if same_checkpoint and receipt.is_file() and receipt.read_text() == identity and (
         (sqlite_dir / source_db.name).is_file() or (sqlite_dir / "litkit.sqlite3").is_file()
@@ -338,8 +342,6 @@ def copy_handoff(source, workspace, shard_id):
             f"Shared progress changed since local shard {shard_id} was prepared. "
             "Resume the producer from shared storage before copying this shard."
         )
-    _transfer_checkpoint(source_db, progress, merged)
-    markers = verify_output_markers(progress, segment_dir, segment_dir)
     db_stage.mkdir(parents=True)
     seg_stage.mkdir(parents=True)
     _backup(source_db, db_stage / source_db.name)
