@@ -23,29 +23,21 @@ def _eprint(msg: str = "", *, end: str = "\n") -> None:
 
 def make_id_selector(ids_like: list[int] | np.ndarray) -> Any:
     """Create a FAISS IDSelector for the given IDs.
-    
-    Compatible with both newer (IDSelectorArray) and older (IDSelectorBatch)
-    FAISS versions. Falls back to returning the raw int64 array if no
-    selector class is available.
-    
+
+    Uses IDSelectorBatch, a hash set behind a Bloom filter, as FAISS's own
+    remove_ids(ndarray) does. IDSelectorArray tests membership by scanning the
+    whole ID array, and remove_ids() runs that test once per stored vector, so
+    removing k IDs from N vectors cost O(N * k) (#14). The exception: an IVF
+    index with a hashtable direct map accepts only IDSelectorArray, and FAISS's
+    remove_ids(ndarray) switches to it there. litkit never sets one.
+
     Args:
         ids_like: List or array of integer IDs
-    
+
     Returns:
-        FAISS IDSelector object, or numpy int64 array as fallback
+        FAISS IDSelectorBatch over a copy of the IDs
     """
-    ids_arr = np.asarray(ids_like, dtype="int64")
-    
-    # Try newer name first, then older name
-    Sel = getattr(faiss, "IDSelectorArray", None)
-    if Sel is None:
-        Sel = getattr(faiss, "IDSelectorBatch", None)
-    
-    if Sel is not None:
-        return Sel(ids_arr)
-    
-    # Fallback: return raw array (caller must handle differently)
-    return ids_arr
+    return faiss.IDSelectorBatch(np.asarray(ids_like, dtype="int64"))
 
 
 def safe_remove_ids(index: faiss.Index, sel: Any) -> int:

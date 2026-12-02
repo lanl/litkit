@@ -3,6 +3,7 @@ index-type detection, and saving and loading."""
 
 import json
 import os
+import time
 from functools import partial
 
 import faiss
@@ -114,6 +115,51 @@ def test_safe_remove_ids(unit_vectors, capsys):
     assert safe_remove_ids(hnsw, make_id_selector([1])) == 0  # documented no-op
     assert hnsw.ntotal == 5
     assert capsys.readouterr().err == ""  # and silent
+
+
+@pytest.mark.parametrize("kind", ["flat", "ivfpq"])
+@pytest.mark.parametrize(
+    "remove",
+    [
+        [],
+        [7, 7, 7],  # repeated
+        [3, 10**6],  # one not in the index
+        [2**40 + 5, 2**33],  # above 32 bits
+        list(range(0, 400, 3)),
+    ],
+)
+def test_make_id_selector_removes_exactly_the_given_ids(unit_vectors, make_index, kind, remove):
+    """Control for #14: the selector changed from IDSelectorArray to IDSelectorBatch,
+    a Bloom filter in front of a hash set; it must still remove exactly these IDs."""
+    ids = np.concatenate([np.arange(398), [2**40 + 5, 2**33]]).astype("int64")
+    index = make_index(kind, unit_vectors(len(ids), DIM), ids)
+    expected = set(ids.tolist()) - set(remove)
+    assert safe_remove_ids(index, make_id_selector(remove)) == len(ids) - len(expected)
+    assert faiss_present_ids(index) == expected
+
+
+def test_removing_many_ids_costs_about_as_much_as_removing_few(rng):
+    """#14: remove_ids() tests every stored ID against the selector. IDSelectorArray
+    scans its whole ID list for each test, so removing k IDs from N vectors cost
+    O(N * k): about 300 times as long for 20,000 IDs as for 20 here."""
+    n = 100_000
+    X = rng.random((n, DIM), dtype=np.float32)
+
+    def seconds(k):
+        best = float("inf")
+        for _ in range(3):
+            index = faiss.IndexIDMap2(flat_ip_index(DIM))
+            index.add_with_ids(X, np.arange(n, dtype="int64"))
+            sel = make_id_selector(rng.choice(n, size=k, replace=False))
+            t0 = time.perf_counter()
+            removed = safe_remove_ids(index, sel)
+            best = min(best, time.perf_counter() - t0)
+            if removed != k:
+                raise RuntimeError(f"removed {removed} of {k}")
+        return best
+
+    few, many = seconds(20), seconds(20_000)
+    assert many < 10 * few + 0.01, (few, many)
 
 
 # ------------------------------------------------------------- approximate
