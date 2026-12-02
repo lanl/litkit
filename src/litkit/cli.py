@@ -1,19 +1,7 @@
 # src/litkit/cli.py
-# ═══════════════════════════════════════════════════════════════════════════════
-# CRITICAL: macOS FAISS threading fix MUST come BEFORE any other imports
-# ═══════════════════════════════════════════════════════════════════════════════
-# On macOS, FAISS + MPS threading causes segfaults. The env vars must be set
-# BEFORE any C extension (faiss, numpy, torch) is loaded because OpenMP
-# initializes its thread pool at library load time.
-#
-# This block must stay at the absolute top of this file.
-# ═══════════════════════════════════════════════════════════════════════════════
-import os as _os
-import sys as _sys
-if _sys.platform == "darwin":
-    _os.environ.setdefault("FAISS_NUM_THREADS", "1")
-    _os.environ.setdefault("OMP_NUM_THREADS", "1")
-# ═══════════════════════════════════════════════════════════════════════════════
+# The macOS OpenMP settings (KMP_DUPLICATE_LIB_OK, OMP_NUM_THREADS) are set in
+# litkit/__init__.py, which runs before this module and before anything imports
+# faiss or torch (#16).
 
 """Litkit CLI entrypoint.
 

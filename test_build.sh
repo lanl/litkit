@@ -134,8 +134,8 @@ if [[ "$MISSING" -gt 0 ]]; then
 fi
 
 # --- Set environment for Mac ---
-# FAISS hangs on macOS with multi-threading + MPS
-export FAISS_NUM_THREADS="${FAISS_NUM_THREADS:-1}"
+# torch and faiss-cpu each load an OpenMP runtime on macOS; with more than one
+# OpenMP thread a build segfaults or hangs (#16). FAISS reads OMP_NUM_THREADS.
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 
 # litkit reads LITKIT_WORKSPACE for output location

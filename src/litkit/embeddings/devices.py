@@ -19,7 +19,10 @@ Environment variables
 - LITKIT_THREADS: If set (e.g., "16"), caps:
   VECLIB_MAXIMUM_THREADS, OMP_NUM_THREADS, OPENBLAS_NUM_THREADS, MKL_NUM_THREADS,
   BLIS_NUM_THREADS, FAISS_NUM_THREADS. If unset, reasonable caps are derived
-  from `os.cpu_count()` and applied (FAISS gets a stricter cap).
+  from `os.cpu_count()` and applied (FAISS gets a stricter cap). Only variables
+  not already set are changed: on macOS, importing litkit already sets
+  OMP_NUM_THREADS and MKL_NUM_THREADS to 1 (#16), so LITKIT_THREADS does not
+  change those two there.
 - LITKIT_FORCE_DEVICE: Force device selection: "cpu" | "cuda" | "mps".
 
 Public API
@@ -65,11 +68,15 @@ def configure_threads(default: str | None = None) -> dict[str, str]:
     NB: This function must be called before importing faiss.
     
     Platform-specific behavior:
-    - macOS: Forces FAISS_NUM_THREADS=1 and OMP_NUM_THREADS=1 by default
-      to prevent segfaults from FAISS + MPS threading conflicts.
+    - macOS: Sets OMP_NUM_THREADS=1 and MKL_NUM_THREADS=1 by default, as
+      importing litkit does: torch and faiss-cpu each load their own OpenMP
+      runtime, and with more than one thread a process running both segfaults or
+      hangs (#16). FAISS reads OMP_NUM_THREADS; FAISS_NUM_THREADS has no effect.
     - Linux/HPC: Uses CPU-count based heuristics for reasonable parallelism.
     
-    Users can override with LITKIT_THREADS env var.
+    LITKIT_THREADS sets every variable that is not already set. On macOS,
+    importing litkit has already set OMP_NUM_THREADS and MKL_NUM_THREADS, so
+    LITKIT_THREADS leaves them at 1 there.
     """
     val = default or os.environ.get("LITKIT_THREADS", "").strip()
     if val:
@@ -84,14 +91,13 @@ def configure_threads(default: str | None = None) -> dict[str, str]:
         ):
             os.environ.setdefault(k, val)
     elif sys.platform == "darwin":
-        # macOS: FAISS + MPS threading causes segfaults
-        # Force single-threaded operation by default
+        # macOS: two OpenMP runtimes (torch, faiss-cpu) need one thread (#16)
         os.environ.setdefault("FAISS_NUM_THREADS", "1")
         os.environ.setdefault("OMP_NUM_THREADS", "1")
+        os.environ.setdefault("MKL_NUM_THREADS", "1")  # torch reads it too
         # Other thread vars can remain at reasonable defaults
         for k in (
             "OPENBLAS_NUM_THREADS",
-            "MKL_NUM_THREADS",
             "BLIS_NUM_THREADS",
             "VECLIB_MAXIMUM_THREADS",
         ):
