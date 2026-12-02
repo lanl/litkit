@@ -7,6 +7,7 @@ run_litkit_fake.py, so no model, GPU or network is needed.
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -750,6 +751,52 @@ def test_retained_local_shard_cannot_replace_newer_progress(isolated_env, tmp_pa
         assert db.execute("SELECT title FROM papers WHERE in_index=1 ORDER BY title").fetchall() == [("A",), ("B",)]
     assert _ntotal(shared, "papers.faiss") == 2
     assert not list((shared / "emb_segments").glob("*.unresolved.*"))
+
+
+@pytest.mark.parametrize("stale", ["segments", "sqlite", "checkpoint", "merged_segments"])
+def test_producer_and_consumer_reject_mixed_batch_snapshots(isolated_env, tmp_path, monkeypatch, stale):
+    from litkit.db import merge_shard_databases
+
+    ws = isolated_env
+    tars = tmp_path / "tars"
+    tars.mkdir()
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(ws, "--init-indices-only", "--faiss-writer", *FLAT))
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(tars)]
+    consume = ["--consume-only", "--faiss-writer"]
+    write_tar(tars / "a.tar", {"a.xml": jats(title="First")})
+    _ok(litkit(ws, *produce))
+    paths = {"sqlite": ws / "sqlite" / "litkit_shard_00.sqlite3",
+             "checkpoint": ws / "sqlite" / "build_checkpoint_shard_00.json",
+             "segments": ws / "emb_segments"}
+    current = paths["segments" if stale == "merged_segments" else stale]
+    old = tmp_path / "old"
+    if current.is_dir():
+        shutil.copytree(current, old)
+    else:
+        shutil.copyfile(current, old)
+    write_tar(tars / "b.tar", {"b.xml": jats(title="Second")})
+    _ok(litkit(ws, *produce))
+    if stale == "merged_segments":
+        with _db(ws) as db:
+            assert merge_shard_databases(db)["papers"] == 2
+    latest = current.rename(tmp_path / "latest")
+    old.rename(current)
+    for mode in (produce, consume):
+        failed = litkit(ws, *mode)
+        assert failed.returncode != 0 and "different batches" in failed.stderr
+        if stale != "merged_segments":
+            assert paths["sqlite"].is_file()
+        assert _count(ws, "SELECT COUNT(*) FROM papers WHERE in_index=1") == 0
+    current.rename(old)
+    latest.rename(current)
+    # The matching shard can also restore a missing JSON checkpoint from SQLite.
+    if stale != "merged_segments":
+        paths["checkpoint"].unlink()
+        _ok(litkit(ws, *produce))
+    assert len(json.loads(paths["checkpoint"].read_text())["build_stream"]) == 2
+    _ok(litkit(ws, *consume))
+    assert _ntotal(ws, "papers.faiss") == _count(ws, "SELECT COUNT(*) FROM papers WHERE in_index=1") == 2
 
 
 @pytest.mark.parametrize("interruption", ["before-commit", "before-publish", "after-commit"])

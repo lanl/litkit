@@ -329,6 +329,7 @@ def test_upgrade_verifies_old_producer_checkpoint_before_resume_or_merge(
     build.run(paper_batch=1)
     with closing(connect_db(build.db)) as old:
         old.execute("DROP TABLE ingest_publication")
+        old.execute("DROP TABLE ingest_checkpoint")
         old.execute("ALTER TABLE papers DROP COLUMN embedding_text")
         if legacy_files in {"stale_revision", "changed_alias"}:
             if legacy_files == "stale_revision":
@@ -786,6 +787,28 @@ def test_merge_only_supports_separate_segment_directories(tmp_path, archive):
             index, added = ingest(main, flat_ip_index(32), source, build.index_lock, path,
                                   build.db_lock, FileLock=build.lock)
             assert added == index.ntotal == total
+
+
+def test_restart_finishes_an_interrupted_output_revision(tmp_path, archive, monkeypatch):
+    build = Build(tmp_path / "producer", archive)
+    replace = os.replace
+    revisions = []
+
+    def interrupt(src, dst):
+        path = Path(dst)
+        if path.name.startswith(".litkit-output-") and path.name.endswith("-chunks"):
+            revisions.append(Path(src).read_text())
+            if len(revisions) == 2:
+                raise InjectedFailure
+        return replace(src, dst)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", interrupt)
+        with pytest.raises(InjectedFailure):
+            build.run(paper_batch=1)
+    assert build.progress() == 1 and revisions[0] != revisions[1]
+    assert build.run(paper_batch=1)[2:] == (1, 2)
+    assert [len(ids) for ids, _ in build.consume()] == [3, 6]
 
 
 def test_writer_backfill_uses_the_original_body_only_paper_text(tmp_path):

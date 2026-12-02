@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import shutil
 import sqlite3
 from collections.abc import Callable
@@ -11,7 +13,7 @@ from uuid import UUID, uuid4
 from litkit.build.helpers import maybe_fsync_dir
 from litkit.db.connection import batch_transaction, commit_transaction, rollback_transaction
 from litkit.db.handoff import output_markers, verify_output_markers
-from litkit.db.publication import PublicationRecord, read_publication
+from litkit.db.publication import PublicationRecord, read_publication, verify_checkpoint_revision
 from litkit.segments.checkpoint import load_checkpoint, save_checkpoint
 from litkit.segments.discovery import segment_order
 from litkit.segments.writer import finalized_name
@@ -43,18 +45,33 @@ class BatchPublication:
 
     def bind_producer_outputs(self):
         self.producer = True
-        verify_output_markers(self.checkpoint, *self.outputs)
+        record = read_publication(self.conn)
+        saved = verify_checkpoint_revision(self.conn, self.checkpoint, record)
+        publishing = record.token if record and record.tar is not None else None
+        verify_output_markers(self.checkpoint or saved or {}, *self.outputs, publishing=publishing)
+        if saved and not self.checkpoint:
+            self.checkpoint = saved
+            self.save_checkpoint()
 
     def checkpoint_tar(self, tar: str, members: int) -> None:
-        if self.producer and "segment_output" not in self.checkpoint:
-            self.checkpoint["segment_output"] = uuid4().hex
+        if self.producer:
+            if "segment_output" not in self.checkpoint:
+                self.checkpoint["segment_output"] = self.token or uuid4().hex
+            if self.token is not None:
+                self.checkpoint["producer_revision"] = self.token
+            revision = self.checkpoint.get("producer_revision", "")
             for marker in output_markers(self.checkpoint, *self.outputs):
+                if marker.is_file() and marker.read_text() == revision:
+                    continue
                 marker.parent.mkdir(parents=True, exist_ok=True)
-                marker.touch()
+                temporary = marker.with_name(marker.name + ".tmp")
+                with temporary.open("w") as stream:
+                    stream.write(revision)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, marker)
                 maybe_fsync_dir(marker)
         self.checkpoint.setdefault("build_stream", {})[tar] = members
-        if self.shard_id is not None and self.token is not None:
-            self.checkpoint["producer_revision"] = self.token
         self.checkpoint.pop("batch_reservation", None)
         self.save_checkpoint()
 
@@ -210,6 +227,15 @@ class BatchPublication:
         # Keep the token across cleanup. An interrupted rmdir can then be
         # retried without re-publishing or requiring both directories to exist.
         with batch_transaction(self.conn):
+            if self.producer:
+                self.conn.execute(
+                    "CREATE TABLE IF NOT EXISTS ingest_checkpoint (singleton INTEGER PRIMARY KEY "
+                    "CHECK(singleton=1), checkpoint TEXT NOT NULL)"
+                )
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO ingest_checkpoint(singleton, checkpoint) VALUES (1, ?)",
+                    (json.dumps(self.checkpoint),),
+                )
             self.conn.execute("UPDATE ingest_publication SET tar=NULL WHERE singleton=1")
         for directory in directories:
             directory.rmdir()

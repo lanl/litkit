@@ -24,13 +24,21 @@ def output_markers(checkpoint, paper_dir, chunk_dir):
     return (paper_dir / f".litkit-output-{token}-papers", chunk_dir / f".litkit-output-{token}-chunks")
 
 
-def verify_output_markers(checkpoint, paper_dir, chunk_dir):
+def verify_output_markers(checkpoint, paper_dir, chunk_dir, *, publishing=None):
     markers = output_markers(checkpoint, paper_dir, chunk_dir)
+    revisions = {checkpoint.get("producer_revision", "")}
+    if publishing is not None:
+        revisions.add(publishing)
     for marker in markers:
         if not marker.is_file():
             raise RuntimeError(
                 f"The checkpoint does not belong to the segment directory {marker.parent}. "
                 "Use the original paper and chunk output directories or their complete copies."
+            )
+        if marker.read_text() not in revisions:
+            raise RuntimeError(
+                f"The checkpoint and segment directory {marker.parent} describe different batches. "
+                "Use a matching copy of the database, checkpoint and segment directories."
             )
     return markers
 

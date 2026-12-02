@@ -12,7 +12,7 @@ from pathlib import Path
 from litkit.concurrent.locking import FileLock
 from litkit.db.connection import commit_transaction, rollback_transaction
 from litkit.db.handoff import finish_handoff, staged_shards, verify_output_markers
-from litkit.db.publication import unpublished_shards
+from litkit.db.publication import unpublished_shards, verify_checkpoint_revision
 from litkit.db.schema import citation_columns, ensure_paper_embedding_column, paper_embedding_column
 
 
@@ -155,22 +155,30 @@ def merge_drained_shards(main_conn, sqlite_dir, delete_after_merge, segment_dir)
         default_segments.is_dir() or any(sqlite_dir.glob("build_checkpoint_shard_*.json"))
     ):
         legacy_segment_dir = default_segments
-    if legacy_segment_dir is not None:
-        from litkit.segments.checkpoint import load_checkpoint
-        from litkit.segments.metadata import verify_legacy_shard
+    from litkit.segments.checkpoint import load_checkpoint
+    from litkit.segments.metadata import verify_legacy_shard
 
-        for shard in shards:
-            suffix = shard.stem.removeprefix("litkit_shard_")
-            if not suffix.isdecimal():
-                continue
-            shard_id = int(suffix)
+    if segment_dir is not None:
+        # The databases can already be merged when a consumer resumes. The
+        # surviving per-shard checkpoints still identify the segment revisions.
+        for path in sqlite_dir.glob("build_checkpoint_shard_*.json"):
+            suffix = path.stem.removeprefix("build_checkpoint_shard_")
+            if not (sqlite_dir / f"litkit_shard_{suffix}.sqlite3").is_file():
+                verify_output_markers(load_checkpoint(path), segment_dir, segment_dir)
+
+    for shard in shards:
+        suffix = shard.stem.removeprefix("litkit_shard_")
+        if not suffix.isdecimal():
+            continue
+        shard_id = int(suffix)
+        checkpoint = load_checkpoint(sqlite_dir / "build_checkpoint.json", shard_id)
+        uri = shard.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as source:
+            saved = verify_checkpoint_revision(source, checkpoint)
             # A merge-only caller can ingest papers and chunks separately.
-            # The consumer supplies the directory it will actually read.
             if segment_dir is not None:
-                checkpoint = load_checkpoint(sqlite_dir / "build_checkpoint.json", shard_id)
-                verify_output_markers(checkpoint, segment_dir, segment_dir)
-            uri = shard.resolve().as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True)) as source:
+                verify_output_markers(saved or checkpoint, segment_dir, segment_dir)
+            if legacy_segment_dir is not None:
                 verify_legacy_shard(source, shard_id, legacy_segment_dir, legacy_segment_dir, merged_db=main_conn)
     return _merge_locked_shards(main_conn, shards, delete_after_merge)
 
