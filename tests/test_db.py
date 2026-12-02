@@ -288,3 +288,89 @@ def test_merge_rejects_unverified_shard_local_numeric_segment_ids(tmp_path):
             merge_shard_databases(main, segment_dir=segments)
         assert main.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
     assert all(shard_db_path(tmp_path, i).is_file() for i in range(2))
+
+
+def test_merge_shard_databases_merges_more_shards_than_sqlite_can_attach(tmp_path):
+    """#1: SQLite attaches at most 10 databases at once, so each shard must be detached
+    before the next is attached. Twelve shards check that rows from all of them arrive."""
+    from litkit.db import init_shard_db, merge_shard_databases, shard_db_path
+
+    sqlite_dir = tmp_path / "sqlite"
+    n_shards = 12
+    for shard_id in range(n_shards):
+        shard = init_shard_db(shard_db_path(sqlite_dir, shard_id), shard_id)
+        doc_id = f"tar:///data/{shard_id}.tar!/a.nxml"
+        shard.execute(
+            "INSERT INTO papers(id, doc_id, pmcid, title) VALUES (1, ?, ?, ?)",
+            (doc_id, f"PMC{shard_id}", f"paper {shard_id}"),
+        )
+        shard.execute(
+            "INSERT INTO chunks(paper_id, ord, text) VALUES (1, 0, ?)", (f"text {shard_id}",)
+        )
+        shard.execute(
+            "INSERT INTO files(path, size, mtime, paper_id) VALUES (?, 1, 1.0, 1)", (doc_id,)
+        )
+        shard.commit()
+        shard.close()
+
+    main = init_db(sqlite_dir / "litkit.sqlite3")
+    try:
+        stats = merge_shard_databases(main, delete_after_merge=True)
+        assert stats == dict(papers=n_shards, chunks=n_shards, files=n_shards, shards=n_shards)
+        titles = {r[0] for r in main.execute("SELECT title FROM papers")}
+        assert titles == {f"paper {i}" for i in range(n_shards)}
+        texts = main.execute(
+            "SELECT c.text, p.title FROM chunks c JOIN papers p ON p.id = c.paper_id"
+        ).fetchall()
+        assert sorted(texts) == sorted((f"text {i}", f"paper {i}") for i in range(n_shards))
+        assert main.execute("SELECT COUNT(*) FROM files").fetchone()[0] == n_shards
+        # Every shard was detached and the merge left no transaction open.
+        assert {r[1] for r in main.execute("PRAGMA database_list")} <= {"main", "temp"}
+        assert not main.in_transaction
+    finally:
+        main.close()
+    assert list(sqlite_dir.glob("litkit_shard_*.sqlite3")) == []
+
+
+def test_merge_shard_databases_raises_when_a_shard_cannot_be_detached(tmp_path):
+    """#1: a failed DETACH used to be ignored, and the shards after it then failed to attach."""
+    from litkit.db import init_shard_db, merge_shard_databases, shard_db_path
+
+    sqlite_dir = tmp_path / "sqlite"
+    for shard_id in range(2):
+        shard = init_shard_db(shard_db_path(sqlite_dir, shard_id), shard_id)
+        rows = [(f"{shard_id}a",), (f"{shard_id}b",)]
+        shard.executemany("INSERT INTO papers(doc_id) VALUES (?)", rows)
+        shard.commit()
+        shard.close()
+
+    class ShardQueryLeftOpen:
+        """The main connection, except that each commit leaves a query open on the
+        attached shard. DETACH then fails with "is locked", as it did while the
+        merge's own transaction held the shard."""
+
+        def __init__(self, conn):
+            self._conn = conn
+            self.open = []
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+        def commit(self):
+            self._conn.commit()
+            for _, name, _ in self._conn.execute("PRAGMA database_list").fetchall():
+                if name.startswith("shard_db_"):
+                    self.open.append(self._conn.execute(f"SELECT id FROM {name}.papers"))
+
+    main = init_db(sqlite_dir / "litkit.sqlite3")
+    conn = ShardQueryLeftOpen(main)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="litkit_shard_00.*is locked"):
+            merge_shard_databases(conn, delete_after_merge=True)
+        conn.open.clear()
+        # Shard 0 was merged and committed, then the merge stopped before shard 1.
+        assert sorted(r[0] for r in main.execute("SELECT doc_id FROM papers")) == ["0a", "0b"]
+    finally:
+        conn.open.clear()
+        main.close()
+    assert shard_db_path(sqlite_dir, 0).exists()  # not deleted after the failed DETACH

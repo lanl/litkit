@@ -116,7 +116,13 @@ fi
 #   1. This runs at job START (no concurrent writer for this workspace)
 #   2. Any prior writer is dead (SLURM guarantees our allocation is exclusive)
 # WARNING: Do NOT add this mid-job or if running concurrent writers.
-rm -f "${LITKIT_WORKSPACE}/.writer_guard" 2>/dev/null || true
+rm -f "${LITKIT_WORKSPACE}/sqlite/faiss_writer.guard" 2>/dev/null || true
+
+### ----- CLEAR PRODUCER MARKERS FROM AN EARLIER RUN ----------------------------
+# The consumer reads producer_N.done in the shared emb_segments/ as "shard N is
+# finished". With local staging, producers write theirs locally and rsync them
+# here at the end, so they can't remove an old one themselves (#5).
+rm -f "${LITKIT_WORKSPACE}/emb_segments"/producer_*.done 2>/dev/null || true
 
 echo "=== Multi-Node Litkit Build Starting ==="
 echo "Job ID: $SLURM_JOB_ID"
@@ -220,7 +226,7 @@ run_producer() {
             if [[ "${ACTUAL_USE_LOCAL_STAGING}" == "1" ]]; then
                 echo "[Producer ${PRODUCER_NODE_ID}] [staging] Using node-local SSD: ${PRODUCER_LOCAL_STAGE_HOST}"
                 mkdir -p "${PRODUCER_LOCAL_STAGE_HOST}/sqlite" "${PRODUCER_LOCAL_STAGE_HOST}/emb_segments"
-                rm -f "${PRODUCER_LOCAL_STAGE_HOST}/.writer_guard" 2>/dev/null || true
+                rm -f "${PRODUCER_LOCAL_STAGE_HOST}/sqlite/faiss_writer.guard" 2>/dev/null || true
                 # Hold ownership from the shared checkpoint read through the final handoff.
                 exec 7>>"${LITKIT_WORKSPACE}/sqlite/producer_${PRODUCER_NODE_ID}.queue"
                 exec 8>>"${LITKIT_WORKSPACE}/sqlite/producer-admission.lock"

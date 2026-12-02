@@ -20,13 +20,12 @@ from typing import TYPE_CHECKING, Callable
 from litkit.db import flush_pending_marks
 from litkit.concurrent.locking import FileLock as ProducerFileLock
 from litkit.db.sharding import drained_producers, merge_drained_shards
-from litkit.index import faiss_load, faiss_save_force
+from litkit.index import faiss_load
 from litkit.segments import (
     ConsumerCoordinator,
     ingest_paper_segments,
     ingest_chunk_segments,
 )
-from litkit.segments.ingest import mark_saved_segments
 from litkit.segments.metadata import has_segment_files
 from litkit.progress import eprint
 
@@ -125,28 +124,21 @@ def run_consume_only_mode(
 
         # NOW ingest segments - main DB has all data for doc_id resolution
         eprint("[consumer] Ingesting embedding segments...")
-        pending_papers, pending_chunks = [], []
         paper_index, p_added = ingest_paper_segments(
             conn, paper_index, seg_dir, faiss_lock_path, paper_index_path, db_lock_path,
-            FileLock=FileLock, unsaved_ids=pending_papers,
+            FileLock=FileLock,
         )
         chunk_index, c_added = ingest_chunk_segments(
             conn, chunk_index, seg_dir, faiss_lock_path, chunk_index_path, db_lock_path,
-            FileLock=FileLock, unsaved_ids=pending_chunks,
+            FileLock=FileLock,
         )
         eprint(f"[consumer] Ingested {p_added} paper vectors and {c_added} chunk vectors")
 
-        # Force save indices after ingestion
-        with FileLock(faiss_lock_path):
-            faiss_save_force(paper_index, paper_index_path)
-            faiss_save_force(chunk_index, chunk_index_path)
-
-        with FileLock(db_lock_path):
+        with FileLock(db_lock_path), conn:
             flush_pending_marks(conn.cursor())
-            mark_saved_segments(conn, "papers", pending_papers)
-            mark_saved_segments(conn, "chunks", pending_chunks)
 
         if has_segment_files(seg_dir):
             raise RuntimeError("Segment ingestion stopped before completion. Retry the remaining segments.")
+        consumer_coordinator.cleanup_done_files()
         eprint("[consumer] Consume-only mode completed")
         return True

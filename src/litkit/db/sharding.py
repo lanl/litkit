@@ -69,6 +69,10 @@ def _eprint(msg: str = "", *, end: str = "\n") -> None:
         pass
 
 
+class ShardDetachError(sqlite3.OperationalError):
+    """A merged shard database could not be detached from the main connection."""
+
+
 def merge_shard_databases(
     main_conn: sqlite3.Connection,
     delete_after_merge: bool = True,
@@ -343,7 +347,7 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 
                 # Drop temp table immediately after use
                 main_cur.execute(f"DROP TABLE IF EXISTS {temp_map_table}")
-                
+
                 # Count rows after merge for statistics
                 papers_after = main_cur.execute(
                     "SELECT COUNT(*) FROM papers"
@@ -366,7 +370,7 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                     f"+{chunks_merged} chunks, +{files_merged} files "
                     f"({elapsed:.1f}s)"
                 )
-                
+
                 if shard_db in to_record:
                     main_cur.execute(
                         "CREATE TABLE IF NOT EXISTS merged_shard_checkpoints ("
@@ -382,7 +386,10 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 rollback_transaction(main_conn)
                 raise
             finally:
-                main_cur.execute(f"DETACH DATABASE {shard_alias}")
+                try:
+                    main_cur.execute(f"DETACH DATABASE {shard_alias}")
+                except sqlite3.Error as error:
+                    raise ShardDetachError(f"could not detach {shard_db.name}: {error}") from error
 
             # Delete shard DB after successful merge
             if delete_after_merge:
@@ -393,7 +400,7 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                     _eprint(
                         f"[merge] WARNING: could not delete {shard_db.name}: {e}"
                     )
-            
+
         except Exception as e:
             _eprint(
                 f"[merge] ERROR processing {shard_db.name}: "

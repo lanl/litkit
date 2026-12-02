@@ -175,18 +175,10 @@ class Build:
 
     def ingest_merged(self, conn):
         """Run the writer on already-merged rows while retaining the test's source shards."""
-        from litkit.index import faiss_save_force
-        from litkit.segments.ingest import mark_saved_segments
-
-        for table, ingest, path in (("papers", ingest_paper_segments, self.paper_path),
-                                    ("chunks", ingest_chunk_segments, self.chunk_path)):
+        for ingest, path in ((ingest_paper_segments, self.paper_path), (ingest_chunk_segments, self.chunk_path)):
             index = faiss_load(path) if path.exists() else faiss.IndexIDMap2(flat_ip_index(32))
-            pending = []
-            index, _ = ingest(conn, index, self.segments, self.index_lock, path, self.db_lock,
-                              FileLock=self.lock, unsaved_ids=pending)
-            with self.lock(self.index_lock):
-                faiss_save_force(index, path)
-            mark_saved_segments(conn, table, pending)
+            ingest(conn, index, self.segments, self.index_lock, path, self.db_lock, FileLock=self.lock)
+
 
 
 class InjectedFailure(Exception):

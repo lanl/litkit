@@ -659,7 +659,7 @@ def test_local_shard_transfer_survives_interruption(isolated_env, corpus_dir, mo
             index = faiss_load(shared / "indices" / f"{table}.faiss")
             assert sorted(faiss.vector_to_array(index.id_map)) == [pid for pid, _ in rows]
     if interruption == "publish":
-        (shared / "emb_segments" / "producer_0.done").unlink()
+        assert not (shared / "emb_segments" / "producer_0.done").exists()
         handoff.copy_handoff(local, shared, 0)  # Retrying the same transfer after consumption is harmless.
         assert (shared / "emb_segments" / "producer_0.done").is_file()
         assert not list((shared / "emb_segments").glob("*.npz"))
@@ -801,6 +801,7 @@ def test_reconcile_and_hashless_segments_preserve_revised_vectors(
                 cw = ChunkSegmentWriter(segments)
                 cw.write(paper_doc_ids=docs, ords=[-1, -1], vecs=vectors)
                 cw.finalize()
+            (segments / "producer_0.done").touch()  # The simulated legacy producer has finished.
     assert len(list(segments.glob("*.unverified.*"))) == 2
 
 
@@ -884,7 +885,7 @@ def test_producer_and_consumer_reject_mixed_batch_snapshots(isolated_env, tmp_pa
             assert merge_shard_databases(db)["papers"] == 2
     latest = current.rename(tmp_path / "latest")
     old.rename(current)
-    for mode in (produce, consume):
+    for mode in (consume, produce):  # Starting a producer clears its old completion marker.
         failed = litkit(ws, *mode)
         assert failed.returncode != 0 and "different batches" in failed.stderr
         if stale != "merged_segments":
@@ -1169,7 +1170,8 @@ def test_incremental_producers_after_forced_writer_rebuild(isolated_env, corpus_
         restored = db.execute("SELECT checkpoint FROM merged_shard_checkpoints WHERE shard_id=0").fetchone()
         assert json.loads(restored[0]) == before
         db.execute("DROP TRIGGER stop_reset")
-    _ok(litkit(ws, *produce, "--shard-id", "0"))
+    for shard in ("0", "1"):
+        _ok(litkit(ws, *produce, "--shard-id", shard))
     assert json.loads(checkpoint.read_bytes())["producer_revision"] == before["producer_revision"]
     _ok(litkit(ws, *consume))
     assert _ntotal(ws, "papers.faiss") == EXPECTED_PAPERS

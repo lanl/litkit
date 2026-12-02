@@ -1,17 +1,32 @@
-"""Tests for litkit.segments: two-phase segment writers and build checkpoints."""
+"""Tests for litkit.segments: two-phase segment writers, the consumer's segment
+ingestion, producer/consumer coordination, and build checkpoints, including the
+producer's in process_tar_files."""
 
 import json
+import os
+from functools import partial
+from types import SimpleNamespace
 
+import faiss
 import numpy as np
 import pytest
 
+import litkit.index.io as index_io
+import litkit.segments.ingest as ingest_mod
+from conftest import CORPUS, FakeEmbedder, jats, write_tar
+from litkit.build.consume import run_consume_only_mode
+from litkit.build.ingest_loop import process_tar_files
+from litkit.concurrent.locking import FileLock
+from litkit.db import init_db, init_shard_db, shard_db_path
+from litkit.index import faiss_load, faiss_save_force, flat_ip_index, hnsw_index, kind_and_core
 from litkit.segments.checkpoint import (
     clear_shard_checkpoints,
     load_checkpoint,
     save_checkpoint,
     shard_ckpt_path,
 )
-from litkit.segments.ingest import _glob_segment_files
+from litkit.segments.coordination import ConsumerCoordinator, ProducerCoordinator
+from litkit.segments.ingest import _glob_segment_files, ingest_chunk_segments, ingest_paper_segments
 from litkit.segments.metadata import has_segment_files
 from litkit.segments.writer import (
     ChunkSegmentWriter,
@@ -274,6 +289,190 @@ def test_legacy_segments_and_interrupted_claims_remain_discoverable(seg_dir, kin
     assert has_segment_files(seg_dir)
 
 
+# -------------------------------------------------------------- consumer ingest
+
+DIM = 16
+N_PAPERS = 8
+PER_SEGMENT = 2
+SEGMENT_PREFIX = {"papers": "paper_seg_", "chunks": "chunk_seg_"}
+
+
+class Killed(BaseException):
+    """The job is killed here (SLURM time limit, or SIGTERM and os._exit): none of
+    litkit's except clauses run."""
+
+
+@pytest.fixture
+def consumer(tmp_path, seg_dir, unit_vectors):
+    """A merged main database of N_PAPERS papers with one chunk each, their finalized
+    paper and chunk segments (PER_SEGMENT papers per file), and the consumer's paths."""
+    sqlite_dir = tmp_path / "sqlite"
+    conn = init_db(sqlite_dir / "litkit.sqlite3")
+    doc_ids = [f"tar:///corpus/a.tar!/{i}.nxml" for i in range(N_PAPERS)]
+    for doc_id in doc_ids:
+        pid = conn.execute("INSERT INTO papers(doc_id) VALUES (?)", (doc_id,)).lastrowid
+        conn.execute("INSERT INTO chunks(paper_id, ord, text) VALUES (?, 0, 'text')", (pid,))
+    conn.commit()
+    for start in range(0, N_PAPERS, PER_SEGMENT):
+        batch = doc_ids[start : start + PER_SEGMENT]
+        papers = SegmentWriter(seg_dir, dtype="fp32")
+        papers.write(doc_ids=batch, vecs=unit_vectors(len(batch), DIM))
+        papers.finalize()
+        chunks = ChunkSegmentWriter(seg_dir, dtype="fp32")
+        chunks.write(paper_doc_ids=batch, ords=[0] * len(batch), vecs=unit_vectors(len(batch), DIM))
+        chunks.finalize()
+    (tmp_path / "indices").mkdir()
+    faiss_lock, db_lock = sqlite_dir / "faiss.writer.lock", sqlite_dir / "db.writer.lock"
+    yield SimpleNamespace(
+        conn=conn,
+        seg_dir=seg_dir,
+        doc_ids=doc_ids,
+        index_path={kind: tmp_path / "indices" / f"{kind}.faiss" for kind in SEGMENT_PREFIX},
+        ids={
+            kind: [r[0] for r in conn.execute(f"SELECT id FROM {kind} ORDER BY id")]
+            for kind in SEGMENT_PREFIX
+        },
+        faiss_lock=faiss_lock,
+        db_lock=db_lock,
+        FileLock=partial(FileLock, db_lock_path=db_lock, faiss_lock_path=faiss_lock),
+    )
+    conn.close()
+
+
+def _empty_index(kind):
+    # HNSW, the default paper index, can't remove vectors.
+    return faiss.IndexIDMap2(hnsw_index(DIM, M=16) if kind == "papers" else flat_ip_index(DIM))
+
+
+def _ingest(c, kind, index):
+    ingest = ingest_paper_segments if kind == "papers" else ingest_chunk_segments
+    index, _ = ingest(
+        c.conn, index, c.seg_dir, c.faiss_lock, c.index_path[kind], c.db_lock, FileLock=c.FileLock
+    )
+    return index
+
+
+def _rerun(c, kind):
+    """Rerun the consumer on the saved index; return the index it leaves on disk."""
+    _ingest(c, kind, faiss_load(c.index_path[kind]))
+    return faiss_load(c.index_path[kind])
+
+
+def _saved_ids(index):
+    return sorted(faiss.vector_to_array(index.id_map).tolist())
+
+
+def _segment_files(seg_dir, kind):
+    return [n for n in _names(seg_dir) if n.startswith(SEGMENT_PREFIX[kind])]
+
+
+@pytest.mark.parametrize("kind", ["papers", "chunks"])
+def test_segments_are_kept_until_a_save_covers_them(consumer, monkeypatch, kind):
+    """#2: saves are throttled, so a job killed before its final save must leave the
+    segments consumed since the last save on disk, for the rerun to add."""
+    c = consumer
+    monkeypatch.setattr(index_io, "_SAVE_MIN_SEC", 3600)  # only the first, forced, save runs
+    save_force = ingest_mod.faiss_save_force
+    forced = []
+
+    def kill_at_second_forced_save(index, path):
+        if forced:
+            raise Killed
+        forced.append(path)
+        return save_force(index, path)
+
+    monkeypatch.setattr(ingest_mod, "faiss_save_force", kill_at_second_forced_save)
+    try:
+        _ingest(c, kind, _empty_index(kind))
+    except Killed:
+        pass  # killed at its final save, or right after it returns without one
+    monkeypatch.setattr(ingest_mod, "faiss_save_force", save_force)
+    assert faiss_load(c.index_path[kind]).ntotal == PER_SEGMENT  # the first segment's save
+
+    assert _saved_ids(_rerun(c, kind)) == c.ids[kind]
+    assert _segment_files(c.seg_dir, kind) == []
+
+
+def test_rerun_after_kill_between_save_and_delete_adds_no_duplicate(consumer, monkeypatch):
+    """#2: a job killed after a save covered a segment, but before the segment was deleted,
+    leaves it claimed (.ingesting). The rerun must not add its vectors again, since the
+    HNSW paper index can't remove them."""
+    c = consumer
+    remove = os.remove
+
+    def kill_at_first_segment_delete(path):
+        if str(path).endswith(".ingesting"):
+            raise Killed
+        remove(path)
+
+    monkeypatch.setattr(os, "remove", kill_at_first_segment_delete)
+    with pytest.raises(Killed):
+        _ingest(c, "papers", _empty_index("papers"))
+    monkeypatch.setattr(os, "remove", remove)
+    assert faiss_load(c.index_path["papers"]).ntotal == PER_SEGMENT
+    assert sum(n.endswith(".ingesting") for n in _names(c.seg_dir)) == 1
+
+    saved = _rerun(c, "papers")
+    assert kind_and_core(saved)[0] == "hnsw"
+    assert saved.ntotal == N_PAPERS
+    assert _saved_ids(saved) == c.ids["papers"]
+    assert _segment_files(c.seg_dir, "papers") == []
+
+
+def test_claimed_segment_replaces_vectors_in_an_index_that_can_remove_them(consumer, unit_vectors):
+    """Only HNSW skips the IDs it holds when a claimed (.ingesting) file is retried. A
+    flat index replaces their vectors, as for any other segment."""
+    c = consumer
+    index = _ingest(c, "chunks", _empty_index("chunks"))
+    assert _segment_files(c.seg_dir, "chunks") == []
+    writer = ChunkSegmentWriter(c.seg_dir, dtype="fp32")
+    pending = writer.write(paper_doc_ids=c.doc_ids[:2], ords=[0, 0], vecs=unit_vectors(2, DIM))
+    writer.finalize()
+    final = pending.with_name(pending.name.replace("_pending.npz", ".npz"))
+    os.replace(final, final.with_name(final.name + ".ingesting"))  # claimed, then stopped
+    with np.load(final.with_name(final.name + ".ingesting")) as z:
+        new = z["vecs"]
+
+    index = _ingest(c, "chunks", index)
+    assert index.ntotal == N_PAPERS
+    replaced = np.vstack([index.reconstruct(i) for i in c.ids["chunks"][:2]])
+    np.testing.assert_allclose(replaced, new, rtol=1e-6, atol=1e-6)
+
+
+# ---------------------------------------------------------------- coordination
+
+
+def test_consume_only_removes_producer_markers_once_it_succeeds(consumer):
+    """#5: markers left after a consume made the next multi-node job's consumer start at
+    once, before its producers had finished, and blocked --rebuild."""
+    c = consumer
+    with c.FileLock(c.faiss_lock):
+        for kind in SEGMENT_PREFIX:
+            faiss_save_force(_empty_index(kind), c.index_path[kind])
+    consume = partial(
+        run_consume_only_mode,
+        c.conn,
+        seg_dir=c.seg_dir,
+        num_shards=2,
+        paper_index_path=c.index_path["papers"],
+        chunk_index_path=c.index_path["chunks"],
+        faiss_lock_path=c.faiss_lock,
+        db_lock_path=c.db_lock,
+        FileLock=c.FileLock,
+        poll_interval=0,
+        timeout=0,
+    )
+    ProducerCoordinator(c.seg_dir, 0, 2).mark_complete()
+    assert consume() is False  # producer 1 isn't done: nothing consumed, marker kept
+    assert ConsumerCoordinator(c.seg_dir, 2).completed_shards() == [0]
+
+    ProducerCoordinator(c.seg_dir, 1, 2).mark_complete()
+    assert consume() is True
+    assert faiss_load(c.index_path["papers"]).ntotal == N_PAPERS
+    assert faiss_load(c.index_path["chunks"]).ntotal == N_PAPERS
+    assert _names(c.seg_dir) == []  # every segment and marker removed
+
+
 # ------------------------------------------------------------------ checkpoints
 
 
@@ -335,3 +534,89 @@ def test_clear_shard_checkpoints_removes_stale_higher_shards(sqlite_dir):
     # The previous build had 3 shards, but files from an older 16-shard build remain.
     assert clear_shard_checkpoints(sqlite_dir, num_shards=3) == 5
     assert _names(sqlite_dir) == ["build_checkpoint.json"]
+
+
+# -------------------------------------------------------- producer checkpoint
+
+
+class OutOfMemoryOnce(FakeEmbedder):
+    """Fail the final chunk embedding after one completed batch."""
+
+    def __init__(self):
+        super().__init__(DIM)
+        self.failed = False
+
+    def encode(self, texts, **kwargs):
+        if self.calls and not self.failed:
+            self.failed = True
+            raise RuntimeError("CUDA out of memory")
+        return super().encode(texts, **kwargs)
+
+
+def _produce(tmp_path, tar, conn, paper_embedder, chunk_embedder, *, rebuild=False):
+    """Run producer shard 0 with unequal paper and chunk batch thresholds."""
+    sqlite_dir = tmp_path / "sqlite"
+    seg_dir = tmp_path / "emb_segments"
+    return process_tar_files(
+        tar_paths=[tar],
+        conn=conn,
+        paper_embedder=paper_embedder,
+        chunk_embedder=chunk_embedder,
+        paper_index=None,
+        chunk_index=None,
+        paper_seg_writer=SegmentWriter(seg_dir, dtype="fp32"),
+        chunk_seg_writer=ChunkSegmentWriter(seg_dir, dtype="fp32"),
+        ckpt_path=sqlite_dir / "build_checkpoint.json",
+        ckpt_lock=sqlite_dir / "ckpt.writer.lock",
+        faiss_lock=sqlite_dir / "faiss.writer.lock",
+        db_lock=sqlite_dir / "db.writer.lock",
+        paper_index_path=tmp_path / "indices" / "papers.faiss",
+        chunk_index_path=tmp_path / "indices" / "chunks.faiss",
+        sqlite_dir=sqlite_dir,
+        FileLock=FileLock,
+        rebuild=rebuild,
+        embed_producer=True,
+        faiss_writer=False,
+        strict_ingest=True,
+        paper_batch=2,
+        chunk_batch=10_000,
+        ckpt_every=1,
+        paper_embed_bs=8,
+        chunk_embed_bs=8,
+        chunk_target_chars=1200,
+        chunk_min_chars=0,
+        chunk_overlap=0,
+        ckpt_shard_id=0,
+        parse_workers=1,
+    )
+
+
+def test_producer_checkpoint_counts_no_article_whose_segment_is_deleted(tmp_path, seg_dir):
+    """#3: a failing tar-boundary flush preserves both segments of the checkpointed batch."""
+    tar = write_tar(tmp_path / "a.tar", {f"{v['pmcid']}.nxml": jats(**v) for v in CORPUS.values()})
+    doc_ids = {f"tar://{tar}!/{v['pmcid']}.nxml" for v in CORPUS.values()}
+    ckpt = tmp_path / "sqlite" / "build_checkpoint.json"
+    conn = init_shard_db(shard_db_path(tmp_path / "sqlite", 0), 0)
+    try:
+        papers = FakeEmbedder(DIM)
+        with pytest.raises(RuntimeError, match="out of memory"):
+            _produce(tmp_path, tar, conn, papers, OutOfMemoryOnce())
+        assert [len(batch) for batch in papers.calls] == [2, 1]  # one mid-tar flush
+        assert load_checkpoint(ckpt, shard_id=0)["build_stream"][str(tar)] == 2
+        stored = {row[0] for row in conn.execute("SELECT doc_id FROM papers")}
+        assert len(stored) == 2
+        for kind, key in [("papers", "doc_ids"), ("chunks", "paper_doc_ids")]:
+            [path] = _glob_segment_files(seg_dir, kind)
+            with np.load(path, allow_pickle=True) as segment:
+                assert set(segment[key]) == stored
+
+        # The normal incremental restart must recover even with the file table enabled.
+        _produce(tmp_path, tar, conn, FakeEmbedder(DIM), FakeEmbedder(DIM))
+    finally:
+        conn.close()
+    produced = set()
+    for path in seg_dir.glob("paper_seg_*.npz"):
+        with np.load(path, allow_pickle=True) as z:
+            produced.update(str(d) for d in z["doc_ids"])
+    assert produced == doc_ids
+    assert load_checkpoint(ckpt, shard_id=0)["build_stream"][str(tar)] == len(CORPUS)
