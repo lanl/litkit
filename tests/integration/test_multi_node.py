@@ -6,6 +6,7 @@ Runs the real CLI in subprocesses with the fake embedders of run_litkit_fake.py.
 
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -13,7 +14,8 @@ from pathlib import Path
 import faiss
 import pytest
 
-from conftest import CORPUS, jats, write_tar
+from conftest import CORPUS, downgrade_to_0_3_33, jats, write_tar
+from litkit.index.introspection import faiss_present_ids
 
 RUNNER = Path(__file__).with_name("run_litkit_fake.py")
 REPO = Path(__file__).resolve().parents[2]
@@ -791,3 +793,50 @@ def test_consumer_skips_unchanged_papers_after_the_archives_move(isolated_env, t
     assert _counting(ws, "litkit.segments.ingest.copy_hnsw_without_ids", *consume) == 0
     assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == len(CORPUS)
     assert _vectors_match_text(ws) == {"papers": [], "chunks": []}
+
+
+
+
+NO_IDS = dict(
+    pmcid="",
+    pmid="",
+    title="Zebrafish fin regeneration",
+    abstract="Zebrafish fins regrow after amputation.",
+    paragraphs=[],
+)
+
+
+@pytest.mark.parametrize("paper_index", ["flat", "hnsw"])
+def test_multi_node_job_on_workspace_from_before_doc_id_keeps_every_paper(
+    isolated_env, tmp_path, paper_index
+):
+    """#10: a workspace built before 0.3.34, rebuilt by a multi-node job as
+    vector_build_multi.sbatch runs it. With doc_id left NULL on the old rows, the merge
+    matched none of them, the consumer quarantined their vectors and exited 0 with 1 of
+    4 papers indexed, and the paper without PMCID or PMID got a second row."""
+    ws = isolated_env
+    tars = tmp_path / "tars"
+    tars.mkdir()
+    members = [(f"{k}/{v['pmcid']}.nxml", jats(**v)) for k, v in CORPUS.items()]
+    members.append(("z/no_ids.nxml", jats(**NO_IDS)))
+    write_tar(tars / "a.tar", dict(members[:2]))
+    write_tar(tars / "b.tar", dict(members[2:]))
+    indexes = ["--chunks-index", "flat", "--papers-index", paper_index]
+    _ok(litkit(ws, "--build-only", "--faiss-writer", "--rebuild", "--tar-dir", str(tars), *indexes))
+    downgrade_to_0_3_33(ws)
+
+    seg_dir = ws / "emb_segments"
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *indexes))
+    for shard_id in range(NUM_SHARDS):
+        _ok(_producer(ws, tars, shard_id))
+    consumer = ["--faiss-writer", "--num-shards", str(NUM_SHARDS), "--embed-outdir", str(seg_dir)]
+    _ok(litkit(ws, *consumer, "--consume-only", *indexes))
+
+    with sqlite3.connect(ws / "sqlite" / "litkit.sqlite3") as conn:
+        papers = {r[0] for r in conn.execute("SELECT id FROM papers")}
+        chunks = {r[0] for r in conn.execute("SELECT id FROM chunks")}
+    assert len(papers) == len(members)
+    for name, ids in (("papers", papers), ("chunks", chunks)):
+        index = faiss.read_index(str(ws / "indices" / f"{name}.faiss"))
+        assert (index.ntotal, faiss_present_ids(index)) == (len(ids), ids)
+

@@ -222,6 +222,45 @@ def write_tar(path, members):
     return path
 
 
+# The papers, chunks and files tables of 0.3.33, the last release before doc_id (#10).
+SCHEMA_0_3_33 = """
+CREATE TABLE papers (id INTEGER PRIMARY KEY AUTOINCREMENT, pmid TEXT, pmcid TEXT, title TEXT,
+  abstract TEXT, in_index INTEGER DEFAULT 0);
+CREATE TABLE chunks (id INTEGER PRIMARY KEY AUTOINCREMENT, paper_id INTEGER NOT NULL,
+  ord INTEGER NOT NULL, text TEXT NOT NULL, in_index INTEGER DEFAULT 0,
+  FOREIGN KEY(paper_id) REFERENCES papers(id));
+CREATE INDEX chunks_paper_id ON chunks(paper_id);
+CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, mtime REAL, paper_id INTEGER);
+CREATE UNIQUE INDEX papers_pmcid_uq ON papers(pmcid) WHERE pmcid <> '';
+CREATE UNIQUE INDEX papers_pmid_uq  ON papers(pmid)  WHERE pmid  <> '';
+"""
+
+
+def downgrade_to_0_3_33(workspace):
+    """Make a built workspace look like one built by 0.3.33: rewrite its database
+    with that schema, keeping ids and in_index flags, and remove build_meta.json,
+    which 0.3.33 didn't write."""
+    import sqlite3
+
+    path = workspace / "sqlite" / "litkit.sqlite3"
+    old = path.with_name("old.sqlite3")
+    conn = sqlite3.connect(old)
+    conn.executescript(SCHEMA_0_3_33)
+    conn.execute("ATTACH DATABASE ? AS cur", (str(path),))
+    conn.execute(
+        "INSERT INTO papers SELECT id, pmid, pmcid, title, abstract, in_index FROM cur.papers"
+    )
+    conn.execute("INSERT INTO chunks SELECT id, paper_id, ord, text, in_index FROM cur.chunks")
+    conn.execute(
+        "INSERT INTO files SELECT path, size, mtime, paper_id FROM cur.files ORDER BY rowid"
+    )
+    conn.commit()
+    conn.execute("DETACH DATABASE cur")
+    conn.close()
+    os.replace(old, path)
+    (workspace / "emb_segments" / "build_meta.json").unlink(missing_ok=True)
+
+
 @pytest.fixture
 def tiny_corpus(tmp_path):
     """Two tars of JATS articles plus edge cases, under tmp_path/tars.

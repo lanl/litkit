@@ -7,6 +7,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from litkit.db.connection import commit_transaction, rollback_transaction
 from litkit.db.normalization import register_search_normalizer
 
 # ---------------------------------------------------------------------------
@@ -46,8 +47,9 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS papers_pmcid_uq ON papers(pmcid) WHERE pmcid <> '';
 CREATE UNIQUE INDEX IF NOT EXISTS papers_pmid_uq  ON papers(pmid)  WHERE pmid  <> '';
-CREATE UNIQUE INDEX IF NOT EXISTS papers_doc_id_uq ON papers(doc_id) WHERE doc_id <> '';
 """
+# papers_doc_id_uq is created by ensure_in_index_columns(), once the doc_id column
+# exists: databases created before 0.3.34 don't have it, and SCHEMA runs first (#10).
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +64,55 @@ def citation_columns(conn: sqlite3.Connection, schema: str = "main") -> tuple[st
             "c.page" if "page" in chunk_cols else "NULL")
 
 
+def _add_doc_id_column(conn: sqlite3.Connection) -> None:
+    """Add papers.doc_id to a database created before 0.3.34 and fill it in (#10).
+
+    Multi-node merges and segment ingestion find a paper only by doc_id, so a row
+    left NULL drops out of every multi-node build. Each old paper gets the doc_id a
+    build gives it: the path of the archive member it came from, its first row in
+    the files table. The build loop assigns the same value when it meets one of
+    these papers again. Papers without a files row stay NULL.
+
+    One transaction: a crash leaves the column missing, and the next open migrates
+    again. BEGIN IMMEDIATE takes the write lock before the column is checked again, so
+    two processes opening the same old database migrate it once. Inside a caller's
+    open transaction it runs in a savepoint, which commits with the caller's work.
+    """
+    nested = conn.in_transaction
+    conn.execute("SAVEPOINT litkit_doc_id" if nested else "BEGIN IMMEDIATE")
+    try:
+        if "doc_id" not in {row[1] for row in conn.execute("PRAGMA table_info(papers)")}:
+            cur = conn.cursor()
+            cur.execute("ALTER TABLE papers ADD COLUMN doc_id TEXT")
+            # files is keyed by path, so map paper_id -> first path through an indexed
+            # temp table instead of a correlated subquery that scans files per paper.
+            cur.execute(
+                "CREATE TEMP TABLE _doc_id_paths AS SELECT paper_id, path FROM files"
+                " WHERE rowid IN (SELECT MIN(rowid) FROM files WHERE paper_id IS NOT NULL"
+                " GROUP BY paper_id)"
+            )
+            cur.execute("CREATE UNIQUE INDEX temp._doc_id_paths_pid ON _doc_id_paths(paper_id)")
+            _fill_doc_ids(cur)
+            cur.execute("DROP TABLE temp._doc_id_paths")
+        if nested:
+            conn.execute("RELEASE litkit_doc_id")
+        else:
+            commit_transaction(conn)
+    except BaseException:
+        if nested:
+            conn.execute("ROLLBACK TO litkit_doc_id")
+            conn.execute("RELEASE litkit_doc_id")
+        else:
+            rollback_transaction(conn)
+        raise
+
+
+def _fill_doc_ids(cur: sqlite3.Cursor) -> None:
+    cur.execute(
+        "UPDATE papers SET doc_id = (SELECT path FROM _doc_id_paths WHERE paper_id = papers.id)"
+    )
+
+
 def paper_embedding_column(conn: sqlite3.Connection, schema: str = "main") -> str:
     """Select the recorded paper input when reading a current or legacy database."""
     columns = {row[1] for row in conn.execute(f"PRAGMA {schema}.table_info(papers)")}
@@ -74,35 +125,63 @@ def ensure_paper_embedding_column(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE main.papers ADD COLUMN embedding_text TEXT")
 
 
+_ADDED_COLUMNS = (
+    ("papers", "in_index", "INTEGER DEFAULT 0"),
+    ("chunks", "in_index", "INTEGER DEFAULT 0"),
+    ("papers", "source_path", "TEXT"),
+    ("chunks", "page", "INTEGER"),
+    ("papers", "embedding_text", "TEXT"),
+)
+
+
+def _missing_columns(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
+    cols = {
+        table: {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for table in ("papers", "chunks")
+    }
+    missing = [c for c in _ADDED_COLUMNS if c[1] not in cols[c[0]]]
+    if "doc_id" not in cols["papers"]:
+        missing.append(("papers", "doc_id", "TEXT"))
+    return missing
+
+
 def ensure_in_index_columns(conn: sqlite3.Connection) -> None:
     """Add missing index, document identity and citation columns to writable databases.
     
     This handles databases created before these columns were added to the
-    schema. Safe to call on every database open.
-    """
-    cur = conn.cursor()
-    
-    # Check papers table columns
-    for table in ("papers", "chunks"):
-        cols = {row[1] for row in cur.execute(f"PRAGMA table_info({table})")}
-        if "in_index" not in cols:
-            cur.execute(f"ALTER TABLE {table} ADD COLUMN in_index INTEGER DEFAULT 0")
-    
-        column, sql_type = ("source_path", "TEXT") if table == "papers" else ("page", "INTEGER")
-        if column not in cols:
-            cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+    schema. Safe to call on every database open. Work the caller has not committed
+    stays uncommitted.
 
-    # Ensure doc_id column exists on papers table (for multi-producer deduplication)
-    papers_cols = {row[1] for row in cur.execute("PRAGMA table_info(papers)")}
-    ensure_paper_embedding_column(conn)
-    if "doc_id" not in papers_cols:
-        cur.execute("ALTER TABLE papers ADD COLUMN doc_id TEXT")
-        # Create unique index for doc_id if it doesn't exist
-        cur.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS papers_doc_id_uq ON papers(doc_id) WHERE doc_id <> ''"
-        )
-    
-    conn.commit()
+    An upgrade takes the write lock (BEGIN IMMEDIATE) and checks the columns again
+    under it, so jobs opening the same old database at once upgrade it once; the
+    others wait, then find the columns. Inside a caller's open transaction it runs in
+    a savepoint instead.
+    """
+    caller_transaction = conn.in_transaction
+    if _missing_columns(conn):
+        conn.execute("SAVEPOINT litkit_schema" if caller_transaction else "BEGIN IMMEDIATE")
+        try:
+            for table, column, sql_type in _missing_columns(conn):
+                if column == "doc_id":
+                    _add_doc_id_column(conn)
+                else:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+            if caller_transaction:
+                conn.execute("RELEASE litkit_schema")
+            else:
+                commit_transaction(conn)
+        except BaseException:
+            if caller_transaction:
+                conn.execute("ROLLBACK TO litkit_schema")
+                conn.execute("RELEASE litkit_schema")
+            else:
+                rollback_transaction(conn)
+            raise
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS papers_doc_id_uq ON papers(doc_id) WHERE doc_id <> ''"
+    )
+    if not caller_transaction:
+        commit_transaction(conn)
 
 
 # ---------------------------------------------------------------------------
