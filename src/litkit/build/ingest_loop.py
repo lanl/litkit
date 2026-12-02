@@ -48,6 +48,7 @@ from litkit.db import (
 )
 from litkit.build.publication import BatchPublication
 from litkit.db.connection import batch_transaction, commit_transaction
+from litkit.db.handoff import merged_checkpoints
 from litkit.db.schema import ensure_paper_embedding_column
 from litkit.db.sharding import producer_shard_lock
 from litkit.segments.metadata import verify_legacy_shard
@@ -676,7 +677,6 @@ def process_tar_files(
             chunk_seg_writer.outdir if embed_producer else chunk_index_path.parent,
         )
         if embed_producer:
-            publication.bind_producer_outputs()
             main_path = Path(os.environ.get("LITKIT_MERGED_DB", sqlite_dir / "litkit.sqlite3"))
             main_db = None
             shard_path = conn.execute("PRAGMA database_list").fetchone()[2]
@@ -685,6 +685,8 @@ def process_tar_files(
                 main_db = readers.enter_context(closing(sqlite3.connect(main_uri, uri=True)))
                 if main_db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
                     merged = main_db.cursor()
+            producer_id = paper_seg_writer.shard_id
+            publication.bind_producer_outputs(merged_checkpoints(main_db, producer_id).get(producer_id))
             verify_legacy_shard(
                 conn, paper_seg_writer.shard_id,
                 paper_seg_writer.outdir, chunk_seg_writer.outdir, merged_db=main_db,

@@ -14,6 +14,22 @@ from pathlib import Path
 from uuid import UUID
 
 
+def completed_checkpoint(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='ingest_checkpoint'").fetchone():
+        row = db.execute("SELECT checkpoint FROM ingest_checkpoint WHERE singleton=1").fetchone()
+        if row:
+            return json.loads(row[0])
+    return None
+
+
+def merged_checkpoints(db, shard_id=None):
+    if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='merged_shard_checkpoints'").fetchone():
+        return {}
+    query = "SELECT shard_id, checkpoint FROM merged_shard_checkpoints"
+    rows = db.execute(query) if shard_id is None else db.execute(query + " WHERE shard_id=?", (shard_id,))
+    return {i: json.loads(value) for i, value in rows}
+
+
 def output_markers(checkpoint, paper_dir, chunk_dir):
     """Return the two directory identities carried with a producer's checkpoint."""
     token = checkpoint.get("segment_output")
@@ -113,6 +129,7 @@ def prepare_local_shard(local, workspace, shard_id):
     target = local / "sqlite" / f"litkit_shard_{shard_id:02d}.sqlite3"
     source = sqlite_dir / target.name
     checkpoint = sqlite_dir / f"build_checkpoint_shard_{shard_id:02d}.json"
+    saved = None
     if source.is_file():
         with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=rw", uri=True)) as db:
             legacy = not db.execute(
@@ -122,6 +139,15 @@ def prepare_local_shard(local, workspace, shard_id):
                 return False  # Verify old segments and any already-consumed rows on shared storage.
             if not legacy and db.execute("SELECT 1 FROM ingest_publication").fetchone():
                 return False  # Recover private staging in its original workspace.
+            saved = completed_checkpoint(db)
+    if saved is None and not checkpoint.is_file() and (sqlite_dir / "litkit.sqlite3").is_file():
+        uri = (sqlite_dir / "litkit.sqlite3").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as main:
+            saved = merged_checkpoints(main, shard_id).get(shard_id)
+    if saved and not checkpoint.is_file():
+        # Recover the JSON and verify the output revisions on shared storage
+        # before seeding a new node. This never substitutes an empty local dir.
+        return False
     if checkpoint.is_file():
         try:
             progress = json.loads(checkpoint.read_text())
@@ -205,6 +231,11 @@ def copy_handoff(source, workspace, shard_id):
     if not source_db.is_file() or not done.is_file():
         raise RuntimeError(f"Incomplete local producer output for shard {shard_id} in {source}")
     checkpoint_bytes = checkpoint.read_bytes() if checkpoint.is_file() else None
+    if not checkpoint_bytes:
+        with closing(sqlite3.connect(source_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            saved = completed_checkpoint(db)
+        if saved:
+            checkpoint_bytes = json.dumps(saved, indent=2).encode()
     digest = hashlib.sha256(checkpoint_bytes or b"")
     for path in segments:
         digest.update(b"\0" + os.fsencode(path.name))
@@ -237,6 +268,11 @@ def copy_handoff(source, workspace, shard_id):
     for path in (checkpoint, source / "sqlite" / "ingest_failures.jsonl"):
         if path.is_file():
             _copy_file(path, db_stage / path.name)
+    if checkpoint_bytes and not checkpoint.is_file():
+        with (db_stage / checkpoint.name).open("wb") as stream:
+            stream.write(checkpoint_bytes)
+            stream.flush()
+            os.fsync(stream.fileno())
     meta = segment_dir / "build_meta.json"
     markers = verify_output_markers(json.loads(checkpoint_bytes), segment_dir, segment_dir) if checkpoint_bytes else ()
     for path in [*segments, *markers, done]:

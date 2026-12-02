@@ -23,6 +23,8 @@ def reset_publication(conn: sqlite3.Connection) -> None:
     """Invalidate the active batch in the same transaction as an explicit rebuild."""
     if read_publication(conn):
         conn.execute("UPDATE ingest_publication SET tar=NULL WHERE singleton=1")
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='merged_shard_checkpoints'").fetchone():
+        conn.execute("DELETE FROM merged_shard_checkpoints")
 
 
 def _same_path(first, second):
@@ -43,10 +45,10 @@ class BatchPublication:
         self.token: str | None = None
         self.producer = False
 
-    def bind_producer_outputs(self):
+    def bind_producer_outputs(self, merged=None):
         self.producer = True
         record = read_publication(self.conn)
-        saved = verify_checkpoint_revision(self.conn, self.checkpoint, record)
+        saved = verify_checkpoint_revision(self.conn, self.checkpoint, record, merged)
         publishing = record.token if record and record.tar is not None else None
         verify_output_markers(self.checkpoint or saved or {}, *self.outputs, publishing=publishing)
         if saved and not self.checkpoint:

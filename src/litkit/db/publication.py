@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import NamedTuple
+
+from litkit.db.handoff import completed_checkpoint
 
 
 class PublicationRecord(NamedTuple):
@@ -31,15 +32,10 @@ def read_publication(conn: sqlite3.Connection) -> PublicationRecord | None:
     return PublicationRecord(*row) if row else None
 
 
-def verify_checkpoint_revision(conn, checkpoint, record=None):
+def verify_checkpoint_revision(conn, checkpoint, record=None, merged=None):
     """Return the last completed SQLite checkpoint and check any external revision."""
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='ingest_checkpoint'").fetchone():
-        return
-    row = conn.execute("SELECT checkpoint FROM ingest_checkpoint WHERE singleton=1").fetchone()
-    if row is None:
-        return
-    saved = json.loads(row[0])
-    revisions = {saved["producer_revision"]}
+    saved = completed_checkpoint(conn) or merged
+    revisions = {saved.get("producer_revision")} if saved else {None}
     if record and record.tar is not None:
         # SQLite may have committed the next batch and published its checkpoint
         # without yet retiring the journal and recording the completed revision.

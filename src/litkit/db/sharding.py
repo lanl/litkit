@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import sys
 import time
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from litkit.concurrent.locking import FileLock
 from litkit.db.connection import commit_transaction, rollback_transaction
-from litkit.db.handoff import finish_handoff, staged_shards, verify_output_markers
+from litkit.db.handoff import finish_handoff, merged_checkpoints, staged_shards, verify_output_markers
 from litkit.db.publication import unpublished_shards, verify_checkpoint_revision
 from litkit.db.schema import citation_columns, ensure_paper_embedding_column, paper_embedding_column
 
@@ -68,7 +69,7 @@ def merge_shard_databases(
     main_conn: sqlite3.Connection,
     delete_after_merge: bool = True,
     *,
-    segment_dir: Path | None = None,
+    segment_dir: Path | tuple[Path, Path] | None = None,
 ) -> dict[str, int]:
     """Merge all per-shard SQLite databases into the main database.
     
@@ -82,7 +83,7 @@ def merge_shard_databases(
     Args:
         main_conn: Connection to the main litkit.sqlite3 database
         delete_after_merge: If True, delete shard DBs after successful merge
-        segment_dir: Output directory for checking producer checkpoints from older releases
+        segment_dir: Combined output directory, or the separate (paper, chunk) directories
     
     Returns:
         Dict with merge statistics: {"papers": N, "chunks": M, "files": F, 
@@ -116,7 +117,7 @@ def merged_shard_databases(
     delete_after_merge: bool = True,
     *,
     lock_factory=FileLock,
-    segment_dir: Path | None = None,
+    segment_dir: Path | tuple[Path, Path] | None = None,
 ):
     """Hold producer ownership through the merge and the caller's segment ingestion."""
     db_path = main_conn.execute("PRAGMA database_list").fetchone()[2]
@@ -149,41 +150,57 @@ def merge_drained_shards(main_conn, sqlite_dir, delete_after_merge, segment_dir)
             f"Cannot merge: {names} has unfinished batch publication or cleanup. "
             "Resume the interrupted producer in its original workspace and segment directory."
         )
-    default_segments = sqlite_dir.parent / "emb_segments"
-    legacy_segment_dir = segment_dir
-    if segment_dir is None and sqlite_dir.name == "sqlite" and (
-        default_segments.is_dir() or any(sqlite_dir.glob("build_checkpoint_shard_*.json"))
-    ):
-        legacy_segment_dir = default_segments
     from litkit.segments.checkpoint import load_checkpoint
     from litkit.segments.metadata import verify_legacy_shard
 
-    if segment_dir is not None:
-        # The databases can already be merged when a consumer resumes. The
-        # surviving per-shard checkpoints still identify the segment revisions.
-        for path in sqlite_dir.glob("build_checkpoint_shard_*.json"):
-            suffix = path.stem.removeprefix("build_checkpoint_shard_")
-            if not (sqlite_dir / f"litkit_shard_{suffix}.sqlite3").is_file():
-                verify_output_markers(load_checkpoint(path), segment_dir, segment_dir)
+    outputs = segment_dir
+    if segment_dir is not None and not isinstance(segment_dir, tuple):
+        outputs = (segment_dir, segment_dir)
+    default_segments = sqlite_dir.parent / "emb_segments"
+    legacy_outputs = outputs
+    if outputs is None and sqlite_dir.name == "sqlite" and (
+        default_segments.is_dir() or any(sqlite_dir.glob("build_checkpoint_shard_*.json"))
+    ):
+        legacy_outputs = (default_segments, default_segments)
 
+    receipts = merged_checkpoints(main_conn)
+    external = {}
+    for path in sqlite_dir.glob("build_checkpoint_shard_*.json"):
+        suffix = path.stem.removeprefix("build_checkpoint_shard_")
+        if suffix.isdecimal():
+            external[int(suffix)] = load_checkpoint(path)
+
+    to_record = {}
     for shard in shards:
         suffix = shard.stem.removeprefix("litkit_shard_")
         if not suffix.isdecimal():
             continue
         shard_id = int(suffix)
-        checkpoint = load_checkpoint(sqlite_dir / "build_checkpoint.json", shard_id)
+        checkpoint = external.pop(shard_id, {})
+        merged = receipts.pop(shard_id, None)
         uri = shard.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as source:
-            saved = verify_checkpoint_revision(source, checkpoint)
-            # A merge-only caller can ingest papers and chunks separately.
-            if segment_dir is not None:
-                verify_output_markers(saved or checkpoint, segment_dir, segment_dir)
-            if legacy_segment_dir is not None:
-                verify_legacy_shard(source, shard_id, legacy_segment_dir, legacy_segment_dir, merged_db=main_conn)
-    return _merge_locked_shards(main_conn, shards, delete_after_merge)
+            saved = verify_checkpoint_revision(source, checkpoint, merged=merged)
+            if outputs:
+                verify_output_markers(saved or checkpoint, *outputs)
+            if legacy_outputs:
+                verify_legacy_shard(source, shard_id, *legacy_outputs, merged_db=main_conn)
+        if saved or checkpoint.get("segment_output"):
+            to_record[shard] = (shard_id, json.dumps(checkpoint or saved))
+
+    if outputs:
+        # A previous merge may already have deleted the source shard. Its
+        # durable receipt still identifies the required outputs without JSON.
+        for shard_id in receipts.keys() | external.keys():
+            current = external.get(shard_id)
+            saved = receipts.get(shard_id)
+            if saved and current and saved.get("producer_revision") != current.get("producer_revision"):
+                raise RuntimeError("The checkpoint and merged shard database describe different batches.")
+            verify_output_markers(saved or current, *outputs)
+    return _merge_locked_shards(main_conn, shards, delete_after_merge, to_record)
 
 
-def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge):
+def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
     if not shard_dbs:
         return {"papers": 0, "chunks": 0, "files": 0, "shards": 0}
     ensure_paper_embedding_column(main_conn)
@@ -306,6 +323,15 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge):
                     f"({elapsed:.1f}s)"
                 )
                 
+                if shard_db in to_record:
+                    main_cur.execute(
+                        "CREATE TABLE IF NOT EXISTS merged_shard_checkpoints ("
+                        "shard_id INTEGER PRIMARY KEY, checkpoint TEXT NOT NULL)"
+                    )
+                    main_cur.execute(
+                        "INSERT OR REPLACE INTO merged_shard_checkpoints VALUES (?, ?)", to_record[shard_db]
+                    )
+
                 # Commit this shard before detaching or deleting its only copy.
                 commit_transaction(main_conn)
             except BaseException:

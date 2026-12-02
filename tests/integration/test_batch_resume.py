@@ -774,12 +774,20 @@ def test_checkpoint_requires_matching_output_after_interruption_or_move(tmp_path
     assert [len(ids) for ids, _ in moved.consume()] == [3, 6]
 
 
-def test_merge_only_supports_separate_segment_directories(tmp_path, archive):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_merge_only_supports_separate_segment_directories(tmp_path, archive, legacy):
     build = Build(tmp_path / "sqlite", archive)
     papers, chunks = tmp_path / "paper-output", tmp_path / "chunk-output"
     build.run(paper_seg_writer=SegmentWriter(papers), chunk_seg_writer=ChunkSegmentWriter(chunks))
+    if legacy:
+        from litkit.segments import save_checkpoint
+        with closing(connect_db(build.db)) as old:
+            old.execute("DROP TABLE ingest_checkpoint")
+            old.execute("DROP TABLE ingest_publication")
+            old.commit()
+        save_checkpoint({"build_stream": {str(archive): 3}}, build.checkpoint, build.root / "ckpt.lock", 0)
     with closing(init_db(build.root / "litkit.sqlite3")) as main:
-        assert merge_shard_databases(main)["papers"] == 3
+        assert merge_shard_databases(main, segment_dir=(papers, chunks) if legacy else None)["papers"] == 3
         for source, ingest, path, total in [
             (papers, ingest_paper_segments, build.paper_path, 3),
             (chunks, ingest_chunk_segments, build.chunk_path, 6),
@@ -787,6 +795,28 @@ def test_merge_only_supports_separate_segment_directories(tmp_path, archive):
             index, added = ingest(main, flat_ip_index(32), source, build.index_lock, path,
                                   build.db_lock, FileLock=build.lock)
             assert added == index.ntotal == total
+
+
+def test_first_failed_batch_backup_cannot_claim_completed_rows(tmp_path, archive, monkeypatch):
+    build = Build(tmp_path / "producer", archive)
+    def crash(*args, **kwargs):
+        raise InjectedFailure
+    with monkeypatch.context() as fault:
+        fault.setattr(ChunkSegmentWriter, "stage", crash)
+        with pytest.raises(InjectedFailure):
+            build.run()
+    backup = tmp_path / "rolled-back.sqlite3"
+    with closing(sqlite3.connect(build.db)) as src, closing(sqlite3.connect(backup)) as dst:
+        src.backup(dst)
+    assert build.run()[2:] == (3, 6)
+    backup.replace(build.db)
+    with pytest.raises(RuntimeError, match="different batches"):
+        build.run()
+    with closing(init_db(build.root / "litkit.sqlite3")) as main:
+        with pytest.raises(RuntimeError, match="different batches"):
+            merge_shard_databases(main, segment_dir=build.segments)
+    assert build.db.is_file()
+    assert build.rows() == (0, 0, 0)
 
 
 def test_restart_finishes_an_interrupted_output_revision(tmp_path, archive, monkeypatch):

@@ -756,6 +756,7 @@ def test_retained_local_shard_cannot_replace_newer_progress(isolated_env, tmp_pa
 @pytest.mark.parametrize("stale", ["segments", "sqlite", "checkpoint", "merged_segments"])
 def test_producer_and_consumer_reject_mixed_batch_snapshots(isolated_env, tmp_path, monkeypatch, stale):
     from litkit.db import merge_shard_databases
+    from litkit.db.handoff import prepare_local_shard
 
     ws = isolated_env
     tars = tmp_path / "tars"
@@ -778,6 +779,7 @@ def test_producer_and_consumer_reject_mixed_batch_snapshots(isolated_env, tmp_pa
     write_tar(tars / "b.tar", {"b.xml": jats(title="Second")})
     _ok(litkit(ws, *produce))
     if stale == "merged_segments":
+        paths["checkpoint"].unlink()
         with _db(ws) as db:
             assert merge_shard_databases(db)["papers"] == 2
     latest = current.rename(tmp_path / "latest")
@@ -793,7 +795,11 @@ def test_producer_and_consumer_reject_mixed_batch_snapshots(isolated_env, tmp_pa
     # The matching shard can also restore a missing JSON checkpoint from SQLite.
     if stale != "merged_segments":
         paths["checkpoint"].unlink()
-        _ok(litkit(ws, *produce))
+    fresh = tmp_path / "new-node"
+    (fresh / "sqlite").mkdir(parents=True)
+    (fresh / "emb_segments").mkdir()
+    assert not prepare_local_shard(fresh, ws, 0)
+    _ok(litkit(ws, *produce))
     assert len(json.loads(paths["checkpoint"].read_text())["build_stream"]) == 2
     _ok(litkit(ws, *consume))
     assert _ntotal(ws, "papers.faiss") == _count(ws, "SELECT COUNT(*) FROM papers WHERE in_index=1") == 2
