@@ -4,11 +4,15 @@ segments, then a consumer merges and indexes them.
 Runs the real CLI in subprocesses with the fake embedders of run_litkit_fake.py.
 """
 
+import json
 import os
+import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import faiss
@@ -795,6 +799,435 @@ def test_consumer_skips_unchanged_papers_after_the_archives_move(isolated_env, t
     assert _vectors_match_text(ws) == {"papers": [], "chunks": []}
 
 
+FAKE_CH_RUN = """\
+import os, subprocess, sys
+if os.environ.get("CH_RUN_FORBIDDEN"):
+    sys.exit("ch-run: the script should not have started the consumer")
+args = sys.argv[1:]
+sep = args.index("--")
+opts, cmd = args[:sep], args[sep + 1 :]
+binds = [opts[i + 1].split(":", 1)[::-1] for i, o in enumerate(opts) if o == "--bind"]
+binds.sort(key=lambda b: -len(b[0]))
+
+def host(a):
+    for ctr, h in binds:
+        if a == ctr or a.startswith(ctr + "/"):
+            return h + a[len(ctr):]
+    return a
+
+assert cmd[0] == "litkit", cmd
+env = dict(os.environ, LITKIT_WORKSPACE=dict(binds)["/workspace"], FAKE_EMBED_DIM="768")
+sys.exit(subprocess.call([sys.executable, os.environ["FAKE_RUNNER"], *map(host, cmd[1:])], env=env))
+"""
+
+
+@pytest.fixture
+def cluster_bin(tmp_path):
+    d = tmp_path / "cluster_bin"
+    d.mkdir()
+    (d / "module").write_text("#!/bin/sh\nexit 0\n")
+    # file(1) reports the architecture of a native ch-run binary.
+    (d / "file").write_text('#!/bin/sh\necho "$2: ELF 64-bit LSB executable, $(uname -m)"\n')
+    (d / "ch-run").write_text(f"#!{sys.executable}\n{FAKE_CH_RUN}")
+    for p in d.iterdir():
+        p.chmod(0o755)
+    return d
+
+
+def _resume(ws, cluster_bin, *args, **env):
+    """Run the resume script against workspace ws. A consumer that waits for producer
+    markers polls for 10 hours, so a run that outlasts the timeout is killed."""
+    env = dict(
+        os.environ,
+        PATH=f"{cluster_bin}{os.pathsep}{os.environ['PATH']}",
+        LITKIT_REPO=str(REPO),
+        LITKIT_WORKSPACE=str(ws),
+        FAKE_RUNNER=str(RUNNER),
+        **env,
+    )
+    proc = subprocess.Popen(
+        ["bash", str(REPO / "vector_resume_consumer.sbatch"), *args],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, _ = proc.communicate(timeout=90)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        out, _ = proc.communicate()
+        raise RuntimeError(f"resume script still running after 90 s:\n{out[-3000:]}") from None
+    return proc.returncode, out
+
+
+@pytest.fixture
+def three_shard_build(isolated_env, tmp_path):
+    """A 3-shard producer run, one tar and one paper per shard, whose producer_N.done
+    markers are gone: a producer without local staging crashed after writing its
+    segments, or the markers were removed by hand."""
+    ws = isolated_env
+    tars = tmp_path / "tars3"
+    tars.mkdir()
+    for key, v in CORPUS.items():
+        write_tar(tars / f"{key}.tar", {f"{key}/{v['pmcid']}.nxml": jats(**v)})
+    seg_dir = ws / "emb_segments"
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *INDEXES))
+    for shard_id in range(3):
+        _ok(
+            litkit(
+                ws,
+                "--embed-producer",
+                "--build-only",
+                "--shard-id",
+                str(shard_id),
+                "--num-shards",
+                "3",
+                "--embed-outdir",
+                str(seg_dir),
+                "--tar-dir",
+                str(tars),
+            )
+        )
+    shards = {p.name.split("_")[2] for p in seg_dir.glob("paper_seg_*.npz")}
+    if shards != {"0", "1", "2"}:
+        raise RuntimeError(f"expected one paper segment per shard, got shards {shards}")
+    for marker in seg_dir.glob("producer_*.done"):
+        marker.unlink()
+    return ws
+
+
+def _check_all_ingested(ws):
+    seg_dir = ws / "emb_segments"
+    n_papers = len(CORPUS)
+    assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == n_papers
+    assert faiss.read_index(str(ws / "indices" / "chunks.faiss")).ntotal == 2 * n_papers
+    # Segments and producer markers consumed; build_meta.json still says 3 shards.
+    assert sorted(p.name for p in seg_dir.glob("*.npz*")) == []
+    assert _markers(seg_dir) == []
+    assert json.loads((seg_dir / "build_meta.json").read_text())["num_shards"] == 3
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs a bash script")
+@pytest.mark.parametrize(
+    ("source", "args"),
+    [
+        ("build_meta", ["num_shards=3", "confirm=all"]),
+        ("segment_names", ["confirm= 0, 1 2 ", "num_shards=3"]),
+    ],
+)
+def test_resume_script_ingests_every_confirmed_shard_without_producer_markers(
+    three_shard_build, cluster_bin, source, args
+):
+    """#40: the script started the consumer without the producer_N.done markers it waits
+    for. With a producer crashed or its marker removed, the consumer polled for 10 hours
+    and exited 0 with nothing ingested. Once the operator confirms the shards, the script
+    writes their markers and the consumer ingests everything."""
+    ws = three_shard_build
+    meta = ws / "emb_segments" / "build_meta.json"
+    # Left by earlier versions of the script; the consumer never read them.
+    (ws / "emb_segments" / ".shard_00_complete").write_text("{}\n")
+    if source == "segment_names":
+        saved = meta.read_text()
+        meta.unlink()
+    rc, out = _resume(ws, cluster_bin, *args)
+    assert rc == 0, out[-3000:]
+    assert "[resume] Resuming 3 producer shard(s)" in out
+    if source == "segment_names":
+        meta.write_text(saved)  # the consumer doesn't recreate it
+    _check_all_ingested(ws)
+    assert not (ws / "emb_segments" / ".shard_00_complete").exists()
+
+
+def _remove_shard_output(ws, shard_id):
+    """What a producer leaves when it crashed before writing anything, or kept its
+    output on node-local disk."""
+    sqlite_dir = ws / "sqlite"
+    gone = [
+        *sqlite_dir.glob(f"litkit_shard_{shard_id:02d}.sqlite3*"),
+        *sqlite_dir.glob(f"build_checkpoint_shard_{shard_id:02d}.json*"),
+        *(ws / "emb_segments").glob(f"*_seg_{shard_id}_*"),
+    ]
+    if not any(p.name.endswith(".sqlite3") for p in gone):
+        raise RuntimeError(
+            f"no shard database for shard {shard_id}: {sorted(sqlite_dir.iterdir())}"
+        )
+    for path in gone:
+        path.unlink()
+
+
+def _suggested(out):
+    """The arguments of the command the script's refusal tells the operator to run."""
+    lines = [line for line in out.splitlines() if "sbatch vector_resume_consumer.sbatch " in line]
+    if len(lines) != 1:
+        raise RuntimeError(f"expected one suggested command:\n{out[-3000:]}")
+    return lines[0].split("sbatch vector_resume_consumer.sbatch ", 1)[1].split()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs a bash script")
+def test_resume_script_stops_until_the_operator_confirms_every_missing_shard(
+    three_shard_build, cluster_bin
+):
+    """#40 review: a shard without a marker may have crashed before writing anything, or
+    left only files from an earlier build. The script must not guess: it lists what each
+    such shard left and stops until the operator confirms all of them."""
+    ws = three_shard_build
+    seg_dir = ws / "emb_segments"
+    _remove_shard_output(ws, 1)
+    for shard in (0, 2):  # these producers finished
+        (seg_dir / f"producer_{shard}.done").write_text(f"shard_id={shard}\n")
+    (seg_dir / "producer_0.done").unlink()  # and this marker was lost
+    for args in ([], ["confirm=2"], ["confirm=0"]):
+        rc, out = _resume(ws, cluster_bin, "num_shards=3", *args, CH_RUN_FORBIDDEN="1")
+        assert rc == 1, out[-3000:]
+        assert "sbatch vector_resume_consumer.sbatch confirm=" in out, out[-3000:]
+        assert sorted(p.name for p in seg_dir.glob("producer_*.done")) == ["producer_2.done"]
+        # #40 review: after a partial confirmation the report named only the rest, and
+        # its suggested command was refused in turn.
+        assert "producer shard(s) 0,1 have no completion marker" in out
+        assert _suggested(out) == ["confirm=0,1", "num_shards=3"]
+    assert "shard 1: nothing on shared storage" in out
+    assert re.search(r"shard 0: shard database \(modified .*\), checkpoint", out), out[-3000:]
+    # Control: the operator accepts that shard 1's archives are missing, by running the
+    # suggested command.
+    rc, out = _resume(ws, cluster_bin, *_suggested(out))
+    assert rc == 0, out[-3000:]
+    assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == len(CORPUS) - 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs a bash script")
+def test_resume_script_rejects_a_shard_list_it_cannot_read(three_shard_build, cluster_bin):
+    """A mistyped confirm= must not confirm anything."""
+    ws = three_shard_build
+    for confirmed in ("0,1,3", "0;1;2", "everything"):
+        rc, out = _resume(
+            ws, cluster_bin, "num_shards=3", f"confirm={confirmed}", CH_RUN_FORBIDDEN="1"
+        )
+        assert rc == 1, out[-3000:]
+        assert "is not a shard id from 0 to 2" in out, out[-3000:]
+        assert not list((ws / "emb_segments").glob("producer_*.done"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs a bash script")
+def test_resume_script_runs_without_a_segment_directory(three_shard_build, cluster_bin):
+    """#40 review: with shard databases but no emb_segments directory, writing the first
+    marker failed and the script exited before starting the consumer."""
+    ws = three_shard_build
+    shutil.rmtree(ws / "emb_segments")
+    rc, out = _resume(ws, cluster_bin, "confirm=all", "num_shards=3")
+    assert "No such file or directory" not in out, out[-3000:]
+    assert "Wrote " in out and "=== Resume Consumer Starting ===" in out, out[-3000:]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs a bash script")
+def test_resume_script_needs_the_shard_count(three_shard_build, cluster_bin):
+    """#40 review: without build_meta.json the shard count was guessed from producer files.
+    With shards 0 and 2 crashed before writing anything, the guess was 2, only shard 0 was
+    reported, and confirming it dropped shard 2 unnamed. The operator now gives the count."""
+    ws = three_shard_build
+    _remove_shard_output(ws, 0)
+    _remove_shard_output(ws, 2)
+    (ws / "emb_segments" / "producer_1.done").write_text("shard_id=1\n")  # finished
+    meta = ws / "emb_segments" / "build_meta.json"
+    for present in (True, False):
+        if not present:
+            meta.unlink()
+        for args in ([], ["confirm=all"], ["confirm=0"]):
+            rc, out = _resume(ws, cluster_bin, *args, CH_RUN_FORBIDDEN="1")
+            assert rc == 1, out[-3000:]
+            assert "give the number of producer shards the job ran" in out, out[-3000:]
+            assert "build_meta.json records 3" in out if present else "suggest 2" in out
+    rc, out = _resume(ws, cluster_bin, "confirm=0", "num_shards=3", CH_RUN_FORBIDDEN="1")
+    assert rc == 1, out[-3000:]
+    assert "producer shard(s) 0,2 have no completion marker" in out
+    assert _suggested(out) == ["confirm=0,2", "num_shards=3"]
+    assert [p.name for p in (ws / "emb_segments").glob("producer_*.done")] == ["producer_1.done"]
+    # Control: both crashed shards confirmed.
+    rc, out = _resume(ws, cluster_bin, "confirm=0,2", "num_shards=3")
+    assert rc == 0, out[-3000:]
+    assert "[resume] Resuming 3 producer shard(s)" in out
+    assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs a bash script")
+def test_resume_script_names_a_shard_beyond_a_stale_recorded_count(three_shard_build, cluster_bin):
+    """#40 review: build_meta.json is written only by producer 0 and only when missing, so a
+    job on a different node count can leave an earlier job's count. Trusting it, the script
+    resumed 2 shards and dropped shard 2 unnamed. The operator's num_shards= wins."""
+    ws = three_shard_build
+    meta = ws / "emb_segments" / "build_meta.json"
+    recorded = json.loads(meta.read_text())
+    meta.write_text(json.dumps({**recorded, "num_shards": 2}))  # from an earlier job
+    _remove_shard_output(ws, 0)
+    _remove_shard_output(ws, 2)
+    (ws / "emb_segments" / "producer_1.done").write_text("shard_id=1\n")
+    rc, out = _resume(ws, cluster_bin, "num_shards=3", "confirm=0", CH_RUN_FORBIDDEN="1")
+    assert rc == 1, out[-3000:]
+    assert "producer shard(s) 0,2 have no completion marker" in out
+    rc, out = _resume(ws, cluster_bin, *_suggested(out))
+    assert rc == 0, out[-3000:]
+    assert "build_meta.json records 2 shards; using num_shards=3" in out
+    assert "[resume] Resuming 3 producer shard(s)" in out
+    assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs a bash script")
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["confirm=all"], "give the number of producer shards the job ran"),
+        (["num_shards=0"], "is not a positive number"),
+        (["num_shards=-h"], "is not a positive number"),
+        (["num_shards=3", "confirm=-h"], "is not a shard id from 0 to 2"),
+        (["num_shards=3", "confirm=--help"], "is not a shard id from 0 to 2"),
+        (["num_shards=3", "confirm=-1,2"], "is not a shard id from 0 to 2"),
+        (["num_shards=three"], "is not a positive number"),
+        # #40 review: a typo this large looped over every id before it was refused.
+        (["num_shards=100000000000"], "is above 10000"),
+        (["all"], "unknown argument 'all'"),
+        (["confirm=all", "--num-shards=3"], "unknown argument '--num-shards=3'"),
+    ],
+)
+def test_resume_script_rejects_arguments_it_cannot_use(
+    three_shard_build, cluster_bin, args, message
+):
+    """A wrong shard count or a mistyped argument must not start the consumer."""
+    rc, out = _resume(three_shard_build, cluster_bin, *args, CH_RUN_FORBIDDEN="1")
+    assert rc == 1, out[-3000:]
+    assert message in out, out[-3000:]
+    assert not list((three_shard_build / "emb_segments").glob("producer_*"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs a bash script")
+def test_resume_script_rejects_a_count_below_a_shard_with_files(three_shard_build, cluster_bin):
+    """Without build_meta.json, num_shards may not cut off a shard that left files."""
+    (three_shard_build / "emb_segments" / "build_meta.json").unlink()
+    rc, out = _resume(three_shard_build, cluster_bin, "confirm=all", "num_shards=2")
+    assert rc == 1, out[-3000:]
+    assert "num_shards=2, but shard(s) 2 left files on shared storage" in out, out[-3000:]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs a bash script")
+def test_resume_script_accepts_fewer_shards_than_an_earlier_completed_build(
+    three_shard_build, cluster_bin, tmp_path
+):
+    """#40 review: build checkpoints stay after a successful build, so after a 3-shard
+    build the script refused num_shards=2 for a later 2-shard job ("shard(s) 2 left files
+    on shared storage") and offered no way forward."""
+    ws = three_shard_build
+    rc, out = _resume(ws, cluster_bin, "num_shards=3", "confirm=all")
+    assert rc == 0, out[-3000:]
+    assert (ws / "sqlite" / "build_checkpoint_shard_02.json").is_file()
+    # A later job on 2 nodes: producer 0 adds a new paper, producer 1 crashes at once.
+    tars = tmp_path / "tars_later"
+    tars.mkdir()
+    paper = dict(
+        next(iter(CORPUS.values())), pmcid="PMC9999999", pmid="999999", title="Kinase signalling"
+    )
+    write_tar(tars / "later.tar", {"later/PMC9999999.nxml": jats(**paper)})
+    _ok(
+        litkit(
+            ws,
+            "--embed-producer",
+            "--build-only",
+            "--shard-id",
+            "0",
+            "--num-shards",
+            "2",
+            "--embed-outdir",
+            str(ws / "emb_segments"),
+            "--tar-dir",
+            str(tars),
+        )
+    )
+    (ws / "emb_segments" / "producer_0.done").write_text("shard_id=0\n")
+    rc, out = _resume(ws, cluster_bin, "num_shards=2", CH_RUN_FORBIDDEN="1")
+    assert rc == 1, out[-3000:]
+    assert _suggested(out) == ["confirm=1", "num_shards=2"], out[-3000:]
+    rc, out = _resume(ws, cluster_bin, *_suggested(out))
+    assert rc == 0, out[-3000:]
+    assert faiss.read_index(str(ws / "indices" / "papers.faiss")).ntotal == len(CORPUS) + 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs a bash script and holds an fcntl lock")
+def test_resume_script_waits_for_a_producer_that_is_still_running(three_shard_build, cluster_bin):
+    """#40: the markers the script writes must not let the consumer merge while a producer
+    is still running. Control: the consumer waits until the producer's shard lock is
+    released, then ingests everything."""
+    from litkit.db.sharding import producer_shard_lock
+
+    ws = three_shard_build
+    env = dict(
+        os.environ,
+        PATH=f"{cluster_bin}{os.pathsep}{os.environ['PATH']}",
+        LITKIT_REPO=str(REPO),
+        LITKIT_WORKSPACE=str(ws),
+        FAKE_RUNNER=str(RUNNER),
+    )
+    papers = ws / "indices" / "papers.faiss"
+    with producer_shard_lock(ws / "sqlite", 1):
+        proc = subprocess.Popen(
+            ["bash", str(REPO / "vector_resume_consumer.sbatch"), "num_shards=3", "confirm=all"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            time.sleep(15)
+            running = proc.poll() is None
+            ntotal = faiss.read_index(str(papers)).ntotal
+        except BaseException:
+            os.killpg(proc.pid, signal.SIGKILL)
+            raise
+    try:
+        out, _ = proc.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        out, _ = proc.communicate()
+        raise RuntimeError(f"resume script still running:\n{out[-3000:]}") from None
+    assert (running, ntotal) == (True, 0), out[-3000:]
+    assert proc.returncode == 0, out[-3000:]
+    _check_all_ingested(ws)
+
+
+def test_consume_only_timeout_exits_nonzero(isolated_env):
+    """#40: a consumer that timed out waiting for producers ingested nothing, but exited
+    0, so the job looked successful."""
+    ws = isolated_env
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *INDEXES))
+    patch = (
+        "import runpy, sys\n"
+        "import litkit.build as build\n"
+        "consume = build.run_consume_only_mode\n"
+        "build.run_consume_only_mode = lambda *a, **k: consume(*a, **k, timeout=0)\n"
+        f"sys.argv = [{str(RUNNER)!r}, *sys.argv[1:]]\n"
+        f"runpy.run_path({str(RUNNER)!r}, run_name='__main__')\n"
+    )
+    seg_dir = ws / "emb_segments"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            patch,
+            "--faiss-writer",
+            "--consume-only",
+            "--num-shards",
+            "2",
+            "--embed-outdir",
+            str(seg_dir),
+            *INDEXES,
+        ],
+        env=dict(os.environ, LITKIT_WORKSPACE=str(ws), FAKE_EMBED_DIM=FAKE_DIM),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if "TIMEOUT waiting for producers" not in proc.stderr:
+        raise RuntimeError(f"consumer didn't time out:\n{proc.stderr[-2000:]}")
+    assert proc.returncode == 1
 
 
 NO_IDS = dict(
@@ -839,4 +1272,3 @@ def test_multi_node_job_on_workspace_from_before_doc_id_keeps_every_paper(
     for name, ids in (("papers", papers), ("chunks", chunks)):
         index = faiss.read_index(str(ws / "indices" / f"{name}.faiss"))
         assert (index.ntotal, faiss_present_ids(index)) == (len(ids), ids)
-

@@ -1225,7 +1225,8 @@ def _build_or_update_indices(args):
         )
         conn.close()
         if not completed:
-            return  # Timeout - already logged in module
+            # Nothing was ingested; a zero exit would report the job as successful (#40).
+            sys.exit(1)
         return  # Success - end consume-only mode
 
     # Embedders
