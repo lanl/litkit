@@ -198,19 +198,26 @@ def merge_drained_shards(main_conn, sqlite_dir, delete_after_merge, segment_dir)
 def _merge_revised_papers(conn, shard, mapping, since):
     """Refresh retrieval text only for articles revised since this shard's last merge."""
     if not conn.execute(f"SELECT 1 FROM {shard}.sqlite_master WHERE name='producer_revisions'").fetchone():
-        return
+        return 0
+    inserted = 0
     revisions = conn.execute(f"""
         SELECT m.main_pid, p.id, p.title, p.abstract, p.source_path, p.embedding_text
         FROM {shard}.producer_revisions r JOIN {shard}.papers p ON p.id=r.paper_id
         JOIN {mapping} m ON m.shard_pid=p.id WHERE r.sequence > ?
     """, (since,))
     for main_id, local_id, title, abstract, source_path, embedding_text in revisions:
+        conn.execute("INSERT OR IGNORE INTO merged_paper_revisions(paper_id) VALUES (?)", (main_id,))
         conn.execute("""
             UPDATE papers SET in_index=CASE WHEN COALESCE(embedding_text,
                 (SELECT text FROM chunks WHERE paper_id=:id AND ord=-1 ORDER BY id DESC LIMIT 1)
             ) IS :input THEN in_index ELSE 0 END,
                 title=:title, abstract=:abstract, source_path=:source, embedding_text=:input WHERE id=:id
         """, {"title": title, "abstract": abstract, "source": source_path, "input": embedding_text, "id": main_id})
+        inserted += conn.execute(f"""
+            INSERT INTO chunks(paper_id, ord, text, page, in_index)
+            SELECT ?, c.ord, c.text, c.page, 0 FROM {shard}.chunks c WHERE c.paper_id=?
+              AND NOT EXISTS (SELECT 1 FROM chunks m WHERE m.paper_id=? AND m.ord=c.ord)
+        """, (main_id, local_id, main_id)).rowcount
         source = conn.execute(f"SELECT text, page, ord FROM {shard}.chunks WHERE paper_id=?", (local_id,))
         conn.executemany("UPDATE chunks SET in_index=CASE WHEN text=? THEN in_index ELSE 0 END, "
                          "text=?, page=? WHERE paper_id=? AND ord=?",
@@ -225,6 +232,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
             conn.execute("CREATE TABLE IF NOT EXISTS obsolete_chunk_vectors (id INTEGER PRIMARY KEY)")
             conn.executemany("INSERT OR IGNORE INTO obsolete_chunk_vectors VALUES (?)", obsolete)
             conn.executemany("DELETE FROM chunks WHERE id=?", obsolete)
+    return inserted
 
 
 def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
@@ -297,12 +305,14 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 """)
                 
                 # Insert chunks with remapped paper_id
+                main_cur.execute("CREATE TABLE IF NOT EXISTS merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
                 main_cur.execute(f"""
                     INSERT OR IGNORE INTO chunks(paper_id, ord, text, page, in_index)
                     SELECT pm.main_pid, c.ord, c.text, {page}, 0
                     FROM {shard_alias}.chunks c
                     JOIN {temp_map_table} pm ON pm.shard_pid = c.paper_id
-                    WHERE NOT EXISTS (
+                    WHERE pm.main_pid NOT IN (SELECT paper_id FROM merged_paper_revisions)
+                    AND NOT EXISTS (
                         SELECT 1 FROM chunks mc 
                         WHERE mc.paper_id = pm.main_pid AND mc.ord = c.ord
                     )
@@ -312,7 +322,9 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 if shard_db in to_record:
                     shard_id = to_record[shard_db][0]
                     previous = merged_checkpoints(main_conn, shard_id).get(shard_id, {})
-                    _merge_revised_papers(main_conn, shard_alias, temp_map_table, previous.get("segment_sequence", 0))
+                    chunks_merged += _merge_revised_papers(
+                        main_conn, shard_alias, temp_map_table, previous.get("segment_sequence", 0)
+                    )
                 
                 # 3) BULK MERGE FILES
                 # Insert/replace files with remapped paper_id

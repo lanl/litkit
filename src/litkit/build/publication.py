@@ -22,22 +22,31 @@ from litkit.segments.writer import finalized_name
 def reset_publication(conn: sqlite3.Connection, sqlite_dir: Path, seg_dir: Path) -> None:
     """Retire writer and detached shard progress while producer admission is held."""
     from litkit.db.sharding import shard_db_path
-    from litkit.db.handoff import readable_database
+    from litkit.db.handoff import completed_checkpoint, merged_checkpoints, readable_database
     from litkit.segments.metadata import verify_legacy_shard
 
     if read_publication(conn):
         conn.execute("UPDATE ingest_publication SET tar=NULL WHERE singleton=1")
+    for table in ("merged_paper_revisions", "obsolete_chunk_vectors"):
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+            conn.execute(f"DELETE FROM {table}")
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='merged_shard_checkpoints'").fetchone():
         for (shard_id,) in conn.execute("SELECT shard_id FROM merged_shard_checkpoints").fetchall():
+            checkpoint = shard_ckpt_path(sqlite_dir, shard_id)
             source = shard_db_path(sqlite_dir, shard_id)
             if source.exists():
                 with readable_database(source) as shard:
+                    verify_checkpoint_revision(shard, load_checkpoint(checkpoint), read_publication(shard),
+                                               merged_checkpoints(conn, shard_id).get(shard_id))
                     verify_legacy_shard(shard, shard_id, seg_dir, seg_dir, before_rebuild=True)
-                continue  # A retained shard can still depend on its last merged revision.
-            checkpoint = shard_ckpt_path(sqlite_dir, shard_id)
-            checkpoint.unlink(missing_ok=True)
-            # If the reset rolls back, the SQLite receipt can restore the JSON.
-            maybe_fsync_dir(checkpoint)
+                    if not completed_checkpoint(shard):
+                        continue  # Its external checkpoint can still depend on the merged receipt.
+                # The retained shard owns its checkpoint. Its rows will be merged
+                # into the new main database on the next consume.
+            else:
+                checkpoint.unlink(missing_ok=True)
+                # If the reset rolls back, the SQLite receipt can restore the JSON.
+                maybe_fsync_dir(checkpoint)
             conn.execute("DELETE FROM merged_shard_checkpoints WHERE shard_id=?", (shard_id,))
 
 

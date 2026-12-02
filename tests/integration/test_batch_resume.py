@@ -81,13 +81,13 @@ def test_producer_resolves_equivalent_output_directories(tmp_path, archive):
 
 
 class Build:
-    def __init__(self, root, tar, *, producer=True):
+    def __init__(self, root, tar, *, producer=True, shard_id=0):
         self.root = root
         self.tar = tar
         self.producer = producer
-        self.shard = 0 if producer else None
+        self.shard = shard_id if producer else None
         self.segments = root / "segments"
-        self.db = shard_db_path(root, 0) if producer else root / "main.sqlite3"
+        self.db = shard_db_path(root, shard_id) if producer else root / "main.sqlite3"
         self.checkpoint = root / "checkpoint.json"
         self.db_lock = root / "db.lock"
         self.index_lock = root / "faiss.lock"
@@ -102,7 +102,7 @@ class Build:
             return faiss_load(path) if path.exists() else flat_ip_index(32)
 
         connection = nullcontext(conn) if conn is not None else closing(
-            init_shard_db(self.db, 0) if self.producer else init_db(self.db)
+            init_shard_db(self.db, self.shard) if self.producer else init_db(self.db)
         )
         with connection as conn:
             options = dict(
@@ -112,8 +112,8 @@ class Build:
                 chunk_embedder=FakeEmbedder(),
                 paper_index=open_index(self.paper_path),
                 chunk_index=open_index(self.chunk_path),
-                paper_seg_writer=SegmentWriter(self.segments) if self.producer else None,
-                chunk_seg_writer=ChunkSegmentWriter(self.segments) if self.producer else None,
+                paper_seg_writer=SegmentWriter(self.segments, shard_id=self.shard) if self.producer else None,
+                chunk_seg_writer=ChunkSegmentWriter(self.segments, shard_id=self.shard) if self.producer else None,
                 ckpt_path=self.checkpoint,
                 ckpt_lock=self.root / "ckpt.lock",
                 db_lock=self.db_lock,
@@ -176,6 +176,44 @@ class Build:
 
 class InjectedFailure(Exception):
     pass
+
+
+@pytest.mark.parametrize("retain, first_shard", [(True, 0), (True, 1), (False, 1)])
+def test_shard_remerge_and_late_segments_keep_current_revision(tmp_path, retain, first_shard):
+    from litkit.build.consume import run_consume_only_mode
+
+    older = Build(tmp_path, tmp_path / "old.tar", shard_id=first_shard)
+    newer = Build(tmp_path, tmp_path / "new.tar", shard_id=1 - first_shard)
+    write_tar(older.tar, {"old.xml": jats(pmcid="PMC42", title="Original title", paragraphs=["Obsolete passage."])})
+    write_tar(newer.tar, {"new.xml": jats(pmcid="PMC42", title="Revised heading")})
+    extra = tmp_path / "extra.tar"
+    write_tar(extra, {"extra.xml": jats(title="Unrelated paper")})
+    with closing(init_db(tmp_path / "litkit.sqlite3")) as db:
+        older.run()
+        merge_shard_databases(db, not retain, segment_dir=older.segments)
+        # The first merge committed, but the older segments have yet to be ingested.
+        newer.run()
+        merge_shard_databases(db, not retain, segment_dir=older.segments)
+        assert db.execute("SELECT text FROM chunks").fetchall() == [("Revised heading",)]
+        older.run(tar_paths=[extra])
+        merge_shard_databases(db, not retain, segment_dir=older.segments)
+        for shard in (0, 1):
+            (older.segments / f"producer_{shard}.done").touch()
+        for path in (older.paper_path, older.chunk_path):
+            faiss.write_index(faiss.IndexIDMap2(flat_ip_index(32)), str(path))
+        assert run_consume_only_mode(
+            db, seg_dir=older.segments, num_shards=2, paper_index_path=older.paper_path,
+            chunk_index_path=older.chunk_path, db_lock_path=older.db_lock,
+            faiss_lock_path=older.index_lock, FileLock=older.lock,
+        )
+        for table, field, path in (("papers", "title", older.paper_path), ("chunks", "text", older.chunk_path)):
+            rows = db.execute(f"SELECT id, {field}, in_index FROM {table} ORDER BY id").fetchall()
+            assert [(text, flag) for _, text, flag in rows] == [("Revised heading", 1), ("Unrelated paper", 1)]
+            index = faiss_load(path)
+            assert sorted(faiss.vector_to_array(index.id_map)) == [i for i, _, _ in rows]
+            for i, text, _ in rows:
+                np.testing.assert_allclose(index.reconstruct(i), FakeEmbedder().encode([text])[0], atol=3e-4)
+        assert not list(older.segments.glob("*.unresolved.*"))
 
 
 class FailOnRevisedText(FakeEmbedder):

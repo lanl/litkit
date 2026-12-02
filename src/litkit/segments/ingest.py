@@ -16,6 +16,7 @@ import sys
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,6 +26,7 @@ import numpy as np
 from litkit.db.indexing import flush_pending_marks, mark_in_index
 from litkit.db.queries import preload_paper_id_map, preload_chunk_id_map
 from litkit.segments.discovery import iter_segment_files, segment_order
+from litkit.segments.writer import text_digest
 from litkit.index.dedup import add_with_ids_dedup
 from litkit.index.io import faiss_save, faiss_save_force
 from litkit.index.ids import make_id_selector, safe_remove_ids
@@ -84,13 +86,36 @@ def _report_segment_error(errors: list[str] | None, path: Path, error: Exception
         errors.append(message)
 
 
+def _revised_inputs(conn, kind):
+    """Only revised articles need a content check across producer shards."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='merged_paper_revisions'").fetchone():
+        return {}
+    fields = "p.doc_id, NULL, p.embedding_text" if kind == "papers" else "p.doc_id, c.ord, c.text"
+    chunks = "" if kind == "papers" else "JOIN chunks c ON c.paper_id=p.id"
+    rows = conn.execute(f"SELECT {fields} FROM merged_paper_revisions r "
+                        f"JOIN papers p ON p.id=r.paper_id {chunks}")
+    revised = {}
+    for doc, ordinal, text in rows:
+        revised.setdefault(doc, {})[ordinal] = text_digest(text)
+    return revised
+
+
+def _current_segment_rows(segment, revised, documents, ordinals):
+    if not revised or "text_hashes" not in segment.files:
+        return slice(None)
+    return np.array([
+        doc not in revised or revised[doc].get(ordinal) == bytes(digest)
+        for doc, ordinal, digest in zip(documents, ordinals, segment["text_hashes"], strict=True)
+    ], dtype=bool)
+
+
 def _remove_obsolete_chunks(conn, index, path, faiss_lock, db_lock, lock_factory):
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='obsolete_chunk_vectors'").fetchone():
         return
     ids = [row[0] for row in conn.execute("SELECT id FROM obsolete_chunk_vectors")]
     if ids:
         with lock_factory(faiss_lock):
-            index.remove_ids(np.asarray(ids, dtype=np.int64))
+            safe_remove_ids(index, make_id_selector(ids))
             faiss_save_force(index, path)
         with lock_factory(db_lock) if db_lock else nullcontext(), conn:
             conn.executemany("DELETE FROM obsolete_chunk_vectors WHERE id=?", ((i,) for i in ids))
@@ -154,7 +179,7 @@ def ingest_paper_segments(
     # Lazy import if not provided
     if FileLock is None:
         from litkit.concurrent.locking import FileLock as _FileLock
-        FileLock = _FileLock
+        FileLock = partial(_FileLock, db_lock_path=db_lock_path, faiss_lock_path=faiss_lock_path)
     
     outdir = Path(outdir)
     if not outdir.exists():
@@ -180,6 +205,7 @@ def ingest_paper_segments(
     
     if unsaved_ids is None:
         unsaved_ids = []
+    revised = _revised_inputs(conn, "papers")
     hnsw_ids = None
     if kind_and_core(paper_index)[0] == "hnsw":
         hnsw_ids = faiss_present_ids(paper_index) or set()
@@ -211,6 +237,8 @@ def ingest_paper_segments(
                 if "doc_ids" in z.files and "vecs" in z.files:
                     doc_ids = z["doc_ids"]  # object array of strings
                     X = np.ascontiguousarray(z["vecs"].astype(np.float32))
+                    current = _current_segment_rows(z, revised, doc_ids, [None] * len(doc_ids))
+                    doc_ids, X = doc_ids[current], X[current]
                     
                     # Resolve doc_id → paper_id using preloaded map (O(1) lookups)
                     resolved_ids = []
@@ -230,7 +258,7 @@ def ingest_paper_segments(
                         _eprint(f"[segments] WARNING: skipped {missing}/{len(doc_ids)} paper embeddings in {p.name} "
                                 "(doc_id not found in main DB - check doc_id canonicalization)")
                     
-                    if not resolved_ids:
+                    if len(doc_ids) and not resolved_ids:
                         # QUARANTINE instead of delete: prevents data loss if DB wasn't merged
                         quarantine_path = tmp.with_suffix(f".unresolved.{int(time.time())}")
                         try:
@@ -367,7 +395,7 @@ def ingest_chunk_segments(
     # Lazy import if not provided
     if FileLock is None:
         from litkit.concurrent.locking import FileLock as _FileLock
-        FileLock = _FileLock
+        FileLock = partial(_FileLock, db_lock_path=db_lock_path, faiss_lock_path=faiss_lock_path)
     
     outdir = Path(outdir)
     if not outdir.exists():
@@ -402,6 +430,7 @@ def ingest_chunk_segments(
     
     if unsaved_ids is None:
         unsaved_ids = []
+    revised = _revised_inputs(conn, "chunks")
     cur = conn.cursor()
     added_total = 0
     batch_counter = 0
@@ -432,6 +461,8 @@ def ingest_chunk_segments(
                     paper_doc_ids = z["paper_doc_ids"]  # object array of strings
                     ords = z["ords"]  # int32 array
                     X = np.ascontiguousarray(z["vecs"].astype(np.float32))
+                    current = _current_segment_rows(z, revised, paper_doc_ids, ords)
+                    paper_doc_ids, ords, X = paper_doc_ids[current], ords[current], X[current]
                     
                     # Resolve (paper_doc_id, ord) → chunk_id using preloaded maps (O(1) lookups)
                     resolved_ids = []
@@ -461,7 +492,7 @@ def ingest_chunk_segments(
                         _eprint(f"[segments] WARNING: skipped {missing}/{len(paper_doc_ids)} chunk embeddings in {p.name} "
                                 "(doc_id/ord not found in main DB - check doc_id canonicalization)")
                     
-                    if not resolved_ids:
+                    if len(paper_doc_ids) and not resolved_ids:
                         # QUARANTINE instead of delete: prevents data loss if DB wasn't merged
                         quarantine_path = tmp.with_suffix(f".unresolved.{int(time.time())}")
                         try:

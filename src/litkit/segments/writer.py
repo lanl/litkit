@@ -10,6 +10,7 @@ then atomically renamed to .npz on finalize(). This ensures:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 import uuid
@@ -38,8 +39,16 @@ def _eprint(msg: str = "", *, end: str = "\n") -> None:
         pass
 
 
-def _write_segment(path: Path, **arrays: np.ndarray) -> None:
+def text_digest(text: str) -> bytes:
+    return hashlib.sha256(text.encode("utf-8")).digest()
+
+
+def _write_segment(path: Path, *, texts=None, **arrays: np.ndarray) -> None:
     """Close the writable handle before the pending file can be renamed."""
+    if texts is not None:
+        if len(texts) != len(arrays["vecs"]):
+            raise ValueError("Segment texts and vectors must have the same length")
+        arrays["text_hashes"] = np.array([text_digest(text) for text in texts], dtype="V32")
     try:
         with path.open("xb") as segment:
             np.savez_compressed(segment, **arrays)
@@ -247,6 +256,7 @@ class SegmentWriter:
 
     def stage(
         self, directory: Path, *, doc_ids: list[str], vecs: np.ndarray, sequence: int | None = None,
+        texts: list[str] | None = None,
     ) -> Path:
         """Write a complete batch to a pending file owned by the caller."""
         if len(doc_ids) != len(vecs):
@@ -258,6 +268,7 @@ class SegmentWriter:
         _write_segment(
             path,
             doc_ids=np.asarray(doc_ids, dtype=object),
+            texts=texts,
             vecs=np.asarray(vecs, dtype="float16" if self.dtype == "fp16" else "float32"),
             kind=np.array(self.kind),
         )
@@ -440,7 +451,7 @@ class ChunkSegmentWriter:
 
     def stage(
         self, directory: Path, *, paper_doc_ids: list[str], ords: list[int], vecs: np.ndarray,
-        sequence: int | None = None,
+        sequence: int | None = None, texts: list[str] | None = None,
     ) -> Path:
         """Write a complete batch to a pending file owned by the caller."""
         if len(paper_doc_ids) != len(vecs) or len(ords) != len(vecs):
@@ -452,6 +463,7 @@ class ChunkSegmentWriter:
         _write_segment(
             path,
             paper_doc_ids=np.asarray(paper_doc_ids, dtype=object),
+            texts=texts,
             ords=np.asarray(ords, dtype="int32"),
             vecs=np.asarray(vecs, dtype="float16" if self.dtype == "fp16" else "float32"),
             kind=np.array("chunks"),

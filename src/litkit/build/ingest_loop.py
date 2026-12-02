@@ -295,10 +295,10 @@ def process_tar_files(
 
             def stage_segments(paper_dir, chunk_dir):
                 return (
-                    paper_seg_writer.stage(paper_dir, doc_ids=doc_ids, vecs=xp, sequence=sequence)
+                    paper_seg_writer.stage(paper_dir, doc_ids=doc_ids, vecs=xp, sequence=sequence, texts=texts)
                     if pids else None,
                     chunk_seg_writer.stage(chunk_dir, paper_doc_ids=parents, ords=ords, vecs=xc,
-                                           sequence=sequence) if cids else None,
+                                           sequence=sequence, texts=passages) if cids else None,
                 )
 
             publication.publish(tar, members, stage_segments)
