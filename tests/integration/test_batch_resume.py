@@ -206,6 +206,34 @@ def test_retained_shard_restores_its_earlier_text_after_another_shards_revision(
 
 
 @pytest.mark.parametrize("retain", [False, True])
+@pytest.mark.parametrize("field", ["pmcid", "pmid"])
+def test_independent_shards_resolve_the_same_citation_before_first_merge(tmp_path, retain, field):
+    first = Build(tmp_path, tmp_path / "a.tar", shard_id=0)
+    other = Build(tmp_path, tmp_path / "b.tar", shard_id=1)
+    identifier = {field: "PMC42" if field == "pmcid" else "42"}
+    for build, title in ((first, "First"), (other, "Second")):
+        write_tar(build.tar, {"paper.xml": jats(title=title, **identifier)})
+        build.run()
+    with closing(init_db(tmp_path / "litkit.sqlite3")) as db:
+        for n, title in enumerate(["Second", "Second", "Third", "Fourth"]):
+            if n >= 2:
+                revision = first if n == 2 else other
+                tar = tmp_path / f"revision-{n}.tar"
+                write_tar(tar, {"new.xml": jats(title=title, **identifier)})
+                revision.run(tar_paths=[tar])
+            merge_shard_databases(db, delete_after_merge=not retain, segment_dir=first.segments)
+            first.ingest_merged(db)
+            assert db.execute("SELECT title, in_index FROM papers").fetchall() == [(title, 1)]
+            assert db.execute("SELECT COUNT(*), COUNT(DISTINCT paper_id) FROM files").fetchone() == (max(2, n+1), 1)
+            for table, path in (("papers", first.paper_path), ("chunks", first.chunk_path)):
+                index = faiss_load(path)
+                [(row_id, flagged)] = db.execute(f"SELECT id, in_index FROM {table}").fetchall()
+                assert flagged and faiss.vector_to_array(index.id_map).tolist() == [row_id]
+                np.testing.assert_allclose(index.reconstruct(row_id), FakeEmbedder().encode([title])[0], atol=3e-4)
+            assert not list(first.segments.glob("*.unresolved.*"))
+
+
+@pytest.mark.parametrize("retain", [False, True])
 @pytest.mark.parametrize("first_id", ["pmid", "pmcid"])
 def test_producer_enriches_citation_ids_and_replaces_duplicate_ordinal(tmp_path, retain, first_id):
     build = Build(tmp_path, tmp_path / "original.tar")

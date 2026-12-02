@@ -81,21 +81,21 @@ def _revised_inputs(conn, kind):
     """Only revised articles need a content check across producer shards."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='merged_paper_revisions'").fetchone():
         return {}, {}
-    fields = "p.id, p.doc_id, NULL, p.embedding_text" if kind == "papers" else "c.id, p.doc_id, c.ord, c.text"
+    fields = "p.id, p.id, NULL, p.embedding_text" if kind == "papers" else "c.id, p.id, c.ord, c.text"
     chunks = "" if kind == "papers" else "JOIN chunks c ON c.paper_id=p.id"
     rows = conn.execute(f"SELECT {fields} FROM merged_paper_revisions r "
                         f"JOIN papers p ON p.id=r.paper_id {chunks}")
     documents, numeric = {}, {}
-    for row_id, doc, ordinal, text in rows:
+    for row_id, paper_id, ordinal, text in rows:
         digest = text_digest(text)
-        documents.setdefault(doc, {})[ordinal] = digest
+        documents.setdefault(paper_id, {})[ordinal] = digest
         numeric[row_id] = digest
     return documents, numeric
 
 
 def _read_segment(conn, path, kind, papers, chunks, revisions, numeric_ids):
     """Resolve IDs and accept vectors whose embedding input matches the current revision."""
-    by_doc, by_id = revisions
+    by_paper, by_id = revisions
     with np.load(path, mmap_mode="r", allow_pickle=True) as segment:
         fields = set(segment.files)
         if "kind" in fields and str(segment["kind"].item()).strip() != kind:
@@ -103,12 +103,12 @@ def _read_segment(conn, path, kind, papers, chunks, revisions, numeric_ids):
         if kind == "papers" and {"doc_ids", "vecs"} <= fields:
             docs = [str(doc) for doc in segment["doc_ids"]]
             ids = [papers.get(doc) for doc in docs]
-            expected = [by_doc[doc].get(None, b"") if doc in by_doc else None for doc in docs]
+            expected = [by_paper[i].get(None, b"") if i in by_paper else None for i in ids]
         elif kind == "chunks" and {"paper_doc_ids", "ords", "vecs"} <= fields:
-            keys = [(str(doc), int(ordinal)) for doc, ordinal in
+            keys = [(papers.get(str(doc)), int(ordinal)) for doc, ordinal in
                     zip(segment["paper_doc_ids"], segment["ords"], strict=True)]
-            ids = [chunks.get((papers.get(doc), ordinal)) for doc, ordinal in keys]
-            expected = [by_doc[doc].get(ordinal, b"") if doc in by_doc else None for doc, ordinal in keys]
+            ids = [chunks.get(key) for key in keys]
+            expected = [by_paper[i].get(ordinal, b"") if i in by_paper else None for i, ordinal in keys]
         elif "ids" in fields and {"vecs", "emb"} & fields:
             # Numeric legacy segments must still resolve to live main-database rows.
             if not numeric_ids:

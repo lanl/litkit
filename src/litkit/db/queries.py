@@ -81,8 +81,9 @@ def available_citation_ids(doc_id, pmid, pmcid, *readers):
                 if reader is None:
                     continue
                 owner = reader.execute(
-                    f"SELECT doc_id FROM papers WHERE {column}=? AND {column}<>'' AND doc_id IS NOT ?",
-                    (value, doc_id),
+                    f"SELECT doc_id FROM papers p WHERE {column}=? AND {column}<>'' AND doc_id IS NOT ? "
+                    "AND NOT EXISTS (SELECT 1 FROM files f WHERE f.path=? AND f.paper_id=p.id)",
+                    (value, doc_id, doc_id),
                 ).fetchone()
                 if owner:
                     eprint(f"[ingest] {column.upper()} {value} is already assigned to {owner[0]}. "
@@ -111,8 +112,13 @@ def preload_paper_id_map(conn: sqlite3.Connection) -> dict[str, int]:
         Dictionary mapping doc_id strings to paper_id integers
     """
     cur = conn.cursor()
-    cur.execute("SELECT doc_id, id FROM papers")
-    return {row[0]: row[1] for row in cur.fetchall()}
+    # A producer's original doc_id may be an alternate archive path after two
+    # shards independently encounter the same PMID or PMCID. Canonical IDs win.
+    cur.execute("""
+        SELECT f.path, f.paper_id FROM files f JOIN papers p ON p.id=f.paper_id WHERE f.path<>p.doc_id
+        UNION ALL SELECT doc_id, id FROM papers
+    """)
+    return dict(cur)
 
 
 def preload_chunk_id_map(conn: sqlite3.Connection) -> dict[tuple[int, int], int]:

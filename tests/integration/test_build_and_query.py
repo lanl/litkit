@@ -661,7 +661,7 @@ def test_local_shard_transfer_survives_interruption(isolated_env, corpus_dir, mo
     if interruption == "publish":
         assert not (shared / "emb_segments" / "producer_0.done").exists()
         handoff.copy_handoff(local, shared, 0)  # Retrying the same transfer after consumption is harmless.
-        assert (shared / "emb_segments" / "producer_0.done").is_file()
+        assert not (shared / "emb_segments" / "producer_0.done").exists()
         assert not list((shared / "emb_segments").glob("*.npz"))
         fresh = shared.parent / "next-node"
         (fresh / "sqlite").mkdir(parents=True)
@@ -670,6 +670,10 @@ def test_local_shard_transfer_survives_interruption(isolated_env, corpus_dir, mo
         monkeypatch.setenv("LITKIT_MERGED_DB", str(shared / "sqlite" / "litkit.sqlite3"))
         _ok(litkit(fresh, *produce))
         assert not list((fresh / "emb_segments").glob("*.npz"))
+        handoff.copy_handoff(fresh, shared, 0)
+        assert (shared / "emb_segments" / "producer_0.done").is_file()
+        _ok(litkit(shared, *consume))
+        assert not (shared / "emb_segments" / "producer_0.done").exists()
 
 
 @pytest.mark.parametrize("node_local", [False, True])
@@ -958,6 +962,7 @@ def test_matching_transfer_receipt_checks_retained_source(isolated_env, tmp_path
     _ok(litkit(local, *produce))
     copy_handoff(local, shared, 0)
     final_done = shared / "emb_segments" / "producer_0.done"
+    old_marker = final_done.read_bytes()
     final_done.unlink()
     if invalid_source == "pending":
         write_tar(tars / "b.tar", {"b.xml": jats(title="B")})
@@ -976,6 +981,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         failed = subprocess.run([sys.executable, "-c", interrupt, str(RUNNER), *produce],
                                 env=dict(os.environ, LITKIT_WORKSPACE=str(local)), timeout=30)
         assert failed.returncode == 86
+        # Even if an old marker is copied back alongside the interrupted shard,
+        # its matching transfer receipt cannot acknowledge unpublished new work.
+        (local / "emb_segments" / final_done.name).write_bytes(old_marker)
         message = "pending publication"
     else:
         next((local / "emb_segments").glob(".litkit-output-*-chunks")).write_text("stale")

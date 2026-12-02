@@ -320,6 +320,10 @@ def copy_handoff(source, workspace, shard_id):
     for path in segments:
         digest.update(b"\0" + os.fsencode(path.name))
     receipt = sqlite_dir / f"producer_{shard_id}.transfer"
+    old_identity = digest.hexdigest()
+    # A fresh producer invocation can finish without producing a new batch.
+    # Its marker still belongs to a different run than an old transfer retry.
+    digest.update(b"\0done\0" + done.read_bytes())
     identity = digest.hexdigest()
     shared_checkpoint = sqlite_dir / checkpoint.name
     merged = None
@@ -336,18 +340,16 @@ def copy_handoff(source, workspace, shard_id):
     _transfer_checkpoint(source_db, progress, merged)
     markers = verify_output_markers(progress, segment_dir, segment_dir)
     same_checkpoint = progress == shared_progress
-    if same_checkpoint and receipt.is_file() and receipt.read_text() == identity and (
-        (sqlite_dir / source_db.name).is_file() or (sqlite_dir / "litkit.sqlite3").is_file()
-    ):
-        final_done = workspace / "emb_segments" / done.name
-        if not final_done.is_file():
-            temporary = final_done.with_suffix(".done.tmp")
-            _copy_file(done, temporary)
-            temporary.replace(final_done)
-            _sync_dir(final_done.parent)
-        return
     base = source_db.parent / f"producer_{shard_id}.base"
     expected = json.loads(base.read_text()) if base.is_file() else {}
+    if same_checkpoint and receipt.is_file() and (
+        (sqlite_dir / source_db.name).is_file() or (sqlite_dir / "litkit.sqlite3").is_file()
+    ):
+        recorded = receipt.read_text()
+        if recorded == identity or (recorded == old_identity and expected != _shared_version(sqlite_dir, shard_id)):
+            # The receipt was published after the marker. A successful consumer
+            # may have since removed the marker. A repeat transfer is a no-op.
+            return
     if expected != _shared_version(sqlite_dir, shard_id):
         raise RuntimeError(
             f"Shared progress changed since local shard {shard_id} was prepared. "

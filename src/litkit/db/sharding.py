@@ -202,13 +202,19 @@ def merge_drained_shards(main_conn, sqlite_dir, delete_after_merge, segment_dir)
 
 def _merge_revised_papers(conn, shard, mapping, since):
     """Refresh retrieval text only for articles revised since this shard's last merge."""
-    if not conn.execute(f"SELECT 1 FROM {shard}.sqlite_master WHERE name='producer_revisions'").fetchone():
+    has_revisions = conn.execute(f"SELECT 1 FROM {shard}.sqlite_master WHERE name='producer_revisions'").fetchone()
+    if not has_revisions and not conn.execute(f"SELECT 1 FROM {mapping} WHERE new_alias LIMIT 1").fetchone():
         return 0
+    join = f"LEFT JOIN {shard}.producer_revisions r ON r.paper_id=p.id" if has_revisions else ""
+    sequence = "r.sequence" if has_revisions else "0"
     inserted = 0
     revisions = conn.execute(f"""
-        SELECT m.main_pid, p.id, p.doc_id, p.pmid, p.pmcid, p.title, p.abstract, p.source_path, p.embedding_text
-        FROM {shard}.producer_revisions r JOIN {shard}.papers p ON p.id=r.paper_id
-        JOIN {mapping} m ON m.shard_pid=p.id WHERE r.sequence > ?
+        SELECT m.main_pid, p.id, dest.doc_id, p.pmid, p.pmcid, p.title, p.abstract, p.source_path,
+               COALESCE(p.embedding_text, (SELECT c.text FROM {shard}.chunks c
+                          WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id DESC LIMIT 1))
+        FROM {shard}.papers p JOIN {mapping} m ON m.shard_pid=p.id
+        JOIN papers dest ON dest.id=m.main_pid {join}
+        WHERE m.new_alias OR {sequence} > ?
     """, (since,))
     for main_id, local_id, doc_id, pmid, pmcid, title, abstract, source_path, embedding_text in revisions:
         pmid, pmcid = available_citation_ids(doc_id, pmid, pmcid, conn)
@@ -307,13 +313,30 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 # Create temp table to map shard paper_id -> main paper_id
                 main_cur.execute(f"DROP TABLE IF EXISTS {temp_map_table}")
                 main_cur.execute(f"""
-                    CREATE TEMP TABLE {temp_map_table} AS
-                    SELECT s.id AS shard_pid, m.id AS main_pid
-                    FROM {shard_alias}.papers s
-                    JOIN papers m ON m.doc_id = s.doc_id
+                    CREATE TEMP TABLE {temp_map_table} (
+                        shard_pid INTEGER PRIMARY KEY, main_pid INTEGER NOT NULL, new_alias INTEGER DEFAULT 0
+                    )
+                """)
+                main_cur.execute(f"""
+                    INSERT INTO {temp_map_table}(shard_pid, main_pid)
+                    SELECT s.id, m.id FROM {shard_alias}.papers s JOIN papers m ON m.doc_id=s.doc_id
                     WHERE s.doc_id IS NOT NULL AND s.doc_id != ''
                 """)
-                
+                # Independent producers can assign different archive paths to the
+                # same identifier before either has been merged into the main DB.
+                aliases = main_cur.execute(f"""
+                    SELECT s.id, s.doc_id, COALESCE(pmc.id, pub.id) FROM {shard_alias}.papers s
+                    LEFT JOIN papers pmc ON pmc.pmcid=s.pmcid AND pmc.pmcid<>''
+                    LEFT JOIN papers pub ON pub.pmid=s.pmid AND pub.pmid<>''
+                    WHERE s.doc_id<>'' AND s.id NOT IN (SELECT shard_pid FROM {temp_map_table})
+                """).fetchall()
+                for local_id, path, main_id in aliases:
+                    if main_id is None or shard_db not in to_record:
+                        raise RuntimeError(f"Cannot verify overlapping article {path} in {shard_db.name}. "
+                                           "Rebuild this shard from the original archives before merging.")
+                    known = main_cur.execute("SELECT 1 FROM files WHERE path=? AND paper_id=?", (path, main_id)).fetchone()
+                    main_cur.execute(f"INSERT INTO {temp_map_table} VALUES (?, ?, ?)", (local_id, main_id, not known))
+
                 # Insert chunks with remapped paper_id
                 main_cur.execute("CREATE TABLE IF NOT EXISTS merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
                 main_cur.execute(f"""
@@ -321,7 +344,7 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                     SELECT pm.main_pid, c.ord, c.text, {page}, 0
                     FROM {shard_alias}.chunks c
                     JOIN {temp_map_table} pm ON pm.shard_pid = c.paper_id
-                    WHERE pm.main_pid NOT IN (SELECT paper_id FROM merged_paper_revisions)
+                    WHERE NOT pm.new_alias AND pm.main_pid NOT IN (SELECT paper_id FROM merged_paper_revisions)
                     AND NOT EXISTS (
                         SELECT 1 FROM chunks mc 
                         WHERE mc.paper_id = pm.main_pid AND mc.ord = c.ord

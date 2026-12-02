@@ -290,6 +290,24 @@ def test_merge_rejects_unverified_shard_local_numeric_segment_ids(tmp_path):
     assert all(shard_db_path(tmp_path, i).is_file() for i in range(2))
 
 
+def test_unverified_legacy_shard_keeps_its_source_when_an_identifier_overlaps(tmp_path):
+    from contextlib import closing
+    from litkit.db import init_shard_db, merge_shard_databases, shard_db_path
+
+    source = shard_db_path(tmp_path, 0)
+    with closing(init_shard_db(source, 0)) as shard, shard:
+        shard.execute("INSERT INTO papers(doc_id, pmcid) VALUES ('second.xml', 'PMC42')")
+        shard.execute("INSERT INTO files(path, paper_id) VALUES ('second.xml', 1)")
+    with closing(init_db(tmp_path / "main.sqlite3")) as main:
+        with main:
+            main.execute("INSERT INTO papers(doc_id, pmcid) VALUES ('first.xml', 'PMC42')")
+        with pytest.raises(RuntimeError, match="Cannot verify overlapping article second.xml"):
+            merge_shard_databases(main)
+        assert main.execute("SELECT doc_id FROM papers").fetchall() == [("first.xml",)]
+    with closing(sqlite3.connect(source)) as shard:
+        assert shard.execute("SELECT path FROM files").fetchall() == [("second.xml",)]
+
+
 def test_merge_shard_databases_merges_more_shards_than_sqlite_can_attach(tmp_path):
     """#1: SQLite attaches at most 10 databases at once, so each shard must be detached
     before the next is attached. Twelve shards check that rows from all of them arrive."""
