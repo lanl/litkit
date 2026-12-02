@@ -683,7 +683,8 @@ def process_tar_files(
             shard_path = conn.execute("PRAGMA database_list").fetchone()[2]
             if main_path.is_file() and str(main_path.resolve()) != shard_path:
                 main_db = readers.enter_context(readable_database(main_path))
-                if main_db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
+                has_files = main_db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='files'").fetchone()
+                if has_files and main_db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
                     merged = main_db.cursor()
             producer_id = paper_seg_writer.shard_id
             publication.bind_producer_outputs(merged_checkpoints(main_db, producer_id).get(producer_id))

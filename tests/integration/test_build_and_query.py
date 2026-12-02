@@ -811,6 +811,44 @@ def test_producer_and_consumer_reject_mixed_batch_snapshots(isolated_env, tmp_pa
     assert _ntotal(ws, "papers.faiss") == _count(ws, "SELECT COUNT(*) FROM papers WHERE in_index=1") == 2
 
 
+@pytest.mark.parametrize("already_copied", [False, True])
+def test_requeued_handoff_checks_shared_segment_revision(isolated_env, tmp_path, monkeypatch, already_copied):
+    from litkit.db.handoff import copy_handoff, prepare_local_shard
+
+    shared = isolated_env
+    segments = shared / "emb_segments"
+    tars = tmp_path / "archives"
+    tars.mkdir()
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(tars)]
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(shared, "--init-indices-only", "--faiss-writer", *FLAT))
+    for title in ("A", "B"):
+        write_tar(tars / f"{title}.tar", {f"{title}.xml": jats(title=title)})
+        _ok(litkit(shared, *produce))
+        if title == "A":
+            old = shutil.copytree(segments, tmp_path / "old-segments")
+    local = tmp_path / "local"
+    (local / "sqlite").mkdir(parents=True)
+    (local / "emb_segments").mkdir()
+    assert prepare_local_shard(local, shared, 0)
+    write_tar(tars / "C.tar", {"C.xml": jats(title="C")})
+    _ok(litkit(local, *produce))
+    if already_copied:
+        copy_handoff(local, shared, 0)
+
+    matching = segments.rename(tmp_path / "matching-segments")
+    old.rename(segments)
+    with pytest.raises(RuntimeError, match="different batches"):
+        prepare_local_shard(local, shared, 0)
+    with pytest.raises(RuntimeError, match="different batches"):
+        copy_handoff(local, shared, 0)
+    segments.rename(old)
+    matching.rename(segments)
+    copy_handoff(local, shared, 0)
+    _ok(litkit(shared, "--faiss-writer", "--consume-only"))
+    assert _count(shared, "SELECT COUNT(*) FROM papers WHERE in_index=1") == _ntotal(shared, "papers.faiss") == 3
+
+
 @pytest.mark.parametrize("interruption", ["before-commit", "before-publish", "after-commit"])
 def test_two_producers_resume_after_process_exit(
     isolated_env, corpus_dir, monkeypatch, interruption

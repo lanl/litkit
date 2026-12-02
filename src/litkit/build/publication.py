@@ -12,8 +12,8 @@ from uuid import UUID, uuid4
 
 from litkit.build.helpers import maybe_fsync_dir
 from litkit.db.connection import batch_transaction, commit_transaction, rollback_transaction
-from litkit.db.handoff import output_markers, verify_output_markers
-from litkit.db.publication import PublicationRecord, read_publication, verify_checkpoint_revision
+from litkit.db.handoff import output_markers, verify_checkpoint_revision, verify_output_markers
+from litkit.db.publication import PublicationRecord, read_publication
 from litkit.segments.checkpoint import load_checkpoint, save_checkpoint
 from litkit.segments.discovery import segment_order
 from litkit.segments.writer import finalized_name

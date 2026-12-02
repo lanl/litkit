@@ -678,6 +678,44 @@ os._exit(86)
         assert conn.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
 
 
+@pytest.mark.parametrize("interrupted", ["main", "shard"])
+def test_producer_resumes_after_interrupted_schema_initialization(tmp_path, archive, interrupted):
+    from litkit.db.handoff import prepare_local_shard
+
+    shared = tmp_path / "shared"
+    build = Build(shared / "sqlite", archive)
+    db = build.db if interrupted == "shard" else build.root / "litkit.sqlite3"
+    script = """
+import os, sqlite3, sys
+from pathlib import Path
+from litkit.db import init_db, init_shard_db
+connect = sqlite3.connect
+def stop_before_files(*args, **kwargs):
+    db = connect(*args, **kwargs)
+    def authorize(action, name, *unused):
+        if action == sqlite3.SQLITE_CREATE_TABLE and name == "files":
+            os._exit(86)
+        return sqlite3.SQLITE_OK
+    db.set_authorizer(authorize)
+    return db
+sqlite3.connect = stop_before_files
+path = Path(sys.argv[1])
+init_shard_db(path, 0) if sys.argv[2] == "shard" else init_db(path)
+"""
+    result = subprocess.run([sys.executable, "-c", script, str(db), interrupted], timeout=30)
+    assert result.returncode == 86
+    with closing(sqlite3.connect(db)) as partial_db:
+        tables = {r[0] for r in partial_db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "papers" in tables and "files" not in tables
+    if interrupted == "shard":
+        local = tmp_path / "next-node"
+        (local / "sqlite").mkdir(parents=True)
+        (local / "emb_segments").mkdir()
+        assert not prepare_local_shard(local, shared, 0)
+    assert build.run()[2:] == (3, 6)
+    assert build.rows() == (3, 6, 3)
+
+
 @pytest.mark.parametrize("staging", ["shared", "complete", "incomplete"])
 def test_committed_database_copy_requires_independent_staging(
     tmp_path, archive, monkeypatch, staging

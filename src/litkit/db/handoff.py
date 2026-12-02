@@ -52,6 +52,32 @@ def merged_checkpoints(db, shard_id=None):
     return {i: json.loads(value) for i, value in rows}
 
 
+def verify_checkpoint_revision(conn, checkpoint, record=None, merged=None):
+    """Return the last completed SQLite checkpoint and check any external revision."""
+    local = completed_checkpoint(conn)
+    if local and merged and merged.get("producer_revision") not in (None, local.get("producer_revision")):
+        has_history = conn.execute("SELECT 1 FROM sqlite_master WHERE name='ingest_ancestors'").fetchone()
+        if not has_history or not conn.execute(
+            "SELECT 1 FROM ingest_ancestors WHERE revision=?", (merged["producer_revision"],)
+        ).fetchone():
+            raise RuntimeError(
+                "The shard database does not descend from the batch already merged into the main database. "
+                "Resume from the latest matching shard and output directories."
+            )
+    saved = local or merged
+    revisions = {saved.get("producer_revision")} if saved else {None}
+    if record and record.tar is not None:
+        # SQLite may have committed the next batch and published its checkpoint
+        # without yet retiring the journal and recording the completed revision.
+        revisions.add(record.token)
+    if checkpoint and checkpoint.get("producer_revision") not in revisions:
+        raise RuntimeError(
+            "The checkpoint and shard database describe different batches. "
+            "Resume with a matching copy of the database, checkpoint and segment directories."
+        )
+    return saved
+
+
 def output_markers(checkpoint, paper_dir, chunk_dir):
     """Return the two directory identities carried with a producer's checkpoint."""
     token = checkpoint.get("segment_output")
@@ -144,6 +170,21 @@ def _remember_version(base, version):
     _sync_dir(base.parent)
 
 
+def _transfer_checkpoint(database, progress, merged):
+    """Verify the snapshot before replacing any shared files or acknowledging a retry."""
+    if database.is_file():
+        with readable_database(database) as db:
+            journal = db.execute("SELECT 1 FROM sqlite_master WHERE name='ingest_publication'").fetchone()
+            if journal and db.execute("SELECT 1 FROM ingest_publication").fetchone():
+                raise RuntimeError("Resume the producer to finish its pending publication before transferring the shard.")
+            saved = verify_checkpoint_revision(db, progress, merged=merged)
+    else:
+        saved = merged
+        if progress and progress.get("producer_revision") != (saved or {}).get("producer_revision"):
+            raise RuntimeError("The checkpoint and merged shard database describe different batches.")
+    return progress or saved or {}
+
+
 def prepare_local_shard(local, workspace, shard_id):
     """Seed an empty local workspace from shared progress before running the producer."""
     sqlite_dir = workspace / "sqlite"
@@ -154,6 +195,8 @@ def prepare_local_shard(local, workspace, shard_id):
     saved = None
     if source.is_file():
         with readable_database(source) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='files'").fetchone():
+                return False  # The producer must finish interrupted schema initialization on shared storage.
             legacy = not db.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='ingest_publication'"
             ).fetchone()
@@ -176,6 +219,8 @@ def prepare_local_shard(local, workspace, shard_id):
             return False
         if not isinstance(progress, dict) or "batch_reservation" in progress:
             return False
+        shared_segments = workspace / "emb_segments"
+        markers = verify_output_markers(progress, shared_segments, shared_segments)
     base = target.parent / f"producer_{shard_id}.base"
     if target.is_file():
         # A requeued job can retain an older local directory after another
@@ -191,9 +236,8 @@ def prepare_local_shard(local, workspace, shard_id):
         _backup(source, target.with_suffix(".seed"))
     if checkpoint.is_file():
         dest = target.parent / checkpoint.name
-        shared_segments = workspace / "emb_segments"
         local_segments = local / "emb_segments"
-        for marker in verify_output_markers(progress, shared_segments, shared_segments):
+        for marker in markers:
             _copy_file(marker, local_segments / marker.name)
         _sync_dir(local_segments)
         _copy_file(checkpoint, dest.with_suffix(".seed"))
@@ -267,9 +311,16 @@ def copy_handoff(source, workspace, shard_id):
     receipt = sqlite_dir / f"producer_{shard_id}.transfer"
     identity = digest.hexdigest()
     shared_checkpoint = sqlite_dir / checkpoint.name
-    same_checkpoint = checkpoint_bytes == (
-        shared_checkpoint.read_bytes() if shared_checkpoint.is_file() else None
-    )
+    merged = None
+    if (sqlite_dir / "litkit.sqlite3").is_file():
+        with readable_database(sqlite_dir / "litkit.sqlite3") as main:
+            merged = merged_checkpoints(main, shard_id).get(shard_id)
+    shared_progress = json.loads(shared_checkpoint.read_bytes()) if shared_checkpoint.is_file() else {}
+    shared_progress = _transfer_checkpoint(sqlite_dir / source_db.name, shared_progress, merged)
+    shared_segments = workspace / "emb_segments"
+    verify_output_markers(shared_progress, shared_segments, shared_segments)
+    progress = json.loads(checkpoint_bytes) if checkpoint_bytes else {}
+    same_checkpoint = progress == shared_progress
     if same_checkpoint and receipt.is_file() and receipt.read_text() == identity and (
         (sqlite_dir / source_db.name).is_file() or (sqlite_dir / "litkit.sqlite3").is_file()
     ):
@@ -287,6 +338,8 @@ def copy_handoff(source, workspace, shard_id):
             f"Shared progress changed since local shard {shard_id} was prepared. "
             "Resume the producer from shared storage before copying this shard."
         )
+    _transfer_checkpoint(source_db, progress, merged)
+    markers = verify_output_markers(progress, segment_dir, segment_dir)
     db_stage.mkdir(parents=True)
     seg_stage.mkdir(parents=True)
     _backup(source_db, db_stage / source_db.name)
@@ -299,7 +352,6 @@ def copy_handoff(source, workspace, shard_id):
             stream.flush()
             os.fsync(stream.fileno())
     meta = segment_dir / "build_meta.json"
-    markers = verify_output_markers(json.loads(checkpoint_bytes), segment_dir, segment_dir) if checkpoint_bytes else ()
     for path in [*segments, *markers, done]:
         _copy_file(path, seg_stage / path.name)
     if meta.is_file():

@@ -12,8 +12,8 @@ from pathlib import Path
 
 from litkit.concurrent.locking import FileLock
 from litkit.db.connection import commit_transaction, rollback_transaction
-from litkit.db.handoff import finish_handoff, merged_checkpoints, readable_database, staged_shards, verify_output_markers
-from litkit.db.publication import unpublished_shards, verify_checkpoint_revision
+from litkit.db.handoff import finish_handoff, merged_checkpoints, readable_database, staged_shards, verify_checkpoint_revision, verify_output_markers
+from litkit.db.publication import unpublished_shards
 from litkit.db.schema import citation_columns, ensure_paper_embedding_column, paper_embedding_column
 
 
