@@ -165,6 +165,50 @@ def test_resumed_producer_consumes_paper_and_chunk_revisions_in_commit_order(tmp
         np.testing.assert_allclose(vectors[-1], expected, atol=3e-4)
 
 
+@pytest.mark.parametrize("table,prefix", [("papers", "paper_seg_"), ("chunks", "chunk_seg_")])
+def test_consumer_read_error_preserves_revision_order_on_retry(tmp_path, table, prefix, monkeypatch):
+    from litkit.build.consume import run_consume_only_mode
+    from litkit.index import faiss_save_force
+
+    archive = tmp_path / "revisions.tar"
+    write_tar(archive, [
+        ("filler.xml", jats(title="Filler")),
+        ("same.xml", jats(pmcid="PMC42", title="Original")),
+        ("same.xml", jats(pmcid="PMC42", title="Revised article title")),
+    ])
+    build = Build(tmp_path / "producer", archive)
+    build.run(paper_batch=1)
+    (build.segments / "producer_0.done").touch()
+    with build.lock(build.index_lock):
+        for path in [build.paper_path, build.chunk_path]:
+            faiss_save_force(flat_ip_index(32), path)
+    load = np.load
+    first_revision = _glob_segment_files(build.segments, table)[1]
+
+    def fail_read(path, *args, **kwargs):
+        if Path(path).name == first_revision.name + ".ingesting":
+            raise OSError("interrupted read")
+        return load(path, *args, **kwargs)
+
+    with closing(init_db(build.root / "consumer.sqlite3")) as conn:
+        consume = partial(
+            run_consume_only_mode, conn, seg_dir=build.segments, num_shards=1,
+            paper_index_path=build.paper_path, chunk_index_path=build.chunk_path,
+            faiss_lock_path=build.index_lock, db_lock_path=build.db_lock, FileLock=build.lock,
+        )
+        with monkeypatch.context() as fault:
+            fault.setattr(np, "load", fail_read)
+            with pytest.raises(RuntimeError, match="stopped before completion"):
+                consume()
+        assert len(list(build.segments.glob(prefix + "*.npz"))) == 2
+        assert consume()
+        expected = FakeEmbedder().encode(["Revised article title"])[0]
+        for path in (build.paper_path, build.chunk_path):
+            saved = faiss_load(path)
+            assert saved.ntotal == 2
+            np.testing.assert_allclose(saved.reconstruct(2), expected, atol=3e-4)
+
+
 @pytest.mark.parametrize("same_tar", [True, False])
 def test_resumed_writer_keeps_the_rebuild_revision_policy(tmp_path, same_tar):
     first = tmp_path / "a.tar"
@@ -185,6 +229,25 @@ def test_resumed_writer_keeps_the_rebuild_revision_policy(tmp_path, same_tar):
     assert added == 0
     np.testing.assert_allclose(paper.reconstruct(1), FakeEmbedder().encode(["Original"])[0], atol=1e-7)
     assert "rebuild_tars" not in load_checkpoint(build.checkpoint)
+
+
+def test_resumed_rebuild_reads_later_member_with_identical_file_metadata(tmp_path):
+    archive = tmp_path / "revisions.tar"
+    titles = ["Initial article title", "Revised article title"]
+    members = [("same.xml", jats(pmcid="PMC42", title=title)) for title in titles]
+    assert len(members[0][1]) == len(members[1][1])
+    write_tar(archive, members)
+    build = Build(tmp_path / "writer", archive, producer=False)
+    with pytest.raises(InjectedFailure):
+        build.run(rebuild=True, paper_batch=1, paper_embedder=FailOnRevisedText())
+    assert build.progress() == 1
+    papers, chunks, _, _ = build.run(paper_batch=1)
+    with closing(connect_db(build.db)) as db:
+        [(cid, text)] = db.execute("SELECT id, text FROM chunks")
+    assert text == titles[1]
+    expected = FakeEmbedder().encode([text])[0]
+    np.testing.assert_allclose(papers.reconstruct(1), expected, atol=1e-7)
+    np.testing.assert_allclose(chunks.reconstruct(cid), expected, atol=1e-7)
 
 
 @pytest.mark.parametrize("autocommit", [sqlite3.LEGACY_TRANSACTION_CONTROL, False, True])
@@ -445,6 +508,46 @@ def test_failed_writer_save_rolls_back_both_indexes_and_rows(tmp_path, archive, 
     assert not build.paper_path.exists()
     assert not build.chunk_path.exists()
     assert build.run()[2:] == (3, 6)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_failed_writer_handles_cannot_duplicate_a_new_hnsw_id(tmp_path, monkeypatch, existing):
+    from litkit.build import ingest_loop
+
+    monkeypatch.setattr("litkit.index.io._SAVE_MIN_SEC", 0)
+    archive = tmp_path / "new.tar"
+    write_tar(archive, {"new.xml": jats(title="New paper")})
+    build = Build(tmp_path / "writer", archive, producer=False)
+    handles = dict(
+        paper_index=faiss.IndexIDMap2(faiss.IndexHNSWFlat(32, 8)),
+        chunk_index=faiss.IndexIDMap2(flat_ip_index(32)),
+    )
+    if existing:
+        first = tmp_path / "first.tar"
+        write_tar(first, {"first.xml": jats(title="First paper")})
+        build.run(tar_paths=[first], **handles)
+    save = ingest_loop.faiss_save_force
+
+    def fail_chunk(index, path):
+        if path.name.startswith("chunks"):
+            raise OSError("disk full")
+        return save(index, path)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(ingest_loop, "faiss_save_force", fail_chunk)
+        fault.setattr(ingest_loop, "faiss_save", fail_chunk)
+        with pytest.raises(OSError, match="disk full"):
+            build.run(**handles)
+    assert build.progress() == 0
+    if existing:
+        with pytest.raises(ValueError, match="Reopen the saved indexes"):
+            build.run(**handles)
+        build.run()
+    else:
+        assert all(index.ntotal == 0 for index in handles.values())
+        build.run(**handles)
+    for path in (build.paper_path, build.chunk_path):
+        assert sorted(faiss.vector_to_array(faiss_load(path).id_map)) == ([1, 2] if existing else [1])
 
 
 def test_rebuild_can_inspect_a_shard_with_a_hot_rollback_journal(tmp_path):

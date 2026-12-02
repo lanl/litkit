@@ -23,6 +23,7 @@ from litkit.segments import (
     ingest_chunk_segments,
 )
 from litkit.segments.ingest import mark_saved_segments
+from litkit.segments.metadata import has_segment_files
 from litkit.progress import eprint
 
 if TYPE_CHECKING:
@@ -127,5 +128,7 @@ def run_consume_only_mode(
             mark_saved_segments(conn, "papers", pending_papers)
             mark_saved_segments(conn, "chunks", pending_chunks)
 
+        if has_segment_files(seg_dir):
+            raise RuntimeError("Segment ingestion stopped before completion. Retry the remaining segments.")
         eprint("[consumer] Consume-only mode completed")
         return True

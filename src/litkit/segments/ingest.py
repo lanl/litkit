@@ -158,8 +158,9 @@ def ingest_paper_segments(
                 os.replace(p, tmp)
             except FileNotFoundError:
                 continue  # Another process claimed it
-            except Exception:
-                continue
+            except OSError as e:
+                _eprint(f"[segments] Could not claim {p.name}: {e}")
+                break
         
         try:
             with np.load(tmp, mmap_mode="r", allow_pickle=True) as z:
@@ -261,6 +262,9 @@ def ingest_paper_segments(
                 except Exception:
                     pass
             _eprint(f"[segments] ERROR ingesting {p.name}: {e.__class__.__name__}: {e}")
+            # A later segment may revise these same IDs. Preserve their order
+            # for retry and let the caller save any successful prefix.
+            break
     
     return paper_index, added_total
 
@@ -362,9 +366,9 @@ def ingest_chunk_segments(
                 os.replace(p, tmp)
             except FileNotFoundError:
                 continue
-            except Exception:
-                # Could not claim; skip
-                continue
+            except OSError as e:
+                _eprint(f"[segments] Could not claim {p.name}: {e}")
+                break
         
         try:
             with np.load(tmp, mmap_mode="r", allow_pickle=True) as z:
@@ -473,5 +477,6 @@ def ingest_chunk_segments(
                 except Exception:
                     pass
             _eprint(f"[segments] ERROR ingesting {p.name}: {e.__class__.__name__}: {e}")
+            break
     
     return chunk_index, added_total

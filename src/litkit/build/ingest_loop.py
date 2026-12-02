@@ -212,8 +212,13 @@ def process_tar_files(
     Returns:
         Tuple of (paper_index, chunk_index, papers_added_total, chunks_added_total)
         Indices may be wrapped in IDMap2 during processing.
+
+    A failed FAISS write can partially mutate a nonempty index. Discard those
+    handles and reopen the saved indexes before retrying. The writer CLI also
+    reconciles and backfills any earlier batches whose saves were throttled.
     """
     cur = conn.cursor()
+    supplied_indexes = (paper_index, chunk_index)
 
     if embed_producer and (paper_seg_writer is None or chunk_seg_writer is None):
         raise ValueError("Producer mode requires paper and chunk segment writers")
@@ -291,9 +296,12 @@ def process_tar_files(
                 f"embed={write_start - embed_start:.1f}s publish={time.monotonic() - write_start:.2f}s"
             )
         elif faiss_writer:
+            touched_indexes = []
 
             def stage_indexes(paper_dir, chunk_dir):
                 nonlocal paper_index, chunk_index, papers_added, chunks_added
+                if pids:
+                    touched_indexes.append((supplied_indexes[0], paper_index, paper_index.ntotal))
                 paper_index, paper_file, papers_added = _stage_index(
                     cur,
                     "papers",
@@ -304,6 +312,8 @@ def process_tar_files(
                     replaced_papers,
                     rebuild=rebuild,
                 )
+                if cids:
+                    touched_indexes.append((supplied_indexes[1], chunk_index, chunk_index.ntotal))
                 chunk_index, chunk_file, chunks_added = _stage_index(
                     cur,
                     "chunks",
@@ -317,7 +327,17 @@ def process_tar_files(
                 return paper_file, chunk_file
 
             with FileLock(db_lock), FileLock(faiss_lock):
-                publication.publish(tar, members, stage_indexes)
+                try:
+                    publication.publish(tar, members, stage_indexes)
+                except BaseException:
+                    # FAISS has no rollback for a partially modified HNSW or
+                    # IVF index. Never accept those handles for another batch.
+                    for supplied, working, count in touched_indexes:
+                        if count == 0:
+                            working.reset()
+                        else:
+                            supplied._litkit_failed_batch = True
+                    raise
         else:
             commit_transaction(conn)
             publication.checkpoint_tar(tar, members)
@@ -337,7 +357,7 @@ def process_tar_files(
         replaced_chunks.clear()
 
     def process_tar(tpath: Path) -> None:
-        keep_first_revision = str(tpath) in rebuild_tars
+        rebuilding_tar = str(tpath) in rebuild_tars
         # Number of *persisted* members previously processed for this tar shard
         start_persisted = int(ckpt_stream.get(str(tpath), 0))
         processed_count = start_persisted  # increments after each successfully handled member
@@ -442,7 +462,7 @@ def process_tar_files(
                 _render()
 
                 # Fast path 1: already processed (vast majority in --update mode)
-                if not rebuild and db_already_processed(cur, str(f), st):
+                if not rebuilding_tar and db_already_processed(cur, str(f), st):
                     processed_count += 1
                     continue
 
@@ -538,7 +558,7 @@ def process_tar_files(
                             ).fetchone()
                             previous_text = prior[0] if prior else None
                         reuse_embedding = (not seen_this_path and previous_text is not None
-                                           and (keep_first_revision or previous_text == ta_ab))
+                                           and (rebuilding_tar or previous_text == ta_ab))
                         cur.execute(
                             "UPDATE papers SET embedding_text=? WHERE id=?",
                             (previous_text if reuse_embedding else ta_ab, pid),
@@ -644,6 +664,12 @@ def process_tar_files(
                 if publication.recover() and faiss_writer:
                     paper_index = faiss_load(paper_index_path)
                     chunk_index = faiss_load(chunk_index_path)
+                elif faiss_writer and any(getattr(index, "_litkit_failed_batch", False)
+                                          for index in supplied_indexes):
+                    raise ValueError(
+                        "A failed batch modified these FAISS handles. "
+                        "Reopen the saved indexes before retrying, or resume with the writer CLI."
+                    )
         ckpt_stream = publication.checkpoint.setdefault("build_stream", {})
         # A rebuild is resumed without the destructive --rebuild flag. Keep
         # its revision policy for its unfinished archives, including later tars.
