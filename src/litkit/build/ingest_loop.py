@@ -237,6 +237,13 @@ def process_tar_files(
     cur = conn.cursor()
     supplied_indexes = (paper_index, chunk_index)
 
+    # A batch that spilled from the page cache to the database file would hold an
+    # EXCLUSIVE lock until its commit, locking searches out through the embedding. Keep
+    # it in memory until the batch commits (#13). A producer's tar can be large, and no
+    # one else reads its shard database.
+    if not embed_producer:
+        conn.execute("PRAGMA cache_spill=OFF")
+
     if embed_producer and (paper_seg_writer is None or chunk_seg_writer is None):
         raise ValueError("Producer mode requires paper and chunk segment writers")
     # Buffers for batch processing
@@ -647,6 +654,10 @@ def process_tar_files(
 
                 except Exception as e:
                     _eprint(f"[ingest] ERROR tar://{tpath}!/{m.name}: {e.__class__.__name__}: {e}")
+                    if not conn.in_transaction:
+                        # SQLite rolled back the whole batch (disk full, I/O error): the
+                        # members before this one are gone but still in the buffers (#13)
+                        raise
                     # Rollback ONLY this member's changes via savepoint
                     conn.execute("ROLLBACK TO SAVEPOINT member_sp")
                     conn.execute("RELEASE SAVEPOINT member_sp")
@@ -762,6 +773,9 @@ def process_tar_files(
                 if not rebuild_tars:
                     del publication.checkpoint["rebuild_tars"]
                 publication.save_checkpoint()
+
+    if not embed_producer:
+        conn.execute("PRAGMA cache_spill=ON")
 
     # Return indices and counts (indices may have been wrapped)
     return paper_index, chunk_index, papers_added_total, chunks_added_total

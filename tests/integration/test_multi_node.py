@@ -137,8 +137,10 @@ def test_multi_node_script_clears_markers_before_starting_producers():
 def test_resume_script_detects_claimed_segments(tmp_path):
     """#2: a claimed segment alone must still cause the script to start the consumer."""
     lines = _script_lines("vector_resume_consumer.sbatch")
-    commands = [next(line for line in lines if line.startswith(prefix))
-                for prefix in ("discovery=", "n_shards=")]
+    commands = [
+        next(line for line in lines if line.startswith(prefix))
+        for prefix in ("discovery=", "n_shards=")
+    ]
     (tmp_path / "chunk_seg_3_0_bbbb.npz.ingesting").touch()
     count = subprocess.run(
         ["bash", "-c", "\n".join([*commands, 'echo "$n_shards"'])],

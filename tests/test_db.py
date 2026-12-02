@@ -203,6 +203,7 @@ def test_merge_and_retrieve_chunk_citation(tmp_path, legacy):
 
 def test_merge_commits_and_detaches_each_shard_before_removal(tmp_path):
     from contextlib import closing
+
     from litkit.db import init_shard_db, merge_shard_databases, shard_db_path
 
     for i in range(12):
@@ -224,6 +225,7 @@ def test_merge_commits_and_detaches_each_shard_before_removal(tmp_path):
 
 def test_merge_failure_preserves_source_shard_and_rolls_back_its_rows(tmp_path):
     from contextlib import closing
+
     from litkit.db import init_shard_db, merge_shard_databases, shard_db_path
 
     path = shard_db_path(tmp_path, 0)
@@ -240,6 +242,7 @@ def test_merge_failure_preserves_source_shard_and_rolls_back_its_rows(tmp_path):
 
 def test_merge_drains_producers_one_at_a_time_and_accepts_unpadded_shards(tmp_path):
     from contextlib import closing, contextmanager
+
     from litkit.concurrent.locking import FileLock
     from litkit.db.sharding import merged_shard_databases, producer_shard_lock
 
@@ -271,7 +274,9 @@ def test_merge_drains_producers_one_at_a_time_and_accepts_unpadded_shards(tmp_pa
 
 def test_merge_rejects_unverified_shard_local_numeric_segment_ids(tmp_path):
     from contextlib import closing
+
     import numpy as np
+
     from litkit.db import merge_shard_databases, shard_db_path
 
     segments = tmp_path / "segments"
@@ -292,6 +297,7 @@ def test_merge_rejects_unverified_shard_local_numeric_segment_ids(tmp_path):
 
 def test_unverified_legacy_shard_keeps_its_source_when_an_identifier_overlaps(tmp_path):
     from contextlib import closing
+
     from litkit.db import init_shard_db, merge_shard_databases, shard_db_path
 
     source = shard_db_path(tmp_path, 0)

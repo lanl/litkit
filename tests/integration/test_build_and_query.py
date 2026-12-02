@@ -574,6 +574,7 @@ def test_rebuild_without_yes_refuses_noninteractively(isolated_env, corpus_dir):
 
 def test_writer_consume_segments_reports_partial_pass_and_retries_in_order(isolated_env, corpus_dir):
     import numpy as np
+
     from litkit.segments import SegmentWriter
     from litkit.segments.ingest import _glob_segment_files
 
@@ -680,6 +681,7 @@ def test_local_shard_transfer_survives_interruption(isolated_env, corpus_dir, mo
 @pytest.mark.parametrize("paper_index", ["flat", "hnsw"])
 def test_detached_checkpoint_and_incremental_alias(isolated_env, tmp_path, monkeypatch, node_local, paper_index):
     import numpy as np
+
     from conftest import FakeEmbedder
     from litkit.db import handoff
 
@@ -747,8 +749,10 @@ def test_detached_checkpoint_and_incremental_alias(isolated_env, tmp_path, monke
 def test_reconcile_and_hashless_segments_preserve_revised_vectors(
     isolated_env, tmp_path, monkeypatch, paper_index, numeric
 ):
-    import numpy as np
     from contextlib import closing
+
+    import numpy as np
+
     from conftest import FakeEmbedder
     from litkit.db import merge_shard_databases
     from litkit.segments import ChunkSegmentWriter, SegmentWriter
@@ -996,6 +1000,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 def test_node_local_transfer_includes_verified_legacy_files_and_claims(isolated_env, tmp_path, monkeypatch):
     from contextlib import closing
+
     from litkit.db import handoff
 
     shared, local = isolated_env, tmp_path / "node"
@@ -1092,8 +1097,10 @@ def test_cluster_bootstrap_preserves_existing_indices(isolated_env, corpus_dir, 
 
 @pytest.mark.parametrize("already_indexed", [None, "papers", "chunks"])
 def test_producer_repairs_sqlite_only_worker_rows(isolated_env, corpus_dir, monkeypatch, already_indexed):
-    import numpy as np
     from contextlib import closing
+
+    import numpy as np
+
     from conftest import FakeEmbedder
 
     ws = isolated_env
@@ -1125,6 +1132,7 @@ def test_producer_repairs_sqlite_only_worker_rows(isolated_env, corpus_dir, monk
 
 def test_rebuild_preserves_only_indexed_copy_of_retained_shard(isolated_env, corpus_dir, monkeypatch):
     from contextlib import closing
+
     from litkit.db import merge_shard_databases
 
     ws = isolated_env
@@ -1262,6 +1270,7 @@ runpy.run_path(runner, run_name="__main__")
 
     if interruption == "before-commit":
         from contextlib import closing
+
         from litkit.db import merge_shard_databases
 
         with closing(_db(ws)) as main:

@@ -119,6 +119,7 @@ def test_safe_remove_ids(unit_vectors, capsys):
 def test_ivfpq_removal_and_replacement_preserve_surviving_search_results(tmp_path, unit_vectors):
     import sqlite3
     from contextlib import closing
+
     from litkit.segments.ingest import ingest_chunk_segments
 
     core = ivfpq_index(DIM, nlist=4, m=4, bits=4)
@@ -144,10 +145,13 @@ def test_ivfpq_removal_and_replacement_preserve_surviving_search_results(tmp_pat
     add_with_ids_dedup(saved, [303], vectors[7:])
     expected = faiss.clone_index(index)
     expected.reset()
-    expected.add_with_ids(vectors[[0, 4, 5, 6, 7]], np.array([101, 505, 606, 707, 303], dtype=np.int64))
+    expected.add_with_ids(
+        vectors[[0, 4, 5, 6, 7]], np.array([101, 505, 606, 707, 303], dtype=np.int64)
+    )
     faiss.write_index(saved, str(path))
-    for actual, reference in zip(faiss.read_index(str(path)).search(vectors, 5),
-                                 expected.search(vectors, 5), strict=True):
+    for actual, reference in zip(
+        faiss.read_index(str(path)).search(vectors, 5), expected.search(vectors, 5), strict=True
+    ):
         np.testing.assert_array_equal(actual, reference)
 
     # An index saved after the historical native removal has already lost
