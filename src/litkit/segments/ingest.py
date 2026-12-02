@@ -29,7 +29,7 @@ from litkit.segments.discovery import iter_segment_files, segment_order
 from litkit.segments.writer import text_digest
 from litkit.index.dedup import add_with_ids_dedup
 from litkit.index.io import faiss_save, faiss_save_force
-from litkit.index.ids import make_id_selector, safe_remove_ids
+from litkit.index.ids import copy_hnsw_without_ids, make_id_selector, safe_remove_ids
 from litkit.index.introspection import faiss_present_ids, kind_and_core
 
 if TYPE_CHECKING:
@@ -89,27 +89,82 @@ def _report_segment_error(errors: list[str] | None, path: Path, error: Exception
 def _revised_inputs(conn, kind):
     """Only revised articles need a content check across producer shards."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='merged_paper_revisions'").fetchone():
-        return {}
-    fields = "p.doc_id, NULL, p.embedding_text" if kind == "papers" else "p.doc_id, c.ord, c.text"
+        return {}, {}
+    fields = "p.id, p.doc_id, NULL, p.embedding_text" if kind == "papers" else "c.id, p.doc_id, c.ord, c.text"
     chunks = "" if kind == "papers" else "JOIN chunks c ON c.paper_id=p.id"
     rows = conn.execute(f"SELECT {fields} FROM merged_paper_revisions r "
                         f"JOIN papers p ON p.id=r.paper_id {chunks}")
-    revised = {}
-    for doc, ordinal, text in rows:
-        revised.setdefault(doc, {})[ordinal] = text_digest(text)
-    return revised
+    documents, numeric = {}, {}
+    for row_id, doc, ordinal, text in rows:
+        digest = text_digest(text)
+        documents.setdefault(doc, {})[ordinal] = digest
+        numeric[row_id] = digest
+    return documents, numeric
 
 
-def _current_segment_rows(segment, revised, documents, ordinals):
-    if not revised or "text_hashes" not in segment.files:
-        return slice(None)
-    return np.array([
-        doc not in revised or revised[doc].get(ordinal) == bytes(digest)
-        for doc, ordinal, digest in zip(documents, ordinals, segment["text_hashes"], strict=True)
-    ], dtype=bool)
+def _read_segment(conn, path, kind, papers, chunks, revisions, numeric_ids):
+    """Resolve IDs and accept vectors whose embedding input matches the current revision."""
+    by_doc, by_id = revisions
+    with np.load(path, mmap_mode="r", allow_pickle=True) as segment:
+        fields = set(segment.files)
+        if "kind" in fields and str(segment["kind"].item()).strip() != kind:
+            raise ValueError(f"wrong segment kind for {kind} ingester")
+        if kind == "papers" and {"doc_ids", "vecs"} <= fields:
+            docs = [str(doc) for doc in segment["doc_ids"]]
+            ids = [papers.get(doc) for doc in docs]
+            expected = [by_doc[doc].get(None, b"") if doc in by_doc else None for doc in docs]
+        elif kind == "chunks" and {"paper_doc_ids", "ords", "vecs"} <= fields:
+            keys = [(str(doc), int(ordinal)) for doc, ordinal in
+                    zip(segment["paper_doc_ids"], segment["ords"], strict=True)]
+            ids = [chunks.get((papers.get(doc), ordinal)) for doc, ordinal in keys]
+            expected = [by_doc[doc].get(ordinal, b"") if doc in by_doc else None for doc, ordinal in keys]
+        elif "ids" in fields and {"vecs", "emb"} & fields:
+            # Numeric legacy segments must still resolve to live main-database rows.
+            if not numeric_ids:
+                numeric_ids.update(row[0] for row in conn.execute(f"SELECT id FROM {kind}"))
+            raw = segment["ids"].astype(np.int64)
+            ids = [i if i in numeric_ids else None for i in raw]
+            expected = [by_id.get(i) for i in raw]
+        else:
+            raise ValueError(f"Segment missing required keys: {segment.files}")
+        vectors = np.ascontiguousarray(segment["vecs" if "vecs" in fields else "emb"], dtype=np.float32)
+        if "text_hashes" in fields:
+            hashes = segment["text_hashes"]
+            if hashes.dtype != np.dtype("V32") or hashes.shape != (len(ids),):
+                raise ValueError("Invalid embedding text hashes in segment")
+        else:
+            hashes = [None] * len(ids)
+        keep, resolved = [], []
+        unresolved = unverified = 0
+        for row_id, current, digest in zip(ids, expected, hashes, strict=True):
+            if current is not None and digest is None:
+                unverified += 1
+            elif current is not None and current != bytes(digest):
+                pass  # Authenticated embedding for an older revision, including a deleted ordinal.
+            elif row_id is None:
+                unresolved += 1
+            else:
+                resolved.append(row_id)
+                keep.append(True)
+                continue
+            keep.append(False)
+        if unresolved or unverified:
+            disposition = "unverified" if unverified else "unresolved"
+            _eprint(f"[segments] {path.name}: {unresolved} unresolved IDs, "
+                    f"{unverified} vectors without evidence for the current text. Preserving the input file.")
+        else:
+            disposition = None
+        return np.asarray(resolved, dtype=np.int64), vectors[np.asarray(keep, dtype=bool)], disposition
 
 
-def _remove_obsolete_chunks(conn, index, path, faiss_lock, db_lock, lock_factory):
+def _finish_segment(path, disposition):
+    if disposition:
+        path.replace(path.with_suffix(f".{disposition}.{time.time_ns()}"))
+    else:
+        path.unlink()
+
+
+def remove_obsolete_chunks(conn, index, path, faiss_lock, db_lock, lock_factory):
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='obsolete_chunk_vectors'").fetchone():
         return
     ids = [row[0] for row in conn.execute("SELECT id FROM obsolete_chunk_vectors")]
@@ -119,21 +174,6 @@ def _remove_obsolete_chunks(conn, index, path, faiss_lock, db_lock, lock_factory
             faiss_save_force(index, path)
         with lock_factory(db_lock) if db_lock else nullcontext(), conn:
             conn.executemany("DELETE FROM obsolete_chunk_vectors WHERE id=?", ((i,) for i in ids))
-
-
-def _hnsw_without_ids(index, replacing):
-    """Rebuild a graph without the old revisions. HNSW cannot remove individual nodes."""
-    replacement = faiss.clone_index(index)
-    replacement.reset()
-    old_ids = faiss.vector_to_array(index.id_map)
-    core = faiss.downcast_index(index.index)
-    for start in range(0, len(old_ids), 4096):
-        batch = old_ids[start:start + 4096]
-        keep = np.array([i not in replacing for i in batch], dtype=bool)
-        if keep.any():
-            vectors = core.reconstruct_n(start, len(batch))
-            replacement.add_with_ids(vectors[keep], batch[keep])
-    return replacement
 
 
 def ingest_paper_segments(
@@ -206,6 +246,7 @@ def ingest_paper_segments(
     if unsaved_ids is None:
         unsaved_ids = []
     revised = _revised_inputs(conn, "papers")
+    numeric_ids = set()
     hnsw_ids = None
     if kind_and_core(paper_index)[0] == "hnsw":
         hnsw_ids = faiss_present_ids(paper_index) or set()
@@ -228,63 +269,10 @@ def ingest_paper_segments(
                 break
         
         try:
-            with np.load(tmp, mmap_mode="r", allow_pickle=True) as z:
-                # Reject wrong-kind files
-                if "kind" in z.files and str(z["kind"].item()).strip() != "papers":
-                    raise ValueError("wrong segment kind for paper ingester")
-                
-                # New format: doc_ids + vecs (content-addressed)
-                if "doc_ids" in z.files and "vecs" in z.files:
-                    doc_ids = z["doc_ids"]  # object array of strings
-                    X = np.ascontiguousarray(z["vecs"].astype(np.float32))
-                    current = _current_segment_rows(z, revised, doc_ids, [None] * len(doc_ids))
-                    doc_ids, X = doc_ids[current], X[current]
-                    
-                    # Resolve doc_id → paper_id using preloaded map (O(1) lookups)
-                    resolved_ids = []
-                    valid_mask = []
-                    for i, doc_id in enumerate(doc_ids):
-                        doc_id_str = str(doc_id)
-                        paper_id = paper_id_map.get(doc_id_str)
-                        if paper_id is not None:
-                            resolved_ids.append(paper_id)
-                            valid_mask.append(True)
-                        else:
-                            valid_mask.append(False)
-                    
-                    # Log resolution failures for debugging canonicalization issues
-                    missing = np.count_nonzero(~np.array(valid_mask, dtype=bool))
-                    if missing:
-                        _eprint(f"[segments] WARNING: skipped {missing}/{len(doc_ids)} paper embeddings in {p.name} "
-                                "(doc_id not found in main DB - check doc_id canonicalization)")
-                    
-                    if len(doc_ids) and not resolved_ids:
-                        # QUARANTINE instead of delete: prevents data loss if DB wasn't merged
-                        quarantine_path = tmp.with_suffix(f".unresolved.{int(time.time())}")
-                        try:
-                            os.replace(tmp, quarantine_path)
-                            _eprint(f"[segments] QUARANTINE: {p.name} → {quarantine_path.name} "
-                                    "(0 IDs resolved - run again after DB merge)")
-                        except Exception:
-                            pass  # Leave .ingesting file for next attempt
-                        continue
-                    
-                    # Filter to only valid entries
-                    valid_mask = np.array(valid_mask, dtype=bool)
-                    ids = np.array(resolved_ids, dtype=np.int64)
-                    X = X[valid_mask]
-                
-                # Legacy format: ids + vecs (shard-local IDs, deprecated)
-                elif "ids" in z.files and ("vecs" in z.files or "emb" in z.files):
-                    ids = np.ascontiguousarray(z["ids"].astype(np.int64))
-                    X = np.ascontiguousarray(
-                        (z["vecs"] if "vecs" in z.files else z["emb"]).astype(np.float32)
-                    )
-                else:
-                    raise ValueError(f"Segment missing doc_ids/vecs or ids/vecs in {p.name}")
-            
+            ids, X, disposition = _read_segment(conn, tmp, "papers", paper_id_map, None, revised, numeric_ids)
+
             if ids.size == 0:
-                os.remove(tmp)
+                _finish_segment(tmp, disposition)
                 continue
             
             # Ensure IDMap2 wrapper for external ID tracking
@@ -299,7 +287,8 @@ def ingest_paper_segments(
                 if hnsw_ids is not None:
                     replacing = hnsw_ids.intersection(ids)
                     if replacing:
-                        target = _hnsw_without_ids(paper_index, replacing)
+                        target = faiss.clone_index(paper_index)
+                        copy_hnsw_without_ids(paper_index, target, replacing)
                 # add_with_ids_dedup handles removal internally - no explicit safe_remove_ids needed
                 added, ids_added = add_with_ids_dedup(target, ids, X)
                 if added:
@@ -318,7 +307,7 @@ def ingest_paper_segments(
 
             added_total += int(added or 0)
             batch_counter += 1
-            os.remove(tmp)
+            _finish_segment(tmp, disposition)
             
             # Periodic save
             if (batch_counter % max(1, int(save_every))) == 0:
@@ -401,7 +390,7 @@ def ingest_chunk_segments(
     if not outdir.exists():
         return chunk_index, 0
 
-    _remove_obsolete_chunks(conn, chunk_index, chunk_index_path, faiss_lock_path, db_lock_path, FileLock)
+    remove_obsolete_chunks(conn, chunk_index, chunk_index_path, faiss_lock_path, db_lock_path, FileLock)
     
     # Ensure external ID mapping is present for robust remove and add
     if not isinstance(chunk_index, faiss.IndexIDMap2):
@@ -431,6 +420,7 @@ def ingest_chunk_segments(
     if unsaved_ids is None:
         unsaved_ids = []
     revised = _revised_inputs(conn, "chunks")
+    numeric_ids = set()
     cur = conn.cursor()
     added_total = 0
     batch_counter = 0
@@ -451,75 +441,10 @@ def ingest_chunk_segments(
                 break
         
         try:
-            with np.load(tmp, mmap_mode="r", allow_pickle=True) as z:
-                # Reject wrong-kind files (old .seg has 'kind')
-                if "kind" in z.files and str(z["kind"].item()).strip() != "chunks":
-                    raise ValueError("wrong segment kind for chunk ingester")
-                
-                # New format: paper_doc_ids + ords + vecs (content-addressed)
-                if "paper_doc_ids" in z.files and "ords" in z.files and "vecs" in z.files:
-                    paper_doc_ids = z["paper_doc_ids"]  # object array of strings
-                    ords = z["ords"]  # int32 array
-                    X = np.ascontiguousarray(z["vecs"].astype(np.float32))
-                    current = _current_segment_rows(z, revised, paper_doc_ids, ords)
-                    paper_doc_ids, ords, X = paper_doc_ids[current], ords[current], X[current]
-                    
-                    # Resolve (paper_doc_id, ord) → chunk_id using preloaded maps (O(1) lookups)
-                    resolved_ids = []
-                    valid_mask = []
-                    for i, (doc_id, ord_val) in enumerate(zip(paper_doc_ids, ords)):
-                        doc_id_str = str(doc_id)
-                        ord_int = int(ord_val)
-                        
-                        # Get paper_id from preloaded map
-                        paper_id = paper_id_map.get(doc_id_str)
-                        
-                        if paper_id is not None:
-                            # Get chunk_id from preloaded map
-                            chunk_id = chunk_id_map.get((paper_id, ord_int))
-                            
-                            if chunk_id is not None:
-                                resolved_ids.append(chunk_id)
-                                valid_mask.append(True)
-                            else:
-                                valid_mask.append(False)
-                        else:
-                            valid_mask.append(False)
-                    
-                    # Log resolution failures for debugging canonicalization issues
-                    missing = np.count_nonzero(~np.array(valid_mask, dtype=bool))
-                    if missing:
-                        _eprint(f"[segments] WARNING: skipped {missing}/{len(paper_doc_ids)} chunk embeddings in {p.name} "
-                                "(doc_id/ord not found in main DB - check doc_id canonicalization)")
-                    
-                    if len(paper_doc_ids) and not resolved_ids:
-                        # QUARANTINE instead of delete: prevents data loss if DB wasn't merged
-                        quarantine_path = tmp.with_suffix(f".unresolved.{int(time.time())}")
-                        try:
-                            os.replace(tmp, quarantine_path)
-                            _eprint(f"[segments] QUARANTINE: {p.name} → {quarantine_path.name} "
-                                    "(0 IDs resolved - run again after DB merge)")
-                        except Exception:
-                            pass  # Leave .ingesting file for next attempt
-                        continue
-                    
-                    # Filter to only valid entries
-                    valid_mask = np.array(valid_mask, dtype=bool)
-                    ids = np.array(resolved_ids, dtype=np.int64)
-                    X = X[valid_mask]
-                
-                # Legacy format: ids + vecs (shard-local IDs, deprecated)
-                elif "ids" in z.files and "vecs" in z.files:
-                    ids = np.ascontiguousarray(z["ids"].astype(np.int64))
-                    X = np.ascontiguousarray(z["vecs"].astype(np.float32))
-                elif "ids" in z.files and "emb" in z.files:
-                    ids = np.ascontiguousarray(z["ids"].astype(np.int64))
-                    X = np.ascontiguousarray(z["emb"].astype(np.float32))
-                else:
-                    raise ValueError(f"Segment missing required keys: {z.files}")
-            
+            ids, X, disposition = _read_segment(conn, tmp, "chunks", paper_id_map, chunk_id_map, revised, numeric_ids)
+
             if ids.size == 0:
-                os.remove(tmp)
+                _finish_segment(tmp, disposition)
                 continue
             
             prior_ntotal = int(getattr(chunk_index, "ntotal", 0) or 0)
@@ -540,7 +465,7 @@ def ingest_chunk_segments(
 
             added_total += int(added)
             batch_counter += 1
-            os.remove(tmp)
+            _finish_segment(tmp, disposition)
             
             # Periodic save
             if (batch_counter % max(1, int(save_every))) == 0:

@@ -599,9 +599,11 @@ def process_tar_files(
                             "UPDATE papers SET embedding_text=? WHERE id=?",
                             (previous_text if reuse_embedding else ta_ab, pid),
                         )
-                    if not reuse_embedding:
+                    # Another shard may have installed a different version
+                    # since this retained shard last embedded the paper.
+                    if not reuse_embedding or shard_revision:
                         paper_ids_buf.append(pid)
-                        paper_texts_buf.append(ta_ab)
+                        paper_texts_buf.append(previous_text if reuse_embedding else ta_ab)
                         paper_doc_ids_buf.append(canon_doc_id)
                     if shard_revision:
                         cur.execute(

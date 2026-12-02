@@ -178,6 +178,88 @@ class InjectedFailure(Exception):
     pass
 
 
+def test_retained_shard_restores_its_earlier_text_after_another_shards_revision(tmp_path):
+    from litkit.index import faiss_save_force
+    from litkit.segments.ingest import mark_saved_segments
+
+    embedder = FakeEmbedder()
+    a = Build(tmp_path, tmp_path / "a.tar", shard_id=0)
+    b = Build(tmp_path, tmp_path / "b.tar", shard_id=1)
+    with closing(init_db(tmp_path / "litkit.sqlite3")) as db:
+        for number, (build, title) in enumerate(((a, "Alpha"), (b, "Bravo"), (a, "Alpha"))):
+            tar = tmp_path / f"{number}.tar"
+            members = {"first.xml": jats(pmcid="PMC42", title="Earlier paper")} if number == 0 else {}
+            members["alias.xml"] = jats(pmcid="PMC42", title=title)
+            write_tar(tar, members)
+            build.run(tar_paths=[tar])
+            merge_shard_databases(db, delete_after_merge=False, segment_dir=a.segments)
+            for table, ingest, path in (("papers", ingest_paper_segments, a.paper_path),
+                                        ("chunks", ingest_chunk_segments, a.chunk_path)):
+                index = faiss_load(path) if path.exists() else faiss.IndexIDMap2(flat_ip_index(32))
+                pending = []
+                index, _ = ingest(db, index, a.segments, a.index_lock, path, a.db_lock,
+                                  FileLock=a.lock, unsaved_ids=pending)
+                with a.lock(a.index_lock):
+                    faiss_save_force(index, path)
+                mark_saved_segments(db, table, pending)
+                row = db.execute(f"SELECT id, in_index FROM {table}").fetchone()
+                assert row[1] == 1 and index.ntotal == 1
+                np.testing.assert_allclose(faiss_load(path).reconstruct(row[0]), embedder.encode([title])[0], atol=3e-4)
+
+
+def test_throttled_backfill_embeds_each_row_once_and_recovers_unsaved_batches(tmp_path, monkeypatch):
+    from litkit.build import backfill
+    from litkit.index import hnsw_index
+
+    build = Build(tmp_path, tmp_path / "unused.tar", producer=False)
+    paper = faiss.IndexIDMap2(hnsw_index(32))
+    chunk = faiss.IndexIDMap2(flat_ip_index(32))
+    with closing(init_db(build.db)) as db:
+        for i in range(1, 5):
+            db.execute("INSERT INTO papers(id, doc_id, title, embedding_text, in_index) VALUES (?,?,?,?,?)",
+                       (i, str(i), f"paper {i}", f"paper {i}", int(i == 1)))
+            db.execute("INSERT INTO chunks(id, paper_id, ord, text, in_index) VALUES (?,?,?,?,?)",
+                       (i, i, -1, f"chunk {i}", int(i == 1)))
+        db.commit()
+        for index, path, text in ((paper, build.paper_path, "paper"), (chunk, build.chunk_path, "chunk")):
+            index.add_with_ids(FakeEmbedder().encode([f"{text} 1", "obsolete"]), np.array([1, 2], dtype=np.int64))
+            faiss.write_index(index, str(path))
+        seen = []
+        class TrackingEmbedder(FakeEmbedder):
+            def encode(self, texts, **kwargs):
+                assert not set(texts).intersection(seen), "backfill repeated an unsaved batch"
+                seen.extend(texts)
+                return super().encode(texts, **kwargs)
+
+        embedder = TrackingEmbedder()
+        run = partial(backfill.backfill_unindexed_vectors, db, embedder, embedder,
+                      paper_index_path=build.paper_path, chunk_index_path=build.chunk_path,
+                      faiss_lock_path=build.index_lock, db_lock_path=build.db_lock, FileLock=build.lock, batch=1)
+        monkeypatch.setattr(backfill, "faiss_save", lambda *args: False)
+        force = backfill.faiss_save_force
+        def fail_chunk(index, path):
+            if path == build.chunk_path:
+                raise InjectedFailure
+            return force(index, path)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(backfill, "faiss_save_force", fail_chunk)
+            with pytest.raises(InjectedFailure):
+                run(paper, chunk)
+        assert seen == ["paper 2", "paper 3", "paper 4", "chunk 2", "chunk 3", "chunk 4"]
+        assert db.execute("SELECT SUM(in_index) FROM chunks").fetchone() == (1,)
+        seen.clear()
+        run(faiss_load(build.paper_path), faiss_load(build.chunk_path))
+        assert seen == ["chunk 2", "chunk 3", "chunk 4"]
+        for table, path in (("papers", build.paper_path), ("chunks", build.chunk_path)):
+            index = faiss_load(path)
+            assert sorted(faiss.vector_to_array(index.id_map)) == [1, 2, 3, 4]
+            assert db.execute(f"SELECT SUM(in_index) FROM {table}").fetchone() == (4,)
+            for i in range(1, 5):
+                np.testing.assert_allclose(index.reconstruct(i), FakeEmbedder().encode([f"{table[:-1]} {i}"])[0],
+                                           atol=1e-7)
+
+
 @pytest.mark.parametrize("retain, first_shard", [(True, 0), (True, 1), (False, 1)])
 def test_shard_remerge_and_late_segments_keep_current_revision(tmp_path, retain, first_shard):
     from litkit.build.consume import run_consume_only_mode

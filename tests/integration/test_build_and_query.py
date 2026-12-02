@@ -739,6 +739,71 @@ def test_detached_checkpoint_and_incremental_alias(isolated_env, tmp_path, monke
         assert not list((shared / "emb_segments").glob("*.unresolved.*"))
 
 
+@pytest.mark.parametrize("paper_index,numeric", [("flat", False), ("hnsw", True)])
+def test_reconcile_and_hashless_segments_preserve_revised_vectors(
+    isolated_env, tmp_path, monkeypatch, paper_index, numeric
+):
+    import numpy as np
+    from contextlib import closing
+    from conftest import FakeEmbedder
+    from litkit.db import merge_shard_databases
+    from litkit.segments import ChunkSegmentWriter, SegmentWriter
+
+    ws = isolated_env
+    tars = tmp_path / "tars"
+    tars.mkdir()
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(ws, "--init-indices-only", "--faiss-writer", *_index_args(paper_index)))
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(tars)]
+    consume = ["--consume-only", "--faiss-writer"]
+    write_tar(tars / "a.tar", {
+        "a.xml": jats(pmcid="PMC1", title="Original", paragraphs=["Removed passage."]),
+        "b.xml": jats(pmcid="PMC2", title="Control"),
+    })
+    _ok(litkit(ws, *produce))
+    _ok(litkit(ws, *consume))
+    with closing(_db(ws)) as db:
+        removed = db.execute("SELECT id FROM chunks WHERE ord=0").fetchone()[0]
+    write_tar(tars / "b.tar", {"alias.xml": jats(pmcid="PMC1", title="Revision")})
+    _ok(litkit(ws, *produce))
+    segments = ws / "emb_segments"
+    with closing(_db(ws)) as db:
+        merge_shard_databases(db, segment_dir=segments)
+        assert db.execute("SELECT in_index FROM papers WHERE pmcid='PMC1'").fetchone() == (0,)
+
+    embedder = FakeEmbedder(768)
+    for step in ("reconcile", "consume", "legacy"):
+        if step == "reconcile":
+            _ok(litkit(ws, "--reconcile-only"))
+        else:
+            _ok(litkit(ws, *consume))
+        with closing(_db(ws)) as db:
+            papers = db.execute("SELECT id, doc_id, title, in_index FROM papers ORDER BY pmcid").fetchall()
+            chunks = db.execute("SELECT c.id, p.doc_id, c.text, c.in_index FROM chunks c JOIN papers p "
+                                "ON c.paper_id=p.id ORDER BY p.pmcid").fetchall()
+        for table, rows in (("papers", papers), ("chunks", chunks)):
+            assert [(text, indexed) for _, _, text, indexed in rows] == [("Revision", 1), ("Control", 1)]
+            index = faiss_load(ws / "indices" / f"{table}.faiss")
+            assert sorted(faiss.vector_to_array(index.id_map)) == sorted(i for i, _, _, _ in rows)
+            for i, _, text, _ in rows:
+                np.testing.assert_allclose(index.reconstruct(i), embedder.encode([text])[0], atol=3e-4)
+        if step == "consume":
+            docs = [doc for _, doc, _, _ in papers]
+            vectors = embedder.encode(["Original", "Control"])
+            if numeric:
+                np.savez(segments / "papers_old.npz", ids=[r[0] for r in papers], vecs=vectors)
+                np.savez(segments / "chunks_old.npz", ids=[r[0] for r in chunks] + [removed],
+                         emb=np.vstack([vectors, vectors[0]]))
+            else:
+                pw = SegmentWriter(segments)
+                pw.write(doc_ids=docs, vecs=vectors)
+                pw.finalize()
+                cw = ChunkSegmentWriter(segments)
+                cw.write(paper_doc_ids=docs, ords=[-1, -1], vecs=vectors)
+                cw.finalize()
+    assert len(list(segments.glob("*.unverified.*"))) == 2
+
+
 @pytest.mark.parametrize("newer_local", [True, False])
 def test_retained_local_shard_cannot_replace_newer_progress(isolated_env, tmp_path, monkeypatch, newer_local):
     from litkit.db import handoff

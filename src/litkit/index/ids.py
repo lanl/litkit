@@ -106,6 +106,19 @@ def _remove_mapped_ivf_ids(index, core, selector):
     return count
 
 
+def copy_hnsw_without_ids(source, target, replacing):
+    """Rebuild a graph in the separate target index, omitting replaced nodes."""
+    target.reset()
+    old_ids = faiss.vector_to_array(source.id_map)
+    core = faiss.downcast_index(source.index)
+    for start in range(0, len(old_ids), 4096):
+        batch = old_ids[start:start + 4096]
+        keep = np.array([i not in replacing for i in batch], dtype=bool)
+        if keep.any():
+            vectors = core.reconstruct_n(start, len(batch))
+            target.add_with_ids(vectors[keep], batch[keep])
+
+
 def safe_remove_ids(index: faiss.Index, sel: Any) -> int:
     """Best-effort removal of IDs from a FAISS index.
     

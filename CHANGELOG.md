@@ -7,6 +7,7 @@ internal versions are summarized under 0.3.33.
 ## [Unreleased]
 
 ### Fixed
+- Backfill embeds each missing paper and passage once per pass when index saves are throttled. Reconciliation checks revised vectors before marking them indexed. (#6)
 - Removing or replacing chunks in an IVF-PQ index preserves search IDs and scores for the remaining passages.
 - Resubmitting a cluster build preserves populated FAISS indexes. A writer rebuild also retires detached shard checkpoints so producers can add new archives afterward.
 - Shard merges commit and detach each database before deleting it. Builds with more than ten producer shards can now merge every shard. Node-local transfers publish the checkpoint, database, segments and completion marker from a recoverable copy on shared storage. (#1)
