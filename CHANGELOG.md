@@ -19,6 +19,7 @@ internal versions are summarized under 0.3.33.
 - The consumer and `--rebuild` ignore unfinished `*_pending.npz` segments. (#4)
 - A successful `--consume-only` run removes the producers' `producer_N.done` markers, and `vector_build_multi.sbatch` and each producer remove old ones when they start, so the next multi-node job waits for its producers and `--rebuild` is no longer blocked. (#5)
 - The batch scripts and the cluster guide remove the writer guard litkit creates, `workspace/sqlite/faiss_writer.guard`, instead of `workspace/.writer_guard`. (#15)
+- Builds commit articles in batches instead of one at a time, so a failed embedding, FAISS, or segment flush rolls back the batch's rows and a restart without `--rebuild` processes those articles again instead of skipping them with no vectors. Producers commit each tar's rows only at the tar boundary, together with its segments. (#13)
 
 ## [0.3.36] - 2026-11-30
 

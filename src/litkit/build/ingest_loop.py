@@ -348,6 +348,11 @@ def process_tar_files(
                 len(chunk_ords_buf),
             )
             
+            # Every member since the last commit shares one transaction (#13). A
+            # SAVEPOINT that opened the transaction would commit this member alone at
+            # its RELEASE, and no commit or rollback below could include or undo it.
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
             conn.execute("SAVEPOINT member_sp")
             try:
                 # ---------- BEGIN INGEST BODY ----------
@@ -459,6 +464,10 @@ def process_tar_files(
                     conn.execute("RELEASE SAVEPOINT member_sp")
                 except Exception:
                     pass
+                if not conn.in_transaction:
+                    # SQLite rolled back the whole transaction (disk full, I/O error):
+                    # the members before this one are gone but still in the buffers
+                    raise
                 
                 # Truncate in-memory buffers back to pre-member state
                 (p_len, pt_len, pd_len, c_len, ct_len, cp_len, co_len) = buf_snapshot
@@ -512,10 +521,10 @@ def process_tar_files(
                             progress_done_summary=False,
                         )
                         paper_seg_writer.write(doc_ids=u_doc_ids, vecs=Xp)
-                        conn.commit()
                         papers_added_total += len(u_ids)
-                        # No checkpoint until the tar-boundary finalize(): this segment
-                        # is pending, and cleanup_pending() deletes it if that fails (#3)
+                        # No commit or checkpoint until the tar-boundary finalize(): this
+                        # segment is pending, and cleanup_pending() deletes it if that
+                        # fails, so its rows must roll back with it (#3, #13)
                     except Exception as e:
                         conn.rollback()
                         _eprint(f"[flush] FATAL: paper segment flush failed: {e.__class__.__name__}: {e}")
@@ -546,6 +555,9 @@ def process_tar_files(
                                     db_mark_in_index(cur, "papers", [int(i) for i in ids_added])
                                     db_flush_pending_marks(cur)
                                     conn.commit()
+                        # Also when the save was throttled: the next save writes these
+                        # vectors, so a rollback must not remove their rows (#13)
+                        conn.commit()
                         papers_added_total += int(added)
                     except Exception as e:
                         conn.rollback()
@@ -586,13 +598,10 @@ def process_tar_files(
                         )
                         t_seg = time.time() - t_seg_start
                         
-                        t_db_start = time.time()
-                        conn.commit()
-                        t_db = time.time() - t_db_start
-                        
                         chunks_added_total += len(u_ids)
-                        # No checkpoint until the tar-boundary finalize(): this segment
-                        # is pending, and cleanup_pending() deletes it if that fails (#3)
+                        # No commit or checkpoint until the tar-boundary finalize(): this
+                        # segment is pending, and cleanup_pending() deletes it if that
+                        # fails, so its rows must roll back with it (#3, #13)
                         
                         # --- CYCLE TIMING: emit summary ---
                         total_docs_for_avg += cycle_docs
@@ -604,7 +613,7 @@ def process_tar_files(
                         _eprint(
                             f"[cycle] docs={cycle_docs} chunks={len(u_ids)} | "
                             f"scan={t_scan:.1f}s embed={t_embed:.1f}s "
-                            f"seg={t_seg:.2f}s db={t_db:.2f}s | "
+                            f"seg={t_seg:.2f}s | "
                             f"chunks/doc={avg_cpd:.1f}"
                         )
                         # Reset cycle tracking
@@ -641,6 +650,9 @@ def process_tar_files(
                                     db_mark_in_index(cur, "chunks", [int(i) for i in ids_added])
                                     db_flush_pending_marks(cur)
                                     conn.commit()
+                        # Also when the save was throttled: the next save writes these
+                        # vectors, so a rollback must not remove their rows (#13)
+                        conn.commit()
                         chunks_added_total += int(added)
                     except Exception as e:
                         conn.rollback()
@@ -717,7 +729,7 @@ def process_tar_files(
                     chunk_paper_doc_ids_buf.clear()
                     chunk_ords_buf.clear()
                 
-                # Phase 2: Commit DB (rows now durable)
+                # Phase 2: Commit DB: this tar's rows, all in one transaction (#13)
                 conn.commit()
                 
                 # Phase 3: Finalize segments (atomic rename .pending → .npz)
