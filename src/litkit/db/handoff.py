@@ -11,6 +11,28 @@ import sqlite3
 import sys
 from contextlib import closing
 from pathlib import Path
+from uuid import UUID
+
+
+def output_markers(checkpoint, paper_dir, chunk_dir):
+    """Return the two directory identities carried with a producer's checkpoint."""
+    token = checkpoint.get("segment_output")
+    if token is None:
+        return ()
+    if UUID(hex=token).hex != token:
+        raise ValueError("Invalid segment output identity in checkpoint")
+    return (paper_dir / f".litkit-output-{token}-papers", chunk_dir / f".litkit-output-{token}-chunks")
+
+
+def verify_output_markers(checkpoint, paper_dir, chunk_dir):
+    markers = output_markers(checkpoint, paper_dir, chunk_dir)
+    for marker in markers:
+        if not marker.is_file():
+            raise RuntimeError(
+                f"The checkpoint does not belong to the segment directory {marker.parent}. "
+                "Use the original paper and chunk output directories or their complete copies."
+            )
+    return markers
 
 
 def _staging(sqlite_dir, shard_id):
@@ -110,6 +132,11 @@ def prepare_local_shard(local, workspace, shard_id):
         _backup(source, target.with_suffix(".seed"))
     if checkpoint.is_file():
         dest = target.parent / checkpoint.name
+        shared_segments = workspace / "emb_segments"
+        local_segments = local / "emb_segments"
+        for marker in verify_output_markers(progress, shared_segments, shared_segments):
+            _copy_file(marker, local_segments / marker.name)
+        _sync_dir(local_segments)
         _copy_file(checkpoint, dest.with_suffix(".seed"))
         dest.with_suffix(".seed").replace(dest)
     _remember_version(base, _shared_version(sqlite_dir, shard_id))
@@ -203,7 +230,8 @@ def copy_handoff(source, workspace, shard_id):
         if path.is_file():
             _copy_file(path, db_stage / path.name)
     meta = segment_dir / "build_meta.json"
-    for path in [*segments, done]:
+    markers = verify_output_markers(json.loads(checkpoint_bytes), segment_dir, segment_dir) if checkpoint_bytes else ()
+    for path in [*segments, *markers, done]:
         _copy_file(path, seg_stage / path.name)
     if meta.is_file():
         _copy_file(meta, seg_stage / meta.name)

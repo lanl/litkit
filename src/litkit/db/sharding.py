@@ -11,7 +11,7 @@ from pathlib import Path
 
 from litkit.concurrent.locking import FileLock
 from litkit.db.connection import commit_transaction, rollback_transaction
-from litkit.db.handoff import finish_handoff, staged_shards
+from litkit.db.handoff import finish_handoff, staged_shards, verify_output_markers
 from litkit.db.publication import unpublished_shards
 from litkit.db.schema import citation_columns, ensure_paper_embedding_column, paper_embedding_column
 
@@ -155,6 +155,7 @@ def merge_drained_shards(main_conn, sqlite_dir, delete_after_merge, segment_dir)
     ):
         segment_dir = default_segments
     if segment_dir is not None:
+        from litkit.segments.checkpoint import load_checkpoint
         from litkit.segments.metadata import verify_legacy_shard
 
         for shard in shards:
@@ -162,6 +163,8 @@ def merge_drained_shards(main_conn, sqlite_dir, delete_after_merge, segment_dir)
             if not suffix.isdecimal():
                 continue
             shard_id = int(suffix)
+            checkpoint = load_checkpoint(sqlite_dir / "build_checkpoint.json", shard_id)
+            verify_output_markers(checkpoint, segment_dir, segment_dir)
             uri = shard.resolve().as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True)) as source:
                 verify_legacy_shard(source, shard_id, segment_dir, segment_dir, merged_db=main_conn)

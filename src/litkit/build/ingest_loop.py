@@ -676,6 +676,7 @@ def process_tar_files(
             chunk_seg_writer.outdir if embed_producer else chunk_index_path.parent,
         )
         if embed_producer:
+            publication.bind_producer_outputs()
             main_path = Path(os.environ.get("LITKIT_MERGED_DB", sqlite_dir / "litkit.sqlite3"))
             main_db = None
             shard_path = conn.execute("PRAGMA database_list").fetchone()[2]

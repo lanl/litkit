@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import shutil
 import sqlite3
 from collections.abc import Callable
@@ -11,6 +10,7 @@ from uuid import UUID, uuid4
 
 from litkit.build.helpers import maybe_fsync_dir
 from litkit.db.connection import batch_transaction, commit_transaction, rollback_transaction
+from litkit.db.handoff import output_markers, verify_output_markers
 from litkit.db.publication import PublicationRecord, read_publication
 from litkit.segments.checkpoint import load_checkpoint, save_checkpoint
 from litkit.segments.discovery import segment_order
@@ -23,6 +23,11 @@ def reset_publication(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE ingest_publication SET tar=NULL WHERE singleton=1")
 
 
+def _same_path(first, second):
+    first, second = Path(first), Path(second)
+    return first.resolve() == second.resolve() or (first.exists() and second.exists() and first.samefile(second))
+
+
 class BatchPublication:
     """One reserved directory per active batch. Only its owning database cleans it."""
 
@@ -31,15 +36,22 @@ class BatchPublication:
         self.ckpt_path = ckpt_path
         self.ckpt_lock = ckpt_lock
         self.shard_id = shard_id
-        paper_root, chunk_root = Path(paper_dir).resolve(), Path(chunk_dir).resolve()
-        if (paper_root != chunk_root and paper_root.exists() and chunk_root.exists()
-                and paper_root.samefile(chunk_root)):
-            chunk_root = paper_root
-        self.outputs = paper_root, chunk_root
+        self.outputs = (Path(paper_dir).resolve(), Path(chunk_dir).resolve())
         self.checkpoint = load_checkpoint(ckpt_path, shard_id=shard_id)
         self.token: str | None = None
+        self.producer = False
+
+    def bind_producer_outputs(self):
+        self.producer = True
+        verify_output_markers(self.checkpoint, *self.outputs)
 
     def checkpoint_tar(self, tar: str, members: int) -> None:
+        if self.producer and "segment_output" not in self.checkpoint:
+            self.checkpoint["segment_output"] = uuid4().hex
+            for marker in output_markers(self.checkpoint, *self.outputs):
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.touch()
+                maybe_fsync_dir(marker)
         self.checkpoint.setdefault("build_stream", {})[tar] = members
         if self.shard_id is not None and self.token is not None:
             self.checkpoint["producer_revision"] = self.token
@@ -52,25 +64,34 @@ class BatchPublication:
     def _database(self) -> str:
         return self.conn.execute("PRAGMA database_list").fetchone()[2]
 
-    def _shares_source_staging(self, record: PublicationRecord) -> bool:
-        """A backup may publish its own copy of staging, or resume the original DB in place."""
-        current = self._database()
-        if current == record.source_db or (
-            Path(record.source_db).exists() and os.path.samefile(current, record.source_db)
-        ):
-            return False
-        for root, source in zip(self.outputs, (record.paper_root, record.chunk_root), strict=True):
-            if root.resolve() == Path(source) or (
-                root.exists() and Path(source).exists() and root.samefile(source)
-            ):
-                return True
-        return False
-
-    def _directories(self, token: str) -> tuple[Path, Path]:
+    def _directories(self, token: str, roots=None) -> tuple[Path, Path]:
         if UUID(hex=token).hex != token:
             raise ValueError("Invalid batch directory in SQLite")
-        name = ".litkit-batch-" + token
-        return self.outputs[0] / name, self.outputs[1] / name
+        paper, chunk = self.outputs if roots is None else roots
+        return paper / f".litkit-batch-{token}-papers", chunk / f".litkit-batch-{token}-chunks"
+
+    def _recovery_directories(self, record, *, committed):
+        """Identify the private directories this connection can publish or remove."""
+        roots = (Path(record.paper_root), Path(record.chunk_root))
+        original = self._directories(record.token, roots)
+        if _same_path(self._database(), record.source_db):
+            if committed and not all(_same_path(a, b) for a, b in zip(self.outputs, roots, strict=True)):
+                raise RuntimeError("Resume this committed batch with its original paper and chunk output directories.")
+            return original
+
+        independent = []
+        for root, stage in zip(self.outputs, self._directories(record.token), strict=True):
+            shared = any(_same_path(root, other) for other in roots) or any(
+                _same_path(stage, other) for other in original
+            )
+            if not shared:
+                independent.append(stage)
+            elif committed:
+                raise RuntimeError(
+                    "This database copy shares staging with its original database. "
+                    "Resume the original workspace, or use a matching copy of its segment directory."
+                )
+        return independent
 
     def reserve(self) -> None:
         """Record exactly which files recovery may reclaim before starting the article transaction."""
@@ -117,10 +138,9 @@ class BatchPublication:
             raise RuntimeError("Cannot discard a committed batch awaiting publication")
         # A database backup taken during ingest can contain the reservation. Its
         # files may still belong to the live database in a shared --embed-outdir.
-        if not self._shares_source_staging(record):
-            for directory in set(self._directories(record.token)):
-                if directory.exists():
-                    shutil.rmtree(directory)
+        for directory in self._recovery_directories(record, committed=False):
+            if directory.exists():
+                shutil.rmtree(directory)
         if "batch_reservation" in self.checkpoint:
             del self.checkpoint["batch_reservation"]
             self.save_checkpoint()
@@ -140,7 +160,7 @@ class BatchPublication:
             raise RuntimeError("Missing batch reservation")
         directories = self._directories(self.token)
         try:
-            for directory in set(directories):
+            for directory in directories:
                 directory.mkdir(parents=True)
                 maybe_fsync_dir(directory)
             paper, chunk = write(*directories)
@@ -163,11 +183,12 @@ class BatchPublication:
         self._finish(directories, *record)
 
     def _finish(self, directories, tar, members, paper, chunk):
-        for directory, name in zip(directories, (paper, chunk), strict=True):
+        for directory in directories:
             if not directory.is_dir():
                 raise FileNotFoundError(
                     f"Cannot resume batch: missing staging directory {directory}"
                 )
+        for directory, name in zip(directories, (paper, chunk), strict=True):
             if name is None:
                 continue
             if name != Path(name).name or name in (".", ".."):
@@ -190,7 +211,7 @@ class BatchPublication:
         # retried without re-publishing or requiring both directories to exist.
         with batch_transaction(self.conn):
             self.conn.execute("UPDATE ingest_publication SET tar=NULL WHERE singleton=1")
-        for directory in set(directories):
+        for directory in directories:
             directory.rmdir()
         self._retire()
 
@@ -204,13 +225,17 @@ class BatchPublication:
         if record.tar is None:
             self.discard_uncommitted()
             return False
-        if self._shares_source_staging(record):
-            raise RuntimeError(
-                "This database copy shares staging with its original database. "
-                "Resume the original workspace, or use a matching copy of its segment directory."
-            )
+        directories = self._recovery_directories(record, committed=True)
+        if not _same_path(self._database(), record.source_db):
+            # An independent copy can be incomplete even when it contains
+            # both private directories. Verify the files before publishing any.
+            for directory, name in zip(directories, (record.paper, record.chunk), strict=True):
+                if name is None:
+                    continue
+                staged = directory / name
+                target = directory.parent / (finalized_name(staged) if name.endswith("_pending.npz") else name)
+                if not any(path.is_file() for path in (staged, target, target.with_name(target.name + ".ingesting"))):
+                    raise FileNotFoundError(f"Cannot verify {name} in the copied staging directory {directory}.")
         self.token = record.token
-        self._finish(
-            self._directories(record.token), record.tar, record.members, record.paper, record.chunk
-        )
+        self._finish(directories, record.tar, record.members, record.paper, record.chunk)
         return True

@@ -665,9 +665,9 @@ os._exit(86)
         assert conn.execute("SELECT COUNT(*) FROM papers").fetchone() == (0,)
 
 
-@pytest.mark.parametrize("share_segments", [True, False])
+@pytest.mark.parametrize("staging", ["shared", "complete", "incomplete"])
 def test_committed_database_copy_requires_independent_staging(
-    tmp_path, archive, monkeypatch, share_segments
+    tmp_path, archive, monkeypatch, staging
 ):
     first = Build(tmp_path / "original", archive)
     copy = Build(tmp_path / "copy", archive)
@@ -682,16 +682,95 @@ def test_committed_database_copy_requires_independent_staging(
     copy.root.mkdir()
     with closing(sqlite3.connect(first.db)) as source, closing(sqlite3.connect(copy.db)) as target:
         source.backup(target)
-    if share_segments:
+    if staging == "shared":
         copy.segments = first.segments
         with pytest.raises(RuntimeError, match="matching copy"):
             copy.run()
     else:
         shutil.copytree(first.segments, copy.segments)
-        assert copy.run()[2:] == (1, 2)
-        assert [len(ids) for ids, _ in copy.consume()] == [3, 6]
+        if staging == "incomplete":
+            next(copy.segments.glob(".litkit-batch-*-chunks/*.npz")).unlink()
+            with pytest.raises(FileNotFoundError, match="copied staging directory"):
+                copy.run()
+            assert copy.progress() == 0
+            assert not _glob_segment_files(copy.segments, "papers")
+        else:
+            assert copy.run()[2:] == (1, 2)
+            assert [len(ids) for ids, _ in copy.consume()] == [3, 6]
     assert first.run()[2:] == (1, 2)
     assert [len(ids) for ids, _ in first.consume()] == [3, 6]
+
+
+@pytest.mark.parametrize("location", ["original", "shared", "copy"])
+def test_swapped_output_roots_preserve_committed_files(tmp_path, archive, monkeypatch, location):
+    production = Build(tmp_path / "original", archive)
+    paper_root = production.segments
+    chunk_root = production.root / "chunks"
+
+    def run(build, paper, chunk):
+        return build.run(paper_seg_writer=SegmentWriter(paper), chunk_seg_writer=ChunkSegmentWriter(chunk))
+
+    def crash(*args):
+        raise InjectedFailure
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "replace", crash)
+        with pytest.raises(InjectedFailure):
+            run(production, paper_root, chunk_root)
+
+    candidate = production
+    papers, chunks = paper_root, chunk_root
+    if location != "original":
+        candidate = Build(tmp_path / "backup", archive)
+        candidate.root.mkdir()
+        with closing(sqlite3.connect(production.db)) as src, closing(sqlite3.connect(candidate.db)) as dst:
+            src.backup(dst)
+        if location == "copy":
+            papers = shutil.copytree(paper_root, candidate.segments)
+            chunks = shutil.copytree(chunk_root, candidate.root / "chunks")
+    for _ in range(2):
+        with pytest.raises((RuntimeError, FileNotFoundError), match="original|staging directory"):
+            run(candidate, chunks, papers)
+        assert candidate.progress() == 0
+    assert len(list(papers.glob(".litkit-batch-*/*.npz"))) == 1
+    assert len(list(chunks.glob(".litkit-batch-*/*.npz"))) == 1
+    assert run(production, paper_root, chunk_root)[2:] == (1, 2)
+    for directory, kind, count in [(paper_root, "papers", 3), (chunk_root, "chunks", 6)]:
+        vectors = []
+        for path in _glob_segment_files(directory, kind):
+            with np.load(path) as segment:
+                vectors.extend(segment["vecs"])
+        assert len(vectors) == count
+
+
+def test_checkpoint_requires_matching_output_after_interruption_or_move(tmp_path, archive, monkeypatch):
+    build = Build(tmp_path / "original", archive)
+    stage = ChunkSegmentWriter.stage
+    calls = 0
+
+    def crash_on_second(writer, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise InjectedFailure
+        return stage(writer, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(ChunkSegmentWriter, "stage", crash_on_second)
+        with pytest.raises(InjectedFailure):
+            build.run(paper_batch=1)
+    assert build.progress() == 1
+    wrong = tmp_path / "new-output"
+    with pytest.raises(RuntimeError, match="original paper and chunk output"):
+        build.run(paper_seg_writer=SegmentWriter(wrong), chunk_seg_writer=ChunkSegmentWriter(wrong))
+    with closing(init_db(build.root / "litkit.sqlite3")) as main:
+        with pytest.raises(RuntimeError, match="original paper and chunk output"):
+            merge_shard_databases(main, segment_dir=wrong)
+    assert build.db.is_file() and build.progress() == 1
+    moved = Build(tmp_path / "moved", archive)
+    build.root.rename(moved.root)
+    assert moved.run()[2:] == (2, 4)
+    assert [len(ids) for ids, _ in moved.consume()] == [3, 6]
 
 
 def test_writer_backfill_uses_the_original_body_only_paper_text(tmp_path):
