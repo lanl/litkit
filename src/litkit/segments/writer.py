@@ -195,6 +195,9 @@ class SegmentWriter:
             kind=kind,
         )
     
+    # add(), write(), flush() and finalize() buffer vectors for library callers. The build
+    # does not use them: it stages each batch with stage() and BatchPublication.
+
     def add(self, doc_id: str, embedding: np.ndarray) -> None:
         """Add a paper embedding to the buffer.
         

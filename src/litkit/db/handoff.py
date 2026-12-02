@@ -88,11 +88,38 @@ def output_markers(checkpoint, paper_dir, chunk_dir):
     return (paper_dir / f".litkit-output-{token}-papers", chunk_dir / f".litkit-output-{token}-chunks")
 
 
-def verify_output_markers(checkpoint, paper_dir, chunk_dir, *, publishing=None):
+def consumed_output(checkpoint, merged, main_db):
+    """Return True when the consumer has indexed everything this checkpoint describes.
+
+    Nothing then depends on the old segment directory, so a producer may continue
+    in a new or emptied one. The main database must hold this exact batch, and no
+    row may still wait for its vector.
+    """
+    if not checkpoint or not merged or main_db is None or checkpoint.get("segment_output") is None:
+        return False
+    if any(checkpoint.get(key) != merged.get(key) for key in ("producer_revision", "segment_output")):
+        return False
+    for table in ("papers", "chunks"):
+        try:
+            if main_db.execute(f"SELECT 1 FROM {table} WHERE in_index=0 LIMIT 1").fetchone():
+                return False
+        except sqlite3.OperationalError:
+            return False
+    return True
+
+
+def verify_output_markers(checkpoint, paper_dir, chunk_dir, *, publishing=None, consumed=None):
+    """Check that the segment directories belong to the checkpoint.
+
+    ``consumed`` is called only when a marker is missing. If it returns True, the
+    directories may lack the markers; the next published batch writes them again.
+    """
     markers = output_markers(checkpoint, paper_dir, chunk_dir)
     revisions = {checkpoint.get("producer_revision", "")}
     if publishing is not None:
         revisions.add(publishing)
+    if consumed is not None and not all(marker.is_file() for marker in markers) and consumed():
+        markers = tuple(marker for marker in markers if marker.is_file())
     for marker in markers:
         if not marker.is_file():
             raise RuntimeError(
@@ -185,6 +212,14 @@ def _transfer_checkpoint(database, progress, merged):
     return progress or saved or {}
 
 
+def _consumed_shared(checkpoint, sqlite_dir, shard_id):
+    main = sqlite_dir / "litkit.sqlite3"
+    if not main.is_file():
+        return False
+    with readable_database(main) as db:
+        return consumed_output(checkpoint, merged_checkpoints(db, shard_id).get(shard_id), db)
+
+
 def prepare_local_shard(local, workspace, shard_id):
     """Seed an empty local workspace from shared progress before running the producer."""
     if not hasattr(sqlite3.Connection, "backup"):
@@ -225,7 +260,10 @@ def prepare_local_shard(local, workspace, shard_id):
         if not isinstance(progress, dict) or "batch_reservation" in progress:
             return False
         shared_segments = workspace / "emb_segments"
-        markers = verify_output_markers(progress, shared_segments, shared_segments)
+        markers = verify_output_markers(
+            progress, shared_segments, shared_segments,
+            consumed=lambda: _consumed_shared(progress, sqlite_dir, shard_id),
+        )
     base = target.parent / f"producer_{shard_id}.base"
     if target.is_file():
         # A requeued job can retain an older local directory after another
@@ -333,12 +371,18 @@ def copy_handoff(source, workspace, shard_id):
     shared_progress = json.loads(shared_checkpoint.read_bytes()) if shared_checkpoint.is_file() else {}
     shared_progress = _transfer_checkpoint(sqlite_dir / source_db.name, shared_progress, merged)
     shared_segments = workspace / "emb_segments"
-    verify_output_markers(shared_progress, shared_segments, shared_segments)
+    verify_output_markers(
+        shared_progress, shared_segments, shared_segments,
+        consumed=lambda: _consumed_shared(shared_progress, sqlite_dir, shard_id),
+    )
     progress = json.loads(checkpoint_bytes) if checkpoint_bytes else {}
     # A previous transfer can match the public filenames while a newer
     # committed batch is still private in the retained source database.
     _transfer_checkpoint(source_db, progress, merged)
-    markers = verify_output_markers(progress, segment_dir, segment_dir)
+    markers = verify_output_markers(
+        progress, segment_dir, segment_dir,
+        consumed=lambda: _consumed_shared(progress, sqlite_dir, shard_id),
+    )
     same_checkpoint = progress == shared_progress
     base = source_db.parent / f"producer_{shard_id}.base"
     expected = json.loads(base.read_text()) if base.is_file() else {}

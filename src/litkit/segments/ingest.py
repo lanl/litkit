@@ -168,6 +168,39 @@ def remove_obsolete_chunks(conn, index, path, faiss_lock, db_lock, lock_factory)
             conn.executemany("DELETE FROM obsolete_chunk_vectors WHERE id=?", ((i,) for i in ids))
 
 
+def retire_stale_vectors(conn, index, kind, index_path, faiss_lock, db_lock, lock_factory):
+    """Remove the vectors of rows that wait for a new one, in one pass per index.
+
+    A merge sets in_index=0 on a paper or passage whose embedding input changed, and
+    keeps its ID. Its old vector must not keep answering queries under the new text,
+    also when the new vector's segment is missing or cannot be verified. Removing them
+    all at once rebuilds an HNSW graph once per consume, not once per segment.
+    """
+    if not index.ntotal or not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (kind,)
+    ).fetchone():
+        return index
+    waiting = np.fromiter((row[0] for row in conn.execute(f"SELECT id FROM {kind} WHERE in_index=0")),
+                          dtype=np.int64)
+    if not waiting.size:
+        return index
+    with lock_factory(faiss_lock):
+        if not isinstance(index, faiss.IndexIDMap2):
+            index = faiss.IndexIDMap2(index)
+        stale = waiting[np.isin(waiting, faiss.vector_to_array(index.id_map))]
+        if not stale.size:
+            return index
+        _eprint(f"[segments] Removing {stale.size} {kind} vectors whose text has changed")
+        if kind_and_core(index)[0] == "hnsw":
+            replacement = faiss.clone_index(index)
+            copy_hnsw_without_ids(index, replacement, set(stale.tolist()))
+            index = replacement
+        else:
+            safe_remove_ids(index, make_id_selector(stale))
+        faiss_save_force(index, index_path)
+    return index
+
+
 def _ingest_segments(conn, index, kind, candidates, paper_map, chunk_map, index_path,
                      faiss_lock, db_lock, lock_factory, save_every, errors):
     """Keep claims in batch order until their vectors and SQLite marks are durable."""
@@ -215,13 +248,13 @@ def _ingest_segments(conn, index, kind, candidates, paper_map, chunk_map, index_
             was_empty = index.ntotal == 0
             if not isinstance(index, faiss.IndexIDMap2):
                 index = faiss.IndexIDMap2(index)
+            new_ids, new_vectors = ids, vectors
             if hnsw_ids is not None:
-                replacing = hnsw_ids.intersection(ids)
-                if replacing:
-                    replacement = faiss.clone_index(index)
-                    copy_hnsw_without_ids(index, replacement, replacing)
-                    index = replacement
-            added, ids_added = add_with_ids_dedup(index, ids, vectors)
+                # retire_stale_vectors removed every vector waiting for replacement.
+                # An ID still present has a vector for its current text already.
+                fresh = np.fromiter((i not in hnsw_ids for i in ids.tolist()), dtype=bool, count=len(ids))
+                new_ids, new_vectors = ids[fresh], vectors[fresh]
+            added, ids_added = add_with_ids_dedup(index, new_ids, new_vectors) if new_ids.size else (0, new_ids)
             if hnsw_ids is not None:
                 hnsw_ids.update(ids_added)
             pending.append((claimed, disposition, ids))
@@ -257,6 +290,8 @@ def ingest_paper_segments(
     if FileLock is None:
         from litkit.concurrent.locking import FileLock as _FileLock
         FileLock = partial(_FileLock, db_lock_path=db_lock_path, faiss_lock_path=faiss_lock_path)
+    paper_index = retire_stale_vectors(conn, paper_index, "papers", paper_index_path, faiss_lock_path,
+                                       db_lock_path, FileLock)
     candidates = _glob_segment_files(Path(outdir), "papers")
     if not candidates:
         return paper_index, 0
@@ -288,6 +323,8 @@ def ingest_chunk_segments(
         from litkit.concurrent.locking import FileLock as _FileLock
         FileLock = partial(_FileLock, db_lock_path=db_lock_path, faiss_lock_path=faiss_lock_path)
     outdir = Path(outdir)
+    chunk_index = retire_stale_vectors(conn, chunk_index, "chunks", chunk_index_path, faiss_lock_path,
+                                       db_lock_path, FileLock)
     if not outdir.exists():
         return chunk_index, 0
     remove_obsolete_chunks(conn, chunk_index, chunk_index_path, faiss_lock_path, db_lock_path, FileLock)

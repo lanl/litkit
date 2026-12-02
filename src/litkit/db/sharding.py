@@ -8,11 +8,12 @@ import sqlite3
 import sys
 import time
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 
 from litkit.concurrent.locking import FileLock
 from litkit.db.connection import commit_transaction, rollback_transaction
-from litkit.db.handoff import finish_handoff, merged_checkpoints, readable_database, staged_shards, verify_checkpoint_revision, verify_output_markers
+from litkit.db.handoff import consumed_output, finish_handoff, merged_checkpoints, readable_database, staged_shards, verify_checkpoint_revision, verify_output_markers
 from litkit.db.publication import unpublished_shards
 from litkit.db.queries import available_citation_ids
 from litkit.db.schema import citation_columns, ensure_paper_embedding_column, paper_embedding_column
@@ -182,7 +183,8 @@ def merge_drained_shards(main_conn, sqlite_dir, delete_after_merge, segment_dir)
         with readable_database(shard) as source:
             saved = verify_checkpoint_revision(source, checkpoint, merged=merged)
             if outputs:
-                verify_output_markers(saved or checkpoint, *outputs)
+                current = saved or checkpoint
+                verify_output_markers(current, *outputs, consumed=partial(consumed_output, current, merged, main_conn))
             if legacy_outputs:
                 verify_legacy_shard(source, shard_id, *legacy_outputs, merged_db=main_conn)
         if saved or checkpoint.get("segment_output"):

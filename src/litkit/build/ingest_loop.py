@@ -39,6 +39,7 @@ from litkit.index import (
     faiss_load,
     faiss_save,
     faiss_save_force,
+    kind_and_core,
 )
 from litkit.db import (
     already_processed as db_already_processed,
@@ -134,7 +135,9 @@ def _stage_index(cur, table, index, path, ids, vectors, removed, *, rebuild):
         return index, None, 0
     if not isinstance(index, faiss.IndexIDMap2):
         index = faiss.IndexIDMap2(index)
-    force = not index.ntotal or bool(removed)
+    # A removal must reach disk with the rows that replace it. HNSW removes nothing (#7),
+    # so forcing a write of the whole graph there would cost much and change nothing.
+    force = not index.ntotal or (bool(removed) and kind_and_core(index)[0] != "hnsw")
     if removed:
         stale = removed if rebuild else removed.union(ids)
         safe_remove_ids(index, make_id_selector(sorted(stale)))
@@ -734,7 +737,9 @@ def process_tar_files(
                 if has_files and main_db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
                     merged = main_db.cursor()
             producer_id = paper_seg_writer.shard_id
-            publication.bind_producer_outputs(merged_checkpoints(main_db, producer_id).get(producer_id))
+            publication.bind_producer_outputs(
+                merged_checkpoints(main_db, producer_id).get(producer_id), main_db
+            )
             verify_legacy_shard(
                 conn, paper_seg_writer.shard_id,
                 paper_seg_writer.outdir, chunk_seg_writer.outdir, merged_db=main_db,
@@ -779,152 +784,3 @@ def process_tar_files(
 
     # Return indices and counts (indices may have been wrapped)
     return paper_index, chunk_index, papers_added_total, chunks_added_total
-
-
-def flush_final_buffers(
-    *,
-    conn: "sqlite3.Connection",
-    paper_embedder: "Embedder",
-    chunk_embedder: "Embedder",
-    paper_index: faiss.Index,
-    chunk_index: faiss.Index,
-    paper_seg_writer: "SegmentWriter | None",
-    chunk_seg_writer: "ChunkSegmentWriter | None",
-    paper_ids_buf: list[int],
-    paper_texts_buf: list[str],
-    paper_doc_ids_buf: list[str],
-    chunk_ids_buf: list[int],
-    chunk_texts_buf: list[str],
-    chunk_paper_doc_ids_buf: list[str],
-    chunk_ords_buf: list[int],
-    faiss_lock: Path,
-    db_lock: Path,
-    paper_index_path: Path,
-    chunk_index_path: Path,
-    FileLock: type,
-    faiss_writer: bool,
-    embed_producer: bool,
-    paper_embed_bs: int,
-    chunk_embed_bs: int,
-) -> tuple[faiss.Index, faiss.Index, int, int]:
-    """Flush any remaining buffers at the end of processing.
-    
-    This handles the final flush after all tars are processed.
-    
-    Returns:
-        Tuple of (paper_index, chunk_index, papers_added, chunks_added)
-    """
-    cur = conn.cursor()
-    papers_added = 0
-    chunks_added = 0
-    
-    if faiss_writer:
-        if paper_ids_buf:
-            u_ids, u_texts, _ = dedupe_papers_with_doc_ids(
-                paper_ids_buf, paper_texts_buf, paper_doc_ids_buf
-            )
-            Xp = paper_embedder.encode(
-                u_texts,
-                progress_label=f"Embedding papers (batch of {len(u_texts)})",
-                batch_size=paper_embed_bs,
-                progress_done_summary=False,
-            )
-            if not isinstance(paper_index, faiss.IndexIDMap2):
-                paper_index = faiss.IndexIDMap2(paper_index)
-            
-            with FileLock(db_lock), FileLock(faiss_lock):
-                prior_ntotal = int(getattr(paper_index, "ntotal", 0) or 0)
-                # add_with_ids_dedup handles removal internally - no explicit safe_remove_ids needed
-                added, ids_added = add_with_ids_dedup(paper_index, u_ids, Xp)
-                if added:
-                    if prior_ntotal == 0:
-                        faiss_save_force(paper_index, paper_index_path)
-                        db_mark_in_index(cur, "papers", [int(i) for i in ids_added])
-                    else:
-                        if faiss_save(paper_index, paper_index_path):
-                            db_mark_in_index(cur, "papers", [int(i) for i in ids_added])
-                            db_flush_pending_marks(cur)
-                conn.commit()
-            papers_added += int(added)
-        
-        paper_ids_buf.clear()
-        paper_texts_buf.clear()
-        
-        if chunk_ids_buf:
-            u_ids, u_texts, _, _ = dedupe_chunks_with_doc_ids(
-                chunk_ids_buf, chunk_texts_buf, chunk_paper_doc_ids_buf, chunk_ords_buf
-            )
-            Xc = chunk_embedder.encode(
-                u_texts,
-                progress_label=f"Embedding chunks (batch of {len(u_texts)})",
-                batch_size=chunk_embed_bs,
-                progress_done_summary=False,
-            )
-            if not isinstance(chunk_index, faiss.IndexIDMap2):
-                chunk_index = faiss.IndexIDMap2(chunk_index)
-            
-            with FileLock(db_lock), FileLock(faiss_lock):
-                prior_ntotal = int(getattr(chunk_index, "ntotal", 0) or 0)
-                # add_with_ids_dedup handles removal internally - no explicit safe_remove_ids needed
-                added, ids_added = add_with_ids_dedup(chunk_index, u_ids, Xc)
-                if added:
-                    if prior_ntotal == 0:
-                        faiss_save_force(chunk_index, chunk_index_path)
-                        db_mark_in_index(cur, "chunks", [int(i) for i in ids_added])
-                    else:
-                        if faiss_save(chunk_index, chunk_index_path):
-                            db_mark_in_index(cur, "chunks", [int(i) for i in ids_added])
-                            db_flush_pending_marks(cur)
-                conn.commit()
-            chunks_added += int(added)
-        
-        chunk_ids_buf.clear()
-        chunk_texts_buf.clear()
-    
-    elif embed_producer:
-        # Producer: embed and write segment files
-        if paper_ids_buf:
-            u_ids, u_texts, u_doc_ids = dedupe_papers_with_doc_ids(
-                paper_ids_buf, paper_texts_buf, paper_doc_ids_buf
-            )
-            Xp = paper_embedder.encode(
-                u_texts,
-                progress_label=f"Embedding papers (producer, {len(u_texts)})",
-                batch_size=paper_embed_bs,
-            )
-            paper_seg_writer.write(doc_ids=u_doc_ids, vecs=Xp)
-            conn.commit()
-            papers_added += len(u_ids)
-        paper_ids_buf.clear()
-        paper_texts_buf.clear()
-        paper_doc_ids_buf.clear()
-        
-        if chunk_ids_buf:
-            u_ids, u_texts, u_paper_doc_ids, u_ords = dedupe_chunks_with_doc_ids(
-                chunk_ids_buf, chunk_texts_buf, chunk_paper_doc_ids_buf, chunk_ords_buf
-            )
-            Xc = chunk_embedder.encode(
-                u_texts,
-                progress_label=f"Embedding chunks (producer, {len(u_texts)})",
-                batch_size=chunk_embed_bs,
-            )
-            chunk_seg_writer.write(paper_doc_ids=u_paper_doc_ids, ords=u_ords, vecs=Xc)
-            conn.commit()
-            chunks_added += len(u_ids)
-        chunk_ids_buf.clear()
-        chunk_texts_buf.clear()
-        chunk_paper_doc_ids_buf.clear()
-        chunk_ords_buf.clear()
-    
-    else:
-        # Plain reader: DB only
-        conn.commit()
-        papers_added += len(paper_ids_buf)
-        paper_ids_buf.clear()
-        paper_texts_buf.clear()
-        chunks_added += len(chunk_ids_buf)
-        chunk_ids_buf.clear()
-        chunk_texts_buf.clear()
-    
-    conn.commit()
-    return paper_index, chunk_index, papers_added, chunks_added

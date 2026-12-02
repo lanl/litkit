@@ -12,7 +12,12 @@ from uuid import UUID, uuid4
 
 from litkit.build.helpers import maybe_fsync_dir
 from litkit.db.connection import batch_transaction, commit_transaction, rollback_transaction
-from litkit.db.handoff import output_markers, verify_checkpoint_revision, verify_output_markers
+from litkit.db.handoff import (
+    consumed_output,
+    output_markers,
+    verify_checkpoint_revision,
+    verify_output_markers,
+)
 from litkit.db.publication import PublicationRecord, read_publication
 from litkit.segments.checkpoint import load_checkpoint, save_checkpoint, shard_ckpt_path
 from litkit.segments.discovery import segment_order
@@ -68,12 +73,19 @@ class BatchPublication:
         self.token: str | None = None
         self.producer = False
 
-    def bind_producer_outputs(self, merged=None):
+    def bind_producer_outputs(self, merged=None, main_db=None):
         self.producer = True
         record = read_publication(self.conn)
         saved = verify_checkpoint_revision(self.conn, self.checkpoint, record, merged)
         publishing = record.token if record and record.tar is not None else None
-        verify_output_markers(self.checkpoint or saved or {}, *self.outputs, publishing=publishing)
+        current = self.checkpoint or saved or {}
+        verify_output_markers(
+            current,
+            *self.outputs,
+            publishing=publishing,
+            consumed=lambda: publishing is None
+            and consumed_output(current, merged, main_db),
+        )
         if saved and not self.checkpoint:
             self.checkpoint = saved
             self.save_checkpoint()

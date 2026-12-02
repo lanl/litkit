@@ -139,6 +139,14 @@ def run_consume_only_mode(
 
         if has_segment_files(seg_dir):
             raise RuntimeError("Segment ingestion stopped before completion. Retry the remaining segments.")
+        missing = {table: conn.execute(f"SELECT COUNT(*) FROM {table} WHERE in_index=0").fetchone()[0]
+                   for table in ("papers", "chunks")}
+        if any(missing.values()):
+            # Their segments were missing or could not be verified against the current text.
+            raise RuntimeError(
+                f"{missing['papers']} papers and {missing['chunks']} passages have no vector for their "
+                "current text. Run litkit --faiss-writer --reconcile-only to embed them."
+            )
         consumer_coordinator.cleanup_done_files()
         eprint("[consumer] Consume-only mode completed")
         return True

@@ -115,50 +115,6 @@ class ConsumerCoordinator:
         """Check if all producers have completed."""
         return len(self.completed_shards()) >= self.num_shards
     
-    def wait_for_completion(
-        self,
-        timeout: float | None = None,
-        progress_callback: callable = None,
-        poll_interval: float | None = None,
-    ) -> bool:
-        """Wait for all producers to complete.
-        
-        Args:
-            timeout: Maximum seconds to wait (None = wait forever)
-            progress_callback: Optional function called with (completed, total)
-            poll_interval: Seconds between checks (overrides instance default)
-        
-        Returns:
-            True if all producers completed, False if timeout
-        """
-        interval = poll_interval if poll_interval is not None else self.poll_interval
-        start = time.time()
-        
-        while True:
-            completed = self.completed_shards()
-            
-            if progress_callback:
-                progress_callback(len(completed), self.num_shards)
-            
-            if len(completed) >= self.num_shards:
-                _eprint(
-                    f"[consumer] All {self.num_shards} producers complete"
-                )
-                return True
-            
-            if timeout is not None and (time.time() - start) > timeout:
-                _eprint(
-                    f"[consumer] Timeout: {len(completed)}/{self.num_shards} "
-                    "producers complete"
-                )
-                return False
-            
-            _eprint(
-                f"[consumer] Waiting: {len(completed)}/{self.num_shards} "
-                f"producers complete, polling in {interval}s"
-            )
-            time.sleep(interval)
-    
     def cleanup_done_files(self) -> int:
         """Remove all producer done files after ingestion.
         
