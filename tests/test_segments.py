@@ -4,6 +4,7 @@ producer's in process_tar_files."""
 
 import json
 import os
+import sqlite3
 from functools import partial
 from types import SimpleNamespace
 
@@ -11,6 +12,7 @@ import faiss
 import numpy as np
 import pytest
 
+import litkit.build.ingest_loop as ingest_loop
 import litkit.index.io as index_io
 import litkit.segments.ingest as ingest_mod
 from conftest import CORPUS, FakeEmbedder, jats, write_tar
@@ -411,70 +413,246 @@ class OutOfMemoryOnce(FakeEmbedder):
         return super().encode(texts, **kwargs)
 
 
-def _produce(tmp_path, tar, conn, paper_embedder, chunk_embedder, *, rebuild=False):
-    """Run producer shard 0 over one tar, flushing papers every 2 articles. Chunks are
-    flushed only at the tar boundary."""
+def _build(
+    tmp_path, tar, conn, paper_embedder, chunk_embedder, *, writer=False, rebuild=False, strict=True
+):
+    """Run one build over one tar, flushing papers every 2 articles. Chunks are flushed only
+    at the tar boundary by the producer (shard 0, writing segments), and only after the tar
+    loop by the writer, which adds to the indices it saved before, if any, as a restart
+    does. The producer is asked to checkpoint after every article, which it must not do
+    before the tar boundary (#3); the writer isn't asked to checkpoint before the tar
+    boundary, so it commits only at its flushes and there."""
     sqlite_dir = tmp_path / "sqlite"
     seg_dir = tmp_path / "emb_segments"
+    indices = tmp_path / "indices"
+    indices.mkdir(exist_ok=True)
+    faiss_lock, db_lock = sqlite_dir / "faiss.writer.lock", sqlite_dir / "db.writer.lock"
     return process_tar_files(
         tar_paths=[tar],
         conn=conn,
         paper_embedder=paper_embedder,
         chunk_embedder=chunk_embedder,
-        paper_index=None,
-        chunk_index=None,
-        paper_seg_writer=SegmentWriter(seg_dir, dtype="fp32"),
-        chunk_seg_writer=ChunkSegmentWriter(seg_dir, dtype="fp32"),
+        paper_index=_saved_or_empty(indices / "papers.faiss", "papers") if writer else None,
+        chunk_index=_saved_or_empty(indices / "chunks.faiss", "chunks") if writer else None,
+        paper_seg_writer=None if writer else SegmentWriter(seg_dir, dtype="fp32"),
+        chunk_seg_writer=None if writer else ChunkSegmentWriter(seg_dir, dtype="fp32"),
         ckpt_path=sqlite_dir / "build_checkpoint.json",
         ckpt_lock=sqlite_dir / "ckpt.writer.lock",
-        faiss_lock=sqlite_dir / "faiss.writer.lock",
-        db_lock=sqlite_dir / "db.writer.lock",
-        paper_index_path=tmp_path / "indices" / "papers.faiss",
-        chunk_index_path=tmp_path / "indices" / "chunks.faiss",
+        faiss_lock=faiss_lock,
+        db_lock=db_lock,
+        paper_index_path=indices / "papers.faiss",
+        chunk_index_path=indices / "chunks.faiss",
         sqlite_dir=sqlite_dir,
-        FileLock=FileLock,
+        FileLock=partial(FileLock, db_lock_path=db_lock, faiss_lock_path=faiss_lock),
         rebuild=rebuild,
-        embed_producer=True,
-        faiss_writer=False,
-        strict_ingest=True,
+        embed_producer=not writer,
+        faiss_writer=writer,
+        strict_ingest=strict,
         paper_batch=2,
         chunk_batch=10_000,
-        ckpt_every=1,
+        ckpt_every=1000 if writer else 1,
         paper_embed_bs=8,
         chunk_embed_bs=8,
         chunk_target_chars=1200,
         chunk_min_chars=0,
         chunk_overlap=0,
-        ckpt_shard_id=0,
+        ckpt_shard_id=None if writer else 0,
         parse_workers=1,
     )
 
 
-def test_producer_checkpoint_counts_no_article_whose_segment_is_deleted(tmp_path, seg_dir):
+def _saved_or_empty(path, kind):
+    return faiss_load(path) if path.exists() else _empty_index(kind)
+
+
+def _corpus_tar(tmp_path):
+    return write_tar(tmp_path / "a.tar", {f"{v['pmcid']}.nxml": jats(**v) for v in CORPUS.values()})
+
+
+def _open_db(tmp_path, *, writer):
+    sqlite_dir = tmp_path / "sqlite"
+    if writer:
+        return init_db(sqlite_dir / "litkit.sqlite3")
+    return init_shard_db(shard_db_path(sqlite_dir, 0), 0)
+
+
+def _row_counts(conn):
+    tables = ("papers", "chunks", "files")
+    return {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in tables}
+
+
+@pytest.mark.parametrize("rebuild", [True, False], ids=["rebuild", "update"])
+def test_producer_checkpoint_counts_no_article_whose_segment_is_deleted(tmp_path, seg_dir, rebuild):
     """#3: a mid-tar flush leaves its segment pending until the tar boundary, and
     cleanup_pending() deletes it if the tar-boundary flush fails. A checkpoint that
-    counted those articles made the restart skip them: no vectors, ever."""
-    tar = write_tar(tmp_path / "a.tar", {f"{v['pmcid']}.nxml": jats(**v) for v in CORPUS.values()})
+    counted those articles made the restart skip them: no vectors, ever.
+
+    #13: so did the files table, on a restart without --rebuild, when each article was
+    committed on its own. The producer commits only at the tar boundary, before finalize(),
+    so the failed flush rolls back every article whose segment cleanup_pending() deletes."""
+    tar = _corpus_tar(tmp_path)
     doc_ids = {f"tar://{tar}!/{v['pmcid']}.nxml" for v in CORPUS.values()}
     ckpt = tmp_path / "sqlite" / "build_checkpoint.json"
-    conn = init_shard_db(shard_db_path(tmp_path / "sqlite", 0), 0)
+    conn = _open_db(tmp_path, writer=False)
     try:
         papers = FakeEmbedder(DIM)
         with pytest.raises(RuntimeError, match="out of memory"):
-            _produce(tmp_path, tar, conn, papers, OutOfMemoryOnce())
+            _build(tmp_path, tar, conn, papers, OutOfMemoryOnce())
         assert [len(batch) for batch in papers.calls] == [2, 1]  # one mid-tar flush
         assert _names(seg_dir) == []  # cleanup_pending() deleted the mid-tar segment too
         assert load_checkpoint(ckpt, shard_id=0).get("build_stream", {}).get(str(tar), 0) == 0
+        assert _row_counts(conn) == {"papers": 0, "chunks": 0, "files": 0}
 
-        # The restart produces every article. It uses --rebuild, which skips the
-        # files-table check: each article is committed on its own (#13), so the files
-        # table would skip them too, whatever the checkpoint says.
-        _produce(tmp_path, tar, conn, FakeEmbedder(DIM), FakeEmbedder(DIM), rebuild=True)
+        _build(tmp_path, tar, conn, FakeEmbedder(DIM), FakeEmbedder(DIM), rebuild=rebuild)
     finally:
         conn.close()
-    produced = set()
-    for path in seg_dir.glob("paper_seg_*.npz"):
-        with np.load(path, allow_pickle=True) as z:
-            produced.update(str(d) for d in z["doc_ids"])
-    assert produced == doc_ids
+    for kind, key in (("paper", "doc_ids"), ("chunk", "paper_doc_ids")):
+        produced = set()
+        for path in seg_dir.glob(f"{kind}_seg_*.npz"):
+            with np.load(path, allow_pickle=True) as z:
+                produced.update(str(d) for d in z[key])
+        assert produced == doc_ids, kind
     assert load_checkpoint(ckpt, shard_id=0)["build_stream"][str(tar)] == len(CORPUS)
+
+
+def test_writer_restart_indexes_every_article_after_a_failed_flush(tmp_path, monkeypatch):
+    """#13: a failed embedding rolls back every row since the last commit. When each
+    article was committed on its own, the rows stayed at in_index=0 with no vectors, and a
+    restart without --rebuild skipped them through the files table, leaving them to the
+    backfill the CLI runs after the tar loop."""
+    monkeypatch.setattr(index_io, "_SAVE_MIN_SEC", 0)  # no throttle: each flush marks its rows
+    tar = _corpus_tar(tmp_path)
+    conn = _open_db(tmp_path, writer=True)
+    try:
+        with pytest.raises(RuntimeError, match="out of memory"):
+            _build(tmp_path, tar, conn, OutOfMemoryOnce(), FakeEmbedder(DIM), writer=True)
+        assert _row_counts(conn) == {"papers": 0, "chunks": 0, "files": 0}
+
+        _build(tmp_path, tar, conn, FakeEmbedder(DIM), FakeEmbedder(DIM), writer=True)
+        assert _row_counts(conn)["papers"] == len(CORPUS)
+        for table in ("papers", "chunks"):
+            rows = conn.execute(f"SELECT id, in_index FROM {table} ORDER BY id").fetchall()
+            assert {in_index for _, in_index in rows} == {1}, table
+            saved = faiss_load(tmp_path / "indices" / f"{table}.faiss")
+            assert _saved_ids(saved) == [i for i, _ in rows], table
+    finally:
+        conn.close()
+
+
+def test_writer_restart_after_a_failure_past_the_save_adds_no_second_vector(tmp_path, monkeypatch):
+    """#13: a writer commits a batch's rows once they are embedded, before a save can write
+    their vectors. Rolled back after the save, by an error or SIGTERM before the commit,
+    the rows would come back on the restart under the same ids, and the HNSW paper index,
+    which can't remove vectors, would hold two of each."""
+    monkeypatch.setattr(index_io, "_SAVE_MIN_SEC", 0)  # no throttle
+    flush_marks = ingest_loop.db_flush_pending_marks
+    failed = []
+
+    def fail_after_the_first_save(cur):
+        if not failed:
+            failed.append(True)
+            raise RuntimeError("killed after the save")
+        return flush_marks(cur)
+
+    monkeypatch.setattr(ingest_loop, "db_flush_pending_marks", fail_after_the_first_save)
+    tar = _corpus_tar(tmp_path)
+    conn = _open_db(tmp_path, writer=True)
+    try:
+        with pytest.raises(RuntimeError, match="after the save"):
+            _build(tmp_path, tar, conn, FakeEmbedder(DIM), FakeEmbedder(DIM), writer=True)
+        assert _saved_ids(faiss_load(tmp_path / "indices" / "papers.faiss")) == [1, 2]
+
+        _build(tmp_path, tar, conn, FakeEmbedder(DIM), FakeEmbedder(DIM), writer=True)
+        ids = [r[0] for r in conn.execute("SELECT id FROM papers ORDER BY id")]
+    finally:
+        conn.close()
+    assert ids == [1, 2, 3]
+    assert _saved_ids(faiss_load(tmp_path / "indices" / "papers.faiss")) == ids
+
+
+class Peeking(FakeEmbedder):
+    """Records, at each call, how many papers a second connection to the database sees."""
+
+    def __init__(self, db_path):
+        super().__init__(DIM)
+        self.db_path = db_path
+        self.seen = []
+
+    def encode(self, texts, **kwargs):
+        other = sqlite3.connect(self.db_path, timeout=0)  # a locked database fails the test
+        try:
+            self.seen.append(other.execute("SELECT count(*) FROM papers").fetchone()[0])
+        finally:
+            other.close()
+        return super().encode(texts, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "writer, seen",
+    [
+        # Papers mid-tar after articles 2, 4 and 6, then the 7th paper and all the chunks
+        # at the tar boundary: all before the tar boundary's commit.
+        (False, [0, 0, 0, 0, 0]),
+        # Papers after articles 2, 4 and 6, each flush committing its batch once it is
+        # embedded, then the 7th paper and all the chunks after the tar boundary's commit.
+        # Only the first save runs (it is forced): the commits don't wait for a save.
+        (True, [0, 2, 4, 7, 7]),
+    ],
+    ids=["producer", "writer"],
+)
+def test_other_connections_see_no_article_before_its_batch_commits(
+    tmp_path, monkeypatch, writer, seen
+):
+    """#13: each article's SAVEPOINT was the outermost transaction, so its RELEASE
+    committed it; the articles of a batch now share one transaction. Searches still read
+    the database while the writer embeds a batch: its page cache is tiny here, so the batch
+    outgrows it, as a large batch outgrows the default 2 MB, and must not spill to the file
+    and lock them out. Producers may spill: no one else reads their shard databases."""
+    monkeypatch.setattr(ingest_loop, "faiss_save", lambda index, path: False)  # throttled
+    tar = write_tar(
+        tmp_path / "a.tar",
+        {
+            f"PMC2000{i}.nxml": jats(
+                pmcid=f"PMC2000{i}",
+                title=f"Article {i}",
+                abstract=f"Abstract of article {i}.",
+                paragraphs=[f"Body of article {i}."],
+            )
+            for i in range(7)
+        },
+    )
+    conn = _open_db(tmp_path, writer=writer)
+    if writer:
+        conn.execute("PRAGMA cache_size=10")  # pages
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    papers, chunks = Peeking(db_path), Peeking(db_path)
+    try:
+        _build(tmp_path, tar, conn, papers, chunks, writer=writer)
+    finally:
+        conn.close()
+    assert papers.seen + chunks.seen == seen
+
+
+def test_error_that_ends_the_batch_transaction_stops_the_build(tmp_path, monkeypatch):
+    """After some errors (disk full, I/O error) SQLite rolls back the whole transaction,
+    which now holds every article since the last commit. Those are still in the embedding
+    buffers, so the build stops instead of skipping the article, as it does for other
+    errors without --strict-ingest; a restart redoes them."""
+    tar = _corpus_tar(tmp_path)
+    conn = _open_db(tmp_path, writer=True)
+    register_file = ingest_loop.db_register_file
+
+    def disk_full_at_second_article(cur, path, paper_id, st):
+        if path.endswith(f"{CORPUS['egfr']['pmcid']}.nxml"):
+            cur.execute("ROLLBACK")  # what SQLite does on SQLITE_FULL
+            raise sqlite3.OperationalError("database or disk is full")
+        return register_file(cur, path, paper_id, st)
+
+    monkeypatch.setattr(ingest_loop, "db_register_file", disk_full_at_second_article)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="disk is full"):
+            embedders = FakeEmbedder(DIM), FakeEmbedder(DIM)
+            _build(tmp_path, tar, conn, *embedders, writer=True, strict=False)
+        assert _row_counts(conn) == {"papers": 0, "chunks": 0, "files": 0}
+    finally:
+        conn.close()
