@@ -891,6 +891,50 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     assert (local / "sqlite" / "litkit_shard_00.sqlite3").is_file()
 
 
+def test_node_local_transfer_includes_verified_legacy_files_and_claims(isolated_env, tmp_path, monkeypatch):
+    from contextlib import closing
+    from litkit.db import handoff
+
+    shared, local = isolated_env, tmp_path / "node"
+    archives = tmp_path / "archives"
+    archives.mkdir()
+    first = archives / "a.tar"
+    write_tar(first, {"a.xml": jats(title="Historical")})
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    _ok(litkit(shared, "--init-indices-only", "--faiss-writer", *FLAT))
+    produce = ["--build-only", "--embed-producer", "--tar-dir", str(archives)]
+    _ok(litkit(local, *produce))
+    with closing(sqlite3.connect(local / "sqlite" / "litkit_shard_00.sqlite3")) as old:
+        old.execute("DROP TABLE ingest_publication")
+        old.execute("DROP TABLE ingest_checkpoint")
+        old.commit()
+    checkpoint = local / "sqlite" / "build_checkpoint_shard_00.json"
+    checkpoint.write_text(json.dumps({"build_stream": {str(first): 1}}))
+    source = local / "emb_segments"
+    for marker in source.glob(".litkit-output-*"):
+        marker.unlink()
+    paper = next(source.glob("paper_seg_*.npz")).rename(source / "papers_sh00_1700000000_00000.npz")
+    claim = next(source.glob("chunk_seg_*.npz")).rename(source / "chunks_sh00_1700000000_00000.npz.ingesting")
+    other = source / "papers_sh01_1700000000_00000.npz"
+    other.write_bytes(b"owned by another shard")
+    assert handoff.prepare_local_shard(local, shared, 0)
+    write_tar(archives / "b.tar", {"b.xml": jats(title="Current")})
+    _ok(litkit(local, *produce))
+    pending = source / "paper_seg_0_5_unsaved_pending.npz"
+    pending.touch()
+    transfer = [sys.executable, "-I", handoff.__file__, "copy", str(local), str(shared), "0"]
+    _ok(subprocess.run(transfer, capture_output=True, text=True, timeout=30))
+    dest = shared / "emb_segments"
+    assert (dest / paper.name).is_file() and (dest / claim.name).is_file()
+    assert not (dest / other.name).exists() and not (dest / pending.name).exists()
+    _ok(litkit(shared, "--consume-only", "--faiss-writer"))
+    for table in ("papers", "chunks"):
+        indexed = _count(shared, f"SELECT COUNT(*) FROM {table} WHERE in_index=1")
+        assert indexed == _ntotal(shared, f"{table}.faiss") == 2
+    _ok(subprocess.run(transfer, capture_output=True, text=True, timeout=30))
+    assert not (dest / paper.name).exists() and not (dest / claim.name).exists()
+
+
 @pytest.mark.parametrize("interruption", ["before-commit", "before-publish", "after-commit"])
 def test_two_producers_resume_after_process_exit(
     isolated_env, corpus_dir, monkeypatch, interruption

@@ -289,6 +289,10 @@ def finish_handoff(sqlite_dir, shard_id, *, database_open=False):
 
 def copy_handoff(source, workspace, shard_id):
     """Receive both directories privately before publishing any checkpoint or segment."""
+    if __package__:
+        from litkit.segments.discovery import iter_shard_segment_files
+    else:
+        from discovery import iter_shard_segment_files
     sqlite_dir = workspace / "sqlite"
     finish_handoff(sqlite_dir, shard_id)
     db_stage, seg_stage = _staging(sqlite_dir, shard_id)
@@ -296,7 +300,9 @@ def copy_handoff(source, workspace, shard_id):
     checkpoint = source / "sqlite" / f"build_checkpoint_shard_{shard_id:02d}.json"
     segment_dir = source / "emb_segments"
     done = segment_dir / f"producer_{shard_id}.done"
-    segments = sorted(segment_dir.glob(f"*_seg_{shard_id}_*.npz"))
+    segments = sorted(
+        path for kind in ("papers", "chunks") for path in iter_shard_segment_files(segment_dir, kind, shard_id)
+    )
     if not source_db.is_file() or not done.is_file():
         raise RuntimeError(f"Incomplete local producer output for shard {shard_id} in {source}")
     checkpoint_bytes = checkpoint.read_bytes() if checkpoint.is_file() else None
@@ -374,6 +380,9 @@ def copy_handoff(source, workspace, shard_id):
 
 
 if __name__ == "__main__":
+    if not __package__:
+        # The cluster host runs this file without an installed LitKit package.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "segments"))
     operation, source, workspace, shard = sys.argv[1:]
     result = {"prepare": prepare_local_shard, "copy": copy_handoff}[operation](Path(source), Path(workspace), int(shard))
     if operation == "prepare":

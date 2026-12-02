@@ -13,7 +13,7 @@ from pathlib import Path
 from litkit.db.handoff import completed_checkpoint, readable_database
 from litkit.db.publication import read_publication
 from litkit.segments.constants import BUILD_META_FILENAME
-from litkit.segments.discovery import is_pending_segment, iter_segment_files
+from litkit.segments.discovery import is_pending_segment, iter_segment_files, iter_shard_segment_files
 
 
 def _eprint(msg: str = "", *, end: str = "\n") -> None:
@@ -67,9 +67,7 @@ def verify_legacy_shard(
         # Healthy completed shards can be upgraded. The old checkpoint alone
         # cannot distinguish a completed archive from a batch whose files were deleted.
         ready_keys = set()
-        for path in iter_segment_files(directory, kind):
-            if path.name.startswith(prefix + "_") and not path.name.startswith(f"{prefix}_{shard_id}_"):
-                continue
+        for path in iter_shard_segment_files(directory, kind, shard_id):
             if replaced or different_texts:
                 raise RuntimeError(f"Legacy segment files do not identify the stored revision. {message}")
             with np.load(path, allow_pickle=True) as segment:

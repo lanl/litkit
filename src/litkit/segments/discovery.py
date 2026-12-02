@@ -28,6 +28,13 @@ def is_pending_segment(name):
     return name.endswith((PENDING_SUFFIX + SEGMENT_EXTENSION, ".npz.pending", ".npz.pending.npz"))
 
 
+def segment_shard(name):
+    match = re.match(r"(?:paper|chunk)_seg_(-?\d+)_", name) or re.match(
+        r"(?:papers|chunks)(?:_|\.seg\.)sh(\d+)[_.]", name
+    )
+    return int(match[1]) if match else None
+
+
 def iter_segment_files(seg_dir, kind):
     """Yield finalized segments and interrupted consumer claims, including legacy names."""
     prefix = PAPER_SEGMENT_PREFIX if kind == "papers" else CHUNK_SEGMENT_PREFIX
@@ -36,6 +43,13 @@ def iter_segment_files(seg_dir, kind):
             for path in seg_dir.glob(pattern + suffix):
                 if not is_pending_segment(path.name) and path.is_file():
                     yield path
+
+
+def iter_shard_segment_files(seg_dir, kind, shard_id):
+    """Include unnumbered legacy files and files explicitly owned by this shard."""
+    for path in iter_segment_files(seg_dir, kind):
+        if segment_shard(path.name) in (None, shard_id):
+            yield path
 
 
 def _shard_count(directory, segments, transfers=(), ids=()):
@@ -61,11 +75,9 @@ def _shard_count(directory, segments, transfers=(), ids=()):
         if match:
             ids.append(int(match[1]))
     for path in segments:
-        match = re.match(r"(?:paper|chunk)_seg_(\d+)_", path.name) or re.search(
-            r"_sh(\d+)_", path.name
-        )
-        if match:
-            ids.append(int(match[1]))
+        shard_id = segment_shard(path.name)
+        if shard_id is not None and shard_id >= 0:
+            ids.append(shard_id)
     return max(ids) + 1 if ids else 2  # historic resume-script default
 
 
