@@ -4,6 +4,7 @@ producer's in process_tar_files."""
 
 import json
 import os
+import re
 import sqlite3
 from functools import partial
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from litkit.build.publication import BatchPublication
 from litkit.concurrent.locking import FileLock
 from litkit.db import init_db, init_shard_db, shard_db_path
 from litkit.index import faiss_load, faiss_save_force, flat_ip_index, hnsw_index, kind_and_core
+from litkit.segments import discovery
 from litkit.segments.checkpoint import (
     clear_shard_checkpoints,
     load_checkpoint,
@@ -29,6 +31,7 @@ from litkit.segments.checkpoint import (
     shard_ckpt_path,
 )
 from litkit.segments.coordination import ConsumerCoordinator, ProducerCoordinator
+from litkit.segments.discovery import resume_plan, shards_to_resume
 from litkit.segments.ingest import _glob_segment_files, ingest_chunk_segments, ingest_paper_segments
 from litkit.segments.metadata import has_segment_files
 from litkit.segments.writer import (
@@ -857,3 +860,156 @@ def test_error_that_ends_the_batch_transaction_stops_the_build(tmp_path, monkeyp
         assert _row_counts(conn) == {"papers": 0, "chunks": 0, "files": 0}
     finally:
         conn.close()
+
+
+SHARD_OUTPUT = {
+    "shard database": "sqlite/litkit_shard_{id:02d}.sqlite3",
+    "transfer": "sqlite/.litkit-handoff-{id}/READY",
+    "checkpoint": "sqlite/build_checkpoint_shard_{id:02d}.json",
+    "finished segment": "emb_segments/paper_seg_{id}_b0_x.npz",
+    "unfinished segment": "emb_segments/chunk_seg_{id}_b0_x_pending.npz",
+}
+
+
+@pytest.mark.parametrize("kind", SHARD_OUTPUT)
+def test_resume_report_lists_what_a_shard_left(tmp_path, kind):
+    """#40: before the operator confirms a shard without a producer marker, the resume
+    script lists what that shard left. Shard 11 has one kind of output; shard 1 none."""
+    seg_dir = tmp_path / "emb_segments"
+    seg_dir.mkdir()
+    path = tmp_path / SHARD_OUTPUT[kind].format(id=11)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("")
+    with pytest.raises(SystemExit) as err:
+        shards_to_resume(seg_dir, 13)
+    report = str(err.value)
+    assert re.search(
+        rf"shard 11: (1 )?{kind}(\(s\))? \((newest )?modified \d{{4}}-", report
+    ), report
+    assert "shard 1: nothing on shared storage" in report
+    assert report.count(": nothing on shared storage") == 12
+
+
+def test_resume_needs_every_missing_shard_confirmed(tmp_path):
+    """#40: markers are written only for shards the operator confirmed, and only when
+    every shard without a marker is confirmed."""
+    seg_dir = tmp_path / "emb_segments"
+    seg_dir.mkdir()
+    for shard in (0, 2):
+        (seg_dir / f"producer_{shard}.done").write_text("")
+    assert shards_to_resume(seg_dir, 3, "1") == [1]
+    assert shards_to_resume(seg_dir, 3, "all") == [1]
+    assert shards_to_resume(seg_dir, 3, " ALL ") == [1]
+    assert shards_to_resume(seg_dir, 3, " 2, 1 ") == [1]
+    with pytest.raises(SystemExit, match=r"shard\(s\) 1 have no completion marker"):
+        shards_to_resume(seg_dir, 3, "0,2")
+    (seg_dir / "producer_1.done").write_text("")
+    assert shards_to_resume(seg_dir, 3) == []
+
+
+@pytest.mark.parametrize("value", ["3", "-1", "1;2", "x", "１", "ALL,1"])
+def test_resume_rejects_a_shard_list_it_cannot_read(tmp_path, value):
+    with pytest.raises(SystemExit, match="is not a shard id from 0 to 2"):
+        shards_to_resume(tmp_path, 3, value)
+
+
+BEYOND_OUTPUT = {
+    "marker": "emb_segments/producer_{id}.done",
+    "shard database": "sqlite/litkit_shard_{id:02d}.sqlite3",
+    "transfer": "sqlite/.litkit-handoff-{id}/READY",
+    "finished segment": "emb_segments/paper_seg_{id}_b0_x.npz",
+}
+
+
+@pytest.mark.parametrize("kind", BEYOND_OUTPUT)
+def test_resume_refuses_a_count_that_leaves_out_a_shard_with_output(tmp_path, kind):
+    """#40: a count that leaves out a shard whose output is on shared storage would let
+    the consumer finish without it. Each kind of output alone is enough to refuse, and
+    the refusal names the file."""
+    seg_dir = tmp_path / "emb_segments"
+    seg_dir.mkdir()
+    path = tmp_path / BEYOND_OUTPUT[kind].format(id=12)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("")
+    with pytest.raises(SystemExit) as err:
+        resume_plan(seg_dir, 0, "all", "12")
+    report = str(err.value)
+    assert "num_shards=12, but shard(s) 12 left files on shared storage" in report
+    named = path.parent if kind == "transfer" else path
+    assert f"shard 12: {named}" in report, report
+    assert resume_plan(seg_dir, 0, "all", "13")[0] == 13
+
+
+@pytest.mark.parametrize("kind", ["checkpoint", "unfinished segment"])
+def test_resume_accepts_a_count_below_leftovers_the_consumer_never_uses(tmp_path, kind):
+    """#40 review: build checkpoints stay after a successful build, and the consumer
+    never ingests or removes unfinished segments, so a later job with fewer nodes was
+    refused its true count with no way forward."""
+    seg_dir = tmp_path / "emb_segments"
+    seg_dir.mkdir()
+    path = tmp_path / SHARD_OUTPUT[kind].format(id=2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("")
+    assert resume_plan(seg_dir, 0, "all", "2") == (2, [0, 1])
+
+
+def test_resume_report_lists_the_segment_directory_once(tmp_path, monkeypatch):
+    """#40 review: the report listed and stat'ed every segment once per missing shard,
+    so a mistyped large count took minutes on a big segment directory. It also stops
+    after 50 shards."""
+    seg_dir = tmp_path / "emb_segments"
+    seg_dir.mkdir()
+    (seg_dir / "paper_seg_3_b0_x.npz").write_text("")
+    calls = []
+    listing = discovery._segments_by_shard
+    monkeypatch.setattr(discovery, "_segments_by_shard", lambda d: calls.append(d) or listing(d))
+    with pytest.raises(SystemExit) as err:
+        shards_to_resume(seg_dir, 200)
+    report = str(err.value)
+    assert len(calls) == 1
+    assert "shard 3: 1 finished segment(s)" in report
+    assert report.count(": nothing on shared storage") == 49
+    assert "... and 150 more shard(s)" in report
+    assert "confirm=" + ",".join(map(str, range(200))) in report
+
+
+def test_resume_report_survives_a_segment_claimed_while_it_is_written(tmp_path):
+    """#40 review: a consumer still running may rename a segment between the listing and
+    the stat; the report crashed with FileNotFoundError instead of being printed."""
+    seg_dir = tmp_path / "emb_segments"
+    seg_dir.mkdir()
+    kept = seg_dir / "paper_seg_1_b0_x.npz"
+    kept.write_text("")
+    segments = {1: [(seg_dir / "paper_seg_1_b1_x.npz", False), (kept, False)]}
+    assert discovery.shard_leftovers(seg_dir, 1, segments).startswith("1 finished segment(s)")
+    assert discovery.shard_leftovers(seg_dir, 2, segments) == "nothing on shared storage"
+
+
+@pytest.mark.parametrize("disposition", ["unresolved", "unverified"])
+def test_resume_accepts_a_count_below_segments_the_consumer_set_aside(tmp_path, disposition):
+    """#40 review: the consumer renames a segment it can't apply to X.npz.<disposition>.N
+    and keeps it for good; counted as shard output, it refused a later job with fewer
+    nodes its true count and was reported as a finished segment."""
+    seg_dir = tmp_path / "emb_segments"
+    seg_dir.mkdir()
+    (seg_dir / f"paper_seg_2_0_ab.npz.{disposition}.123").write_text("")
+    assert resume_plan(seg_dir, 0, "all", "2") == (2, [0, 1])
+    with pytest.raises(SystemExit) as err:
+        shards_to_resume(seg_dir, 3)
+    assert "shard 2: nothing on shared storage" in str(err.value)
+
+
+def test_resume_counts_the_marker_inside_a_complete_transfer(tmp_path):
+    """#40 review: a node-local producer killed after its transfer was complete (READY)
+    but before the move into place left its marker inside the transfer; the script
+    reported it as crashed. Control: an incomplete transfer doesn't count."""
+    seg_dir = tmp_path / "emb_segments"
+    (seg_dir / ".litkit-handoff-1").mkdir(parents=True)
+    (seg_dir / "producer_0.done").write_text("")
+    (seg_dir / ".litkit-handoff-1" / "producer_1.done").write_text("")
+    transfer = tmp_path / "sqlite" / ".litkit-handoff-1"
+    transfer.mkdir(parents=True)
+    with pytest.raises(SystemExit, match=r"shard\(s\) 1 have no completion marker"):
+        shards_to_resume(seg_dir, 2)
+    (transfer / "READY").write_text("x")
+    assert shards_to_resume(seg_dir, 2) == []
