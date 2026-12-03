@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS papers (
   doc_id TEXT,                      -- stable document identifier (pmcid or pmid or hash)
   pmid TEXT,
   pmcid TEXT,
+  doi TEXT,
+  year INTEGER,
+  authors TEXT,
+  journal TEXT,
   title TEXT,
   abstract TEXT,
   source_path TEXT,
@@ -46,6 +50,7 @@ CREATE TABLE IF NOT EXISTS chunks (
   ord INTEGER NOT NULL,
   text TEXT NOT NULL,
   page INTEGER,
+  section TEXT,
   in_index INTEGER DEFAULT 0,       -- 0=not yet in FAISS, 1=added
   FOREIGN KEY(paper_id) REFERENCES papers(id)
 );
@@ -68,10 +73,39 @@ CREATE UNIQUE INDEX IF NOT EXISTS papers_pmid_uq  ON papers(pmid)  WHERE pmid  <
 # Schema Migration
 # ---------------------------------------------------------------------------
 
+def table_columns(conn: sqlite3.Connection, table: str, schema: str = "main") -> set[str]:
+    """Return the set of column names present on `schema.table` without writing."""
+    return {row[1] for row in conn.execute(f"PRAGMA {schema}.table_info({table})")}
+
+
+def optional_paper_columns(
+    conn: sqlite3.Connection, schema: str = "main", alias: str = "p"
+) -> dict[str, str]:
+    """Return SQL expressions for optional `papers` columns, falling back to NULL on legacy DBs."""
+    cols = table_columns(conn, "papers", schema)
+    prefix = f"{alias}." if alias else ""
+    return {
+        name: (f"{prefix}{name}" if name in cols else "NULL")
+        for name in ("doc_id", "source_path", "doi", "year", "authors", "journal")
+    }
+
+
+def optional_chunk_columns(
+    conn: sqlite3.Connection, schema: str = "main", alias: str = "c"
+) -> dict[str, str]:
+    """Return SQL expressions for optional `chunks` columns, falling back to NULL on legacy DBs."""
+    cols = table_columns(conn, "chunks", schema)
+    prefix = f"{alias}." if alias else ""
+    return {
+        name: (f"{prefix}{name}" if name in cols else "NULL")
+        for name in ("page", "section")
+    }
+
+
 def citation_columns(conn: sqlite3.Connection, schema: str = "main") -> tuple[str, str]:
     """Select available citation fields without writing to old indexes or producer shards."""
-    paper_cols = {row[1] for row in conn.execute(f"PRAGMA {schema}.table_info(papers)")}
-    chunk_cols = {row[1] for row in conn.execute(f"PRAGMA {schema}.table_info(chunks)")}
+    paper_cols = table_columns(conn, "papers", schema)
+    chunk_cols = table_columns(conn, "chunks", schema)
     return ("p.source_path" if "source_path" in paper_cols else "NULL",
             "c.page" if "page" in chunk_cols else "NULL")
 
@@ -205,6 +239,11 @@ _ADDED_COLUMNS = (
     ("papers", "source_path", "TEXT"),
     ("chunks", "page", "INTEGER"),
     ("papers", "embedding_text", "TEXT"),
+    ("papers", "doi", "TEXT"),
+    ("papers", "year", "INTEGER"),
+    ("papers", "authors", "TEXT"),
+    ("papers", "journal", "TEXT"),
+    ("chunks", "section", "TEXT"),
 )
 
 
@@ -253,6 +292,12 @@ def ensure_in_index_columns(conn: sqlite3.Connection) -> None:
             raise
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS papers_doc_id_uq ON papers(doc_id) WHERE doc_id <> ''"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS papers_doi_lower ON papers(lower(doi)) WHERE doi <> ''"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS papers_year ON papers(year) WHERE year IS NOT NULL"
     )
     if not caller_transaction:
         commit_transaction(conn)

@@ -1843,6 +1843,27 @@ def main():
     if sys.version_info < (3, 10):
         sys.stderr.write("[env] Python >= 3.10 required.\n")
         sys.exit(2)
+
+    # Dispatch progressive retrieval subcommands before loading heavy dependencies.
+    _progressive_cmds = frozenset(
+        {
+            "search-papers",
+            "search-passages",
+            "retrieve",
+            "chunk-context",
+            "context",
+            "get-paper",
+            "paper",
+        }
+    )
+    if len(sys.argv) > 1 and sys.argv[1] in _progressive_cmds:
+        from litkit.retrieval.cli_commands import maybe_dispatch_progressive_cli
+
+        sub_rc = maybe_dispatch_progressive_cli(sys.argv[1:])
+        if sub_rc is not None:
+            if sub_rc != 0:
+                sys.exit(sub_rc)
+            return
     
     # NOTE: get_runtime() is called AFTER --offline handling so that HF_HUB_OFFLINE
     # is set before setup_environment() runs. See below after parse_args().
@@ -1853,7 +1874,15 @@ def main():
     global paper_seg_writer, chunk_seg_writer
 
     ap = argparse.ArgumentParser(
-        description="An air-gapped HPC two-stage RAG pipeline for the PMC-OA corpus"
+        description="An air-gapped HPC two-stage RAG pipeline for the PMC-OA corpus",
+        epilog=(
+            "Progressive retrieval subcommands (all support --json, --limit, --max-chars):\n"
+            "  litkit search-papers [query]   Stage-1 / metadata search with filters\n"
+            "  litkit search-passages <query> Hybrid, semantic, or exact lexical/FTS5 search\n"
+            "  litkit chunk-context <id> <ord> Neighboring chunks [ord - window .. ord + window]\n"
+            "  litkit get-paper <identifier>  Full metadata, abstract, and ordered sections/chunks"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
     ap.add_argument(
@@ -2207,6 +2236,23 @@ def main():
         action="store_true",
         help="Run retrieval only and print selected context; do not call an LLM.",
     )
+    ap.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured JSON output on stdout for retrieval-only queries (implies --no-llm when querying).",
+    )
+    ap.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Maximum number of passages to return (overrides --top-chunks when set).",
+    )
+    ap.add_argument(
+        "--max-chars",
+        type=int,
+        default=None,
+        help="Maximum total text characters in the returned retrieval payload.",
+    )
 
     # ═══════════════════════════════════════════════════════════════════════════
     # INVARIANT: parse_args() MUST come before _load_heavy_deps()
@@ -2221,6 +2267,21 @@ def main():
 
     if args.max_table_chars <= 0:
         sys.exit("[args] ERROR: --max-table-chars must be a positive integer.")
+    if args.limit is not None and args.limit < 0:
+        if args.json:
+            from litkit.retrieval.cli_commands import emit_cli_error
+
+            emit_cli_error("invalid_argument", "--limit must be >= 0.", as_json=True)
+        sys.exit("[args] ERROR: --limit must be >= 0.")
+    if args.max_chars is not None and args.max_chars <= 0:
+        if args.json:
+            from litkit.retrieval.cli_commands import emit_cli_error
+
+            emit_cli_error("invalid_argument", "--max-chars must be a positive integer.", as_json=True)
+        sys.exit("[args] ERROR: --max-chars must be a positive integer.")
+    if args.json:
+        args.quiet = True
+        args.no_llm = True
 
     # ivf_nlist_forced = "--ivf-nlist" in sys.argv
     seen_flags = {s.split("=", 1)[0] for s in sys.argv}
@@ -2591,26 +2652,62 @@ def main():
         )
 
         if not papers:
+            if args.json:
+                import json
+
+                print(
+                    json.dumps(
+                        {
+                            "query": question,
+                            "count": 0,
+                            "meta": {},
+                            "results": [],
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return
             _eprint(
                 "[info] no candidate papers found; consider enabling --allow-global-lexical or lowering --min-chunks-per-paper"
             )
             return
 
-    chunk_ids, meta = search_chunks_constrained(
-        question=question,
-        candidate_papers=papers,
-        k=int(args.top_chunks),
-        overshoot=int(args.overshoot),
-        nprobe=(int(args.nprobe) if args.nprobe is not None else None),
-        min_chunks_per_paper=args.min_chunks_per_paper,
-        lexical_cap=args.lexical_cap,
-        lexical_limit=args.lexical_limit,
-        allow_global_lexical=allow_global_lexical,
-        embedder=shared_chunk_embedder,
-        per_paper_cap=args.per_paper_cap,
-    )
+    effective_top_chunks = int(args.limit) if args.limit is not None else int(args.top_chunks)
+    if effective_top_chunks <= 0:
+        chunk_ids, meta = [], {}
+    else:
+        chunk_ids, meta = search_chunks_constrained(
+            question=question,
+            candidate_papers=papers,
+            k=effective_top_chunks,
+            overshoot=int(args.overshoot),
+            nprobe=(int(args.nprobe) if args.nprobe is not None else None),
+            min_chunks_per_paper=args.min_chunks_per_paper,
+            lexical_cap=args.lexical_cap,
+            lexical_limit=args.lexical_limit,
+            allow_global_lexical=allow_global_lexical,
+            embedder=shared_chunk_embedder,
+            per_paper_cap=args.per_paper_cap,
+        )
 
     if not chunk_ids:
+        if args.json:
+            import json
+
+            print(
+                json.dumps(
+                    {
+                        "query": question,
+                        "count": 0,
+                        "meta": meta,
+                        "results": [],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
         _eprint(
             "[info] no chunks found; consider lowering --min-chunks-per-paper or enabling --allow-global-lexical"
         )
@@ -2623,9 +2720,50 @@ def main():
     finally:
         conn.close()
 
+    if args.json:
+        import json
+
+        from litkit.retrieval.progressive import (
+            _apply_max_chars_to_passages,
+            format_citation_handle,
+        )
+
+        enriched = []
+        for ch in chunks:
+            item = dict(ch)
+            item["chunk_id"] = item["id"]
+            item["citation_handle"] = format_citation_handle(
+                item["paper_id"],
+                item["ord"],
+                pmcid=item.get("pmcid"),
+                pmid=item.get("pmid"),
+                doi=item.get("doi"),
+                source_path=item.get("source_path"),
+                page=item.get("page"),
+            )
+            enriched.append(item)
+        enriched = _apply_max_chars_to_passages(enriched, args.max_chars)
+        print(
+            json.dumps(
+                {
+                    "query": question,
+                    "count": len(enriched),
+                    "meta": meta,
+                    "results": enriched,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
     # If the user asked for retrieval only, print the context and exit
     if args.no_llm:
         from litkit.llm import pack_context as llm_pack_context, LLMConfig
+        if args.max_chars is not None:
+            from litkit.retrieval.progressive import _apply_max_chars_to_passages
+
+            chunks = _apply_max_chars_to_passages(chunks, args.max_chars)
         llm_cfg = LLMConfig.from_env_and_args(
             model=args.llm_model,
             base_url=args.openai_base_url,

@@ -93,6 +93,29 @@ litkit "What mechanisms are described in these papers?"
 | `--top-chunks N` | Chunks for LLM context (default: 30) |
 | `--no-llm` | Retrieval only, skip LLM call |
 | `--per-paper-cap N` | Max chunks per paper in context (default: 3) |
+| `--json` | Print retrieved passages as JSON (implies `--no-llm`) |
+| `--limit N` | Passages to return (overrides `--top-chunks`) |
+| `--max-chars N` | Cap on total passage text returned |
+
+### Progressive Retrieval
+
+Read-only commands for coding agents and scripts. Each takes `--json` (errors go to
+stderr as JSON with a `code` such as `not_found` or `index_not_built`), `--max-chars`
+and `--workspace`; see `litkit <command> --help`.
+
+| Command | Description |
+|--------|-------------|
+| `litkit search-papers [QUERY]` | Rank papers, or list them by metadata (`--year-from`, `--year-to`, `--author`, `--journal`, `--doi`, `--pmcid`, `--pmid`) |
+| `litkit search-passages QUERY` | `--mode hybrid` (default), `semantic`, or `exact` token search (`G12C`, `SHP-2`, `k_off`); `--section Methods` |
+| `litkit chunk-context PAPER ORD` | Chunks `ORD - window .. ORD + window` of one paper (`--window`, default 2) |
+| `litkit get-paper PAPER` | Metadata, abstract and ordered chunks (`--section`, `--no-include-tables`) |
+
+`PAPER` is a paper ID, PMCID, PMID, DOI, source path, or a citation handle such as
+`pmcid:PMC1234567#chunk:14`. `search-passages --mode exact` reads every passage (seconds
+per million chunks) and `search-papers --mode lexical` every paper; their default hybrid
+modes match exact tokens only within the Stage 1 shortlist.
+The same operations are available in Python as `litkit.retrieval.search_papers`,
+`search_passages`, `get_chunk_context` and `get_paper`.
 
 ### Performance Options
 

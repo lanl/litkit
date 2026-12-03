@@ -16,7 +16,7 @@ from pathlib import Path
 import faiss
 import pytest
 
-from conftest import CORPUS, downgrade_to_0_3_33, jats, write_tar
+from conftest import CORPUS, downgrade_to_0_3_33, jats, pubmed_xml, write_tar
 from litkit.index import faiss_load, kind_and_core
 
 RUNNER = Path(__file__).with_name("run_litkit_fake.py")
@@ -420,6 +420,63 @@ def test_update_upgrades_workspace_created_before_doc_id(built, corpus_dir):
 
 # The paper index type matters for #7: HNSW, the default, can't remove vectors.
 PAPER_INDEXES = ["flat", "hnsw"]
+
+
+def test_update_refreshes_metadata_of_a_revised_member(isolated_env, tmp_path):
+    """A member revised in place replaces the paper's title and metadata, not only its chunks."""
+    ws = isolated_env
+    tars = tmp_path / "tars"
+    tars.mkdir()
+
+    def article(title, doi, year, paragraph):
+        xml = jats(pmcid="PMC900001", title=title, abstract="Kinase assay.", paragraphs=[paragraph])
+        meta = f'<article-id pub-id-type="doi">{doi}</article-id>'
+        date = f'<pub-date pub-type="ppub"><year>{year}</year></pub-date>'
+        return xml.replace("<title-group>", meta + "<title-group>").replace(
+            "</title-group>", "</title-group>" + date
+        )
+
+    write_tar(tars / "a.tar", {"a/PMC900001.nxml": article("Old title", "10.1/old", 2001, "First.")})
+    _ok(litkit(ws, "--build-only", "--faiss-writer", "--tar-dir", str(tars), *FLAT))
+    write_tar(
+        tars / "a.tar",
+        {"a/PMC900001.nxml": article("Revised title", "10.1/new", 2002, "Second version.")},
+    )
+    (ws / "sqlite" / "build_checkpoint.json").unlink()
+    _ok(litkit(ws, "--build-only", "--faiss-writer", "--update", "--tar-dir", str(tars), *FLAT))
+
+    with _db(ws) as conn:
+        papers = conn.execute("SELECT title, doi, year FROM papers").fetchall()
+        body = conn.execute("SELECT text FROM chunks WHERE ord >= 0").fetchall()
+    assert papers == [("Revised title", "10.1/new", 2002)]
+    assert body == [("Second version.",)]
+
+
+def test_update_of_revised_member_keeps_a_pmid_owned_by_another_paper(isolated_env, tmp_path):
+    """A revision that gains another row's PMID is ingested, and the PMID stays with its owner."""
+    ws = isolated_env
+    tars = tmp_path / "tars"
+    tars.mkdir()
+    pubmed = pubmed_xml("900005", "PubMed record", "Abstract of the PubMed record.")
+
+    def tar(pmid, body):
+        article = jats(pmcid="PMC777777", pmid=pmid, title="PMC article", paragraphs=[body])
+        write_tar(tars / "a.tar", {"edge/pubmed.xml": pubmed, "x/PMC777777.nxml": article})
+
+    tar("", "ORIGINAL body.")
+    _ok(litkit(ws, "--build-only", "--faiss-writer", "--tar-dir", str(tars), *FLAT))
+    tar("900005", "REVISED body text.")
+    (ws / "sqlite" / "build_checkpoint.json").unlink()
+    _ok(litkit(ws, "--build-only", "--faiss-writer", "--update", "--tar-dir", str(tars), *FLAT))
+
+    with _db(ws) as conn:
+        papers = conn.execute("SELECT title, pmid, pmcid FROM papers ORDER BY title").fetchall()
+        body = conn.execute(
+            "SELECT c.text FROM chunks c JOIN papers p ON p.id = c.paper_id "
+            "WHERE p.pmcid = 'PMC777777' AND c.ord >= 0"
+        ).fetchall()
+    assert papers == [("PMC article", "", "PMC777777"), ("PubMed record", "900005", "")]
+    assert body == [("REVISED body text.",)]
 
 
 def _index_args(paper_index):
@@ -1699,3 +1756,174 @@ def test_workspace_stage1_mode_multi_node_producer_consumer(
     question, title = QUESTIONS[0]
     proc = _ok(litkit(ws, "--no-llm", question))
     assert title in proc.stdout
+
+
+def test_progressive_retrieval_cli_json_and_payload_bounds(tmp_path, monkeypatch):
+    """ADR 0006 (#46): end-to-end build with metadata/sections and JSON retrieval CLIs."""
+    tars = tmp_path / "tars"
+    tars.mkdir()
+    kras_xml = """<?xml version="1.0"?>
+    <article>
+      <front>
+        <journal-meta><journal-title-group><journal-title>Nature</journal-title></journal-title-group></journal-meta>
+        <article-meta>
+          <article-id pub-id-type="pmid">555001</article-id>
+          <article-id pub-id-type="pmcid">PMC555001</article-id>
+          <article-id pub-id-type="doi">10.1038/kras.2022.001</article-id>
+          <title-group><article-title>KRAS G12C covalent binding kinetics</article-title></title-group>
+          <contrib-group>
+            <contrib contrib-type="author"><name><surname>Hlavacek</surname><given-names>William S.</given-names></name></contrib>
+          </contrib-group>
+          <pub-date pub-type="ppub"><year>2022</year></pub-date>
+          <abstract><p>Kinetic characterization of KRAS G12C with SOS1 and SHP-2 inhibitors.</p></abstract>
+        </article-meta>
+      </front>
+      <body>
+        <sec><title>Introduction</title><p>Mutant KRAS G12C signals through RAF and MAPK.</p></sec>
+        <sec><title>Methods</title><p>SPR experiments determined Kd = 8 nM and k_off = 0.002 s^-1 for G12C.</p></sec>
+        <sec><title>Results</title>
+          <p>Co-targeting SHP-2 and SOS1 enhanced pathway suppression.</p>
+          <table-wrap>
+            <label>Table 2</label>
+            <caption><title>Measured binding constants</title></caption>
+            <table><thead><tr><th>Target</th><th>Kd</th></tr></thead><tbody><tr><td>G12C</td><td>8 nM</td></tr></tbody></table>
+          </table-wrap>
+        </sec>
+      </body>
+    </article>"""
+    pdf_xml = """<?xml version="1.0"?>
+    <article>
+      <front><article-meta>
+        <article-id pub-id-type="publisher-id" specific-use="corpus-source">notes/assay.pdf</article-id>
+        <title-group><article-title>Assay Manual</article-title></title-group>
+        <pub-date pub-type="ppub"><year>2020</year></pub-date>
+      </article-meta></front>
+      <body>
+        <sec sec-type="page"><label>6</label>
+          <p>Protocol for calibrating k_off measurements on page six.</p>
+        </sec>
+      </body>
+    </article>"""
+    write_tar(tars / "progressive.tar", {"kras.nxml": kras_xml, "assay.pdf.xml": pdf_xml})
+
+    ws = tmp_path / "ws"
+    _ok(
+        litkit(
+            ws,
+            "--build-only",
+            "--faiss-writer",
+            "--include-tables",
+            "--tar-dir",
+            str(tars),
+            *FLAT,
+        )
+    )
+
+    # Pure-SQLite commands must NEVER touch either embedder.
+    monkeypatch.setenv("FAKE_FORBID_PAPER_EMBEDDER", "1")
+    monkeypatch.setenv("FAKE_FORBID_CHUNK_EMBEDDER", "1")
+
+    # 1. search-papers --json with metadata filters
+    p_proc = _ok(
+        litkit(
+            ws,
+            "search-papers",
+            "--year-from",
+            "2021",
+            "--author",
+            "Hlavacek",
+            "--doi",
+            "10.1038/kras.2022.001",
+            "--json",
+        )
+    )
+    p_data = json.loads(p_proc.stdout)
+    assert p_data["count"] == 1
+    assert p_data["results"][0]["pmcid"] == "PMC555001"
+    assert p_data["results"][0]["year"] == 2022
+    assert p_data["results"][0]["journal"] == "Nature"
+    assert p_data["results"][0]["chunk_count"] == 5
+
+    # 2. search-passages --mode exact --section Methods --json
+    s_proc = _ok(
+        litkit(
+            ws,
+            "search-passages",
+            "k_off",
+            "--mode",
+            "exact",
+            "--section",
+            "Methods",
+            "--json",
+        )
+    )
+    s_data = json.loads(s_proc.stdout)
+    assert s_data["count"] == 1
+    hit = s_data["results"][0]
+    assert hit["section"] == "Methods"
+    assert hit["citation_handle"] == "pmcid:PMC555001#chunk:1"
+
+    # Exact mode across PDF yields file:...#p:6 handle
+    pdf_proc = _ok(
+        litkit(ws, "search-passages", "k_off", "--mode", "exact", "--limit", "5", "--json")
+    )
+    pdf_data = json.loads(pdf_proc.stdout)
+    assert any(r["citation_handle"] == "file:notes/assay.pdf#p:6" for r in pdf_data["results"])
+
+    # 3. chunk-context --window 1 --json
+    ctx_proc = _ok(
+        litkit(ws, "chunk-context", "PMC555001", "1", "--window", "1", "--json")
+    )
+    ctx_data = json.loads(ctx_proc.stdout)
+    assert [c["ord"] for c in ctx_data["chunks"]] == [0, 1, 2]
+    assert [c["section"] for c in ctx_data["chunks"]] == ["Introduction", "Methods", "Results"]
+    assert ctx_data["has_prev"] is True
+    assert ctx_data["has_next"] is True
+
+    # 4. get-paper --section / --no-include-tables --json
+    gp_proc = _ok(
+        litkit(ws, "get-paper", "10.1038/kras.2022.001", "--no-include-tables", "--json")
+    )
+    gp_data = json.loads(gp_proc.stdout)
+    assert gp_data["pmcid"] == "PMC555001"
+    assert "Table 2" in gp_data["available_sections"]
+    assert all(not c["is_table"] for c in gp_data["chunks"])
+
+    # Structured JSON error on stderr for missing paper
+    miss = litkit(ws, "get-paper", "PMC999999", "--json")
+    assert miss.returncode == 1
+    assert json.loads(miss.stderr)["error"]["code"] == "not_found"
+
+    # Structured JSON error on stderr for unbuilt workspace (does not create dirs)
+    empty_ws = tmp_path / "unbuilt_ws"
+    unbuilt = litkit(empty_ws, "search-passages", "G12C", "--mode", "exact", "--json")
+    assert unbuilt.returncode == 2
+    assert json.loads(unbuilt.stderr)["error"]["code"] == "index_not_built"
+    assert not (empty_ws / "sqlite").exists()
+
+    # Hybrid and legacy retrieval commands use chunk embedder (still no paper embedder for small corpus)
+    monkeypatch.delenv("FAKE_FORBID_CHUNK_EMBEDDER", raising=False)
+    hyb_proc = _ok(
+        litkit(
+            ws,
+            "search-passages",
+            "G12C Kd",
+            "--mode",
+            "hybrid",
+            "--limit",
+            "2",
+            "--max-chars",
+            "120",
+            "--json",
+        )
+    )
+    hyb_data = json.loads(hyb_proc.stdout)
+    assert 1 <= hyb_data["count"] <= 2
+    assert sum(len(r["text"]) for r in hyb_data["results"]) <= 120
+
+    # Legacy query CLI with --json --limit --max-chars
+    leg_proc = _ok(litkit(ws, "KRAS G12C", "--no-llm", "--json", "--limit", "2", "--max-chars", "150"))
+    leg_data = json.loads(leg_proc.stdout)
+    assert 1 <= leg_data["count"] <= 2
+    assert sum(len(r["text"]) for r in leg_data["results"]) <= 150
+    assert all("citation_handle" in r for r in leg_data["results"])

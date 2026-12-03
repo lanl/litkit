@@ -52,7 +52,7 @@ from litkit.db.connection import batch_transaction, commit_transaction
 from litkit.db.handoff import completed_checkpoint, merged_checkpoints, readable_database
 from litkit.db.queries import available_citation_ids
 from litkit.db.publication import read_publication
-from litkit.db.schema import ensure_paper_embedding_column
+from litkit.db.schema import ensure_in_index_columns, ensure_paper_embedding_column
 from litkit.db.sharding import producer_shard_lock
 from litkit.segments.metadata import verify_legacy_shard
 from litkit.build.helpers import (
@@ -596,8 +596,20 @@ def process_tar_files(
                         pmid, pmcid = available_citation_ids(canon_doc_id, pmid, pmcid, cur, merged)
                     if not existing_row:
                         cur.execute(
-                            "INSERT INTO papers(doc_id, pmid, pmcid, title, abstract, source_path) VALUES (?,?,?,?,?,?)",
-                            (canon_doc_id, pmid, pmcid, meta["title"], meta["abstract"], meta.get("source_path")),
+                            "INSERT INTO papers(doc_id, pmid, pmcid, doi, year, authors, journal, title, abstract, source_path) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            (
+                                canon_doc_id,
+                                pmid,
+                                pmcid,
+                                meta.get("doi"),
+                                meta.get("year"),
+                                meta.get("authors"),
+                                meta.get("journal"),
+                                meta["title"],
+                                meta["abstract"],
+                                meta.get("source_path"),
+                            ),
                         )
                         pid = cur.lastrowid
 
@@ -643,22 +655,59 @@ def process_tar_files(
                         paper_ids_buf.append(pid)
                         paper_texts_buf.append(previous_text if reuse_embedding else ta_ab)
                         paper_doc_ids_buf.append(canon_doc_id)
-                    if shard_revision:
+                    if shard_revision or (existing_row and seen_this_path):
+                        if not shard_revision:
+                            # A revised member may now carry an ID another row owns.
+                            pmid, pmcid = available_citation_ids(canon_doc_id, pmid, pmcid, cur, merged)
                         cur.execute(
                             "UPDATE papers SET title=?, abstract=?, source_path=?, embedding_text=?, "
+                            "doi=COALESCE(NULLIF(?, ''), doi), "
+                            "year=COALESCE(?, year), "
+                            "authors=COALESCE(NULLIF(?, ''), authors), "
+                            "journal=COALESCE(NULLIF(?, ''), journal), "
                             "pmid=COALESCE(NULLIF(pmid,''),?), pmcid=COALESCE(NULLIF(pmcid,''),?) WHERE id=?",
-                            (meta["title"], meta["abstract"], meta.get("source_path"),
-                             previous_text if reuse_embedding else ta_ab, pmid, pmcid, pid),
+                            (
+                                meta["title"],
+                                meta["abstract"],
+                                meta.get("source_path"),
+                                previous_text if reuse_embedding else ta_ab,
+                                meta.get("doi"),
+                                meta.get("year"),
+                                meta.get("authors"),
+                                meta.get("journal"),
+                                pmid,
+                                pmcid,
+                                pid,
+                            ),
+                        )
+                    elif existing_row:
+                        cur.execute(
+                            "UPDATE papers SET "
+                            "doi=COALESCE(NULLIF(doi, ''), ?), "
+                            "year=COALESCE(year, ?), "
+                            "authors=COALESCE(NULLIF(authors, ''), ?), "
+                            "journal=COALESCE(NULLIF(journal, ''), ?) WHERE id=?",
+                            (
+                                meta.get("doi"),
+                                meta.get("year"),
+                                meta.get("authors"),
+                                meta.get("journal"),
+                                pid,
+                            ),
                         )
 
                     body = pack_body(meta, chunk_target_chars, chunk_min_chars, chunk_overlap)
-                    proposed_chunks = [(-1, ta_ab, None)] if ta_ab else []
-                    proposed_chunks.extend((i, text, page) for i, (text, page) in enumerate(body))
+                    abstract_section = "Abstract" if ab else None
+                    proposed_chunks = [(-1, ta_ab, None, abstract_section)] if ta_ab else []
+                    proposed_chunks.extend(
+                        (i, item[0], item[1], getattr(item, "section", None))
+                        for i, item in enumerate(body)
+                    )
 
-                    for ord_i, text_i, page in proposed_chunks:
+                    for ord_i, text_i, page, section in proposed_chunks:
                         cur.execute(
-                            "INSERT INTO chunks(paper_id, ord, text, page) VALUES (?,?,?,?)",
-                            (pid, ord_i, text_i, page),
+                            "INSERT INTO chunks(paper_id, ord, text, page, section) VALUES (?,?,?,?,?)",
+                            (pid, ord_i, text_i, page, section),
                         )
                         cid = cur.lastrowid
                         chunk_ids_buf.append(cid)
@@ -739,6 +788,7 @@ def process_tar_files(
     )
     with owner_lock, ExitStack() as readers:
         merged = None
+        ensure_in_index_columns(conn)
         ensure_paper_embedding_column(conn)
         paper_output_dir = (
             (paper_seg_writer.outdir if paper_seg_writer is not None else chunk_seg_writer.outdir)

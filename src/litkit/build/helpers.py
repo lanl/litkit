@@ -72,17 +72,41 @@ def pack_paragraphs(
     return chunks
 
 
-def pack_body(meta: ArticleMeta, max_chars: int, min_chars: int, overlap_chars: int) -> list[tuple[str, int | None]]:
-    """Pack the body for indexing and training, keeping PDF overlap on one page."""
-    paragraphs = meta["paragraphs"] or ([meta["abstract"]] if meta["abstract"] else [])
-    pages = meta.get("paragraph_pages")
-    if not pages:
-        return [(text, None) for text in pack_paragraphs(paragraphs, max_chars, min_chars, overlap_chars)]
+class PackedChunk(tuple):
+    """A `(text, page)` 2-tuple that also carries an optional `section` attribute."""
 
-    chunks = []
-    for page, group in groupby(zip(pages, paragraphs, strict=True), key=lambda item: item[0]):
-        texts = [paragraph for _, paragraph in group]
-        chunks.extend((text, page) for text in pack_paragraphs(texts, max_chars, min_chars, overlap_chars))
+    section: str | None
+
+    def __new__(cls, text: str, page: int | None, section: str | None = None) -> PackedChunk:
+        obj = super().__new__(cls, (text, page))
+        obj.section = section
+        return obj
+
+
+def pack_body(meta: ArticleMeta, max_chars: int, min_chars: int, overlap_chars: int) -> list[PackedChunk]:
+    """Pack the body for indexing and training, keeping overlap within one page and section."""
+    body_paras = meta["paragraphs"]
+    if body_paras:
+        paragraphs = body_paras
+        pages = meta.get("paragraph_pages") or [None] * len(paragraphs)
+        sections = meta.get("paragraph_sections") or [None] * len(paragraphs)
+    elif meta["abstract"]:
+        paragraphs = [meta["abstract"]]
+        pages = [None]
+        sections = ["Abstract"]
+    else:
+        return []
+
+    chunks: list[PackedChunk] = []
+    for (page, section), group in groupby(
+        zip(pages, sections, paragraphs, strict=True),
+        key=lambda item: (item[0], item[1]),
+    ):
+        texts = [paragraph for _, _, paragraph in group]
+        chunks.extend(
+            PackedChunk(text, page, section)
+            for text in pack_paragraphs(texts, max_chars, min_chars, overlap_chars)
+        )
     return chunks
 
 
