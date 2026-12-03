@@ -9,6 +9,7 @@ import hashlib
 import io
 import os
 import re
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -54,7 +55,9 @@ def pytest_configure(config):
     # this covers module-scoped fixtures and imports that run before it.
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    os.environ["HF_HOME"] = tempfile.mkdtemp(prefix="litkit-test-hf-")
+    hf_home = tempfile.mkdtemp(prefix="litkit-test-hf-")
+    os.environ["HF_HOME"] = hf_home
+    config.add_cleanup(lambda: shutil.rmtree(hf_home, ignore_errors=True))
 
 
 @pytest.fixture(autouse=True)
