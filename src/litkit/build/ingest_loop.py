@@ -696,18 +696,23 @@ def process_tar_files(
                             ),
                         )
 
+                    bibliography = meta.get("references")
+                    cur.execute("UPDATE papers SET references_json=? WHERE id=?", (
+                        json.dumps(bibliography, ensure_ascii=False) if bibliography is not None else None, pid,
+                    ))
                     body = pack_body(meta, chunk_target_chars, chunk_min_chars, chunk_overlap)
                     abstract_section = "Abstract" if ab else None
-                    proposed_chunks = [(-1, ta_ab, None, abstract_section)] if ta_ab else []
+                    abstract_refs = tuple(dict.fromkeys(rid for _, _, rid in meta.get("abstract_citations", [])))
+                    proposed_chunks = [(-1, ta_ab, None, abstract_section, abstract_refs)] if ta_ab else []
                     proposed_chunks.extend(
-                        (i, item[0], item[1], getattr(item, "section", None))
+                        (i, item[0], item[1], getattr(item, "section", None), getattr(item, "citations", ()))
                         for i, item in enumerate(body)
                     )
 
-                    for ord_i, text_i, page, section in proposed_chunks:
+                    for ord_i, text_i, page, section, refs in proposed_chunks:
                         cur.execute(
-                            "INSERT INTO chunks(paper_id, ord, text, page, section) VALUES (?,?,?,?,?)",
-                            (pid, ord_i, text_i, page, section),
+                            "INSERT INTO chunks(paper_id, ord, text, page, section, cited_refs) VALUES (?,?,?,?,?,?)",
+                            (pid, ord_i, text_i, page, section, json.dumps(refs) if refs else None),
                         )
                         cid = cur.lastrowid
                         chunk_ids_buf.append(cid)

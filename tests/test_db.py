@@ -25,7 +25,7 @@ def _names(conn, kind):
 
 
 def test_init_db_creates_schema_and_pragmas(conn):
-    assert _names(conn, "table") == {"papers", "chunks", "files", "workspace_meta"}
+    assert _names(conn, "table") == {"papers", "chunks", "files", "workspace_meta", "citation_targets"}
     assert {
         "papers_pmcid_uq",
         "papers_pmid_uq",
