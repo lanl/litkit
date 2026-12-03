@@ -16,7 +16,11 @@ from typing import TYPE_CHECKING, Any
 import faiss
 import numpy as np
 
-from litkit.db.schema import citation_columns, get_stage1_mode
+from litkit.db.schema import (
+    get_stage1_mode,
+    optional_chunk_columns,
+    optional_paper_columns,
+)
 from litkit.frontload.cap import cap_chunks_per_paper
 from litkit.index import faiss_load_cached, faiss_present_ids
 from litkit.retrieval.helpers import (
@@ -327,15 +331,20 @@ def get_chunks(conn, ids: list[int]) -> list[dict[str, Any]]:
     
     Returns:
         List of dicts with keys:
-        id, paper_id, ord, text, paper_title, pmid, pmcid, source_path, page
+        id, paper_id, ord, text, paper_title, pmid, pmcid, source_path, page,
+        doi, year, authors, journal, section
     """
     if not ids:
         return []
     marks = ",".join("?" for _ in ids)
     cur = conn.cursor()
-    source_path, page = citation_columns(conn)
+    p_cols = optional_paper_columns(conn)
+    c_cols = optional_chunk_columns(conn)
     cur.execute(
-        f"""SELECT c.id, c.paper_id, c.ord, c.text, p.title, p.pmid, p.pmcid, {source_path}, {page}
+        f"""SELECT c.id, c.paper_id, c.ord, c.text, p.title, p.pmid, p.pmcid,
+                   {p_cols['source_path']}, {c_cols['page']},
+                   {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']},
+                   {c_cols['section']}
             FROM chunks c JOIN papers p ON p.id=c.paper_id
             WHERE c.id IN ({marks})""",
         ids,
@@ -357,5 +366,10 @@ def get_chunks(conn, ids: list[int]) -> list[dict[str, Any]]:
             "pmcid": row[6] or "",
             "source_path": row[7],
             "page": row[8],
+            "doi": row[9],
+            "year": row[10],
+            "authors": row[11],
+            "journal": row[12],
+            "section": row[13],
         })
     return out

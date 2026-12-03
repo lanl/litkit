@@ -67,6 +67,7 @@ _XML_EXTS = (".nxml", ".xml")
 _TAR_EXTS = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
 
 _PAGE_LABEL_RE = re.compile(r"[1-9][0-9]{0,8}")
+_YEAR_RE = re.compile(r"\b(1\d{3}|2\d{3})\b")
 _TEX_DOCUMENT_RE = re.compile(r"\\begin\{document\}(.*?)\\end\{document\}", re.DOTALL)
 _TEX_ENV_RE = re.compile(r"^\\begin\{[a-zA-Z*]+\}.*\\end\{[a-zA-Z*]+\}$", re.DOTALL)
 _BLOCK_TAGS = frozenset(
@@ -114,6 +115,11 @@ class ArticleMeta(TypedDict):
     paragraphs: list[str]
     source_path: NotRequired[str]
     paragraph_pages: NotRequired[list[int | None]]
+    paragraph_sections: NotRequired[list[str | None]]
+    doi: NotRequired[str]
+    year: NotRequired[int | None]
+    authors: NotRequired[str]
+    journal: NotRequired[str]
 
 
 @contextmanager
@@ -603,6 +609,86 @@ def _page_number_from_sec(section: etree._Element) -> int | None:
     return None
 
 
+def _parse_year_text(raw: str) -> int | None:
+    if not raw:
+        return None
+    m = _YEAR_RE.search(raw)
+    return int(m.group(1)) if m else None
+
+
+def _pub_date_priority(node: etree._Element) -> int:
+    pub_type = (
+        node.get("pub-type")
+        or node.get("date-type")
+        or node.get("publication-format")
+        or ""
+    ).strip().lower()
+    if pub_type in ("ppub", "pub", "print"):
+        return 0
+    if pub_type in ("epub", "electronic", "epub-ppub"):
+        return 1
+    if pub_type == "collection":
+        return 2
+    if pub_type == "pmc-release":
+        return 4
+    return 3
+
+
+def _extract_contrib_author(contrib: etree._Element) -> str:
+    ctype = (contrib.get("contrib-type") or "").strip().lower()
+    if ctype and ctype != "author":
+        return ""
+    for child in contrib:
+        tag = _localname(child.tag)
+        if tag in ("name", "string-name"):
+            surname = ""
+            given = ""
+            for part in child:
+                ptag = _localname(part.tag)
+                if ptag == "surname" and not surname:
+                    surname = _txt(part)
+                elif ptag == "given-names" and not given:
+                    given = _txt(part)
+            if surname and given:
+                return f"{surname}, {given}"
+            if surname or given:
+                return surname or given
+            if tag == "string-name":
+                text = _txt(child)
+                if text:
+                    return text
+        elif tag == "collab":
+            text = _txt(child)
+            if text:
+                return text
+    return ""
+
+
+def _extract_section_title(sec: etree._Element) -> str | None:
+    for child in sec:
+        if _localname(child.tag) == "title":
+            title = _extract_prose_text(child).strip()
+            if title:
+                return title
+            break
+    sec_type = (sec.get("sec-type") or "").strip()
+    if sec_type and sec_type.lower() != "page":
+        cleaned = " ".join(sec_type.replace("-", " ").replace("_", " ").split())
+        if cleaned:
+            return cleaned.title()
+    return None
+
+
+def _extract_table_section_label(tw: etree._Element) -> str:
+    for child in tw:
+        if _localname(child.tag) == "label":
+            label = _extract_prose_text(child).strip().rstrip(".:;").strip()
+            if label:
+                return label
+            break
+    return "Table"
+
+
 def parse_jats(
     tree: etree._ElementTree,
     member_name: str = "",
@@ -613,9 +699,11 @@ def parse_jats(
     """Parse JATS (N)XML article in a single lxml pass into metadata and body chunks.
 
     Extracts <tex-math> from <inline-formula> and <disp-formula> (attaching small
-    display equations to surrounding prose on the same page), optionally linearizes
-    <table-wrap> elements bounded by `max_table_chars`, attributes PDF content to
-    enclosing <sec sec-type="page"> physical page numbers, and excludes <ref-list>.
+    display equations to surrounding prose on the same page and section), optionally
+    linearizes <table-wrap> elements bounded by `max_table_chars`, populates optional
+    paper metadata (`doi`, `year`, `authors`, `journal`) and chunk `section` labels,
+    attributes PDF content to enclosing <sec sec-type="page"> physical page numbers,
+    and excludes <ref-list>.
     """
     root = tree.getroot()
     if root is None:
@@ -623,6 +711,12 @@ def parse_jats(
 
     pmid = ""
     pmcid = ""
+    doi = ""
+    year: int | None = None
+    best_year_prio = 99
+    authors_list: list[str] = []
+    journal_title = ""
+    journal_abbrev = ""
     title_from_group = ""
     title_fallback = ""
     abstract = ""
@@ -630,38 +724,58 @@ def parse_jats(
 
     paras: list[str] = []
     pages: list[int | None] = []
+    sections: list[str | None] = []
     prev_is_prose = False
     prev_page: int | None = None
+    prev_section: str | None = None
     pending_formula = ""
     pending_formula_page: int | None = None
+    pending_formula_section: str | None = None
 
     def _flush_pending_formula() -> None:
-        nonlocal pending_formula, pending_formula_page, prev_is_prose, prev_page
+        nonlocal pending_formula, pending_formula_page, pending_formula_section
+        nonlocal prev_is_prose, prev_page, prev_section
         if not pending_formula:
             return
         paras.append(pending_formula)
         pages.append(pending_formula_page)
+        sections.append(pending_formula_section)
         prev_is_prose = False
         prev_page = pending_formula_page
+        prev_section = pending_formula_section
         pending_formula = ""
         pending_formula_page = None
+        pending_formula_section = None
 
-    def _emit_item(text: str, page: int | None, *, is_prose: bool) -> None:
-        nonlocal prev_is_prose, prev_page
+    def _emit_item(
+        text: str, page: int | None, section: str | None, *, is_prose: bool
+    ) -> None:
+        nonlocal prev_is_prose, prev_page, prev_section
         paras.append(text)
         pages.append(page)
+        sections.append(section)
         prev_is_prose = is_prose
         prev_page = page
+        prev_section = section
 
     def _emit_table_wrap(tw: etree._Element, page: int | None) -> None:
         if not include_tables:
             return
         _flush_pending_formula()
+        table_section = _extract_table_section_label(tw)
         for seg in _linearize_table_wrap(tw, max_chars=max_table_chars):
-            _emit_item(seg, page, is_prose=False)
+            _emit_item(seg, page, table_section, is_prose=False)
 
-    def _walk_front(node: etree._Element, *, in_direct_article_meta: bool, in_title_group: bool) -> None:
-        nonlocal pmid, pmcid, title_from_group, title_fallback, abstract
+    def _walk_front(
+        node: etree._Element,
+        *,
+        in_direct_article_meta: bool,
+        in_article_meta: bool,
+        in_journal_meta: bool,
+        in_title_group: bool,
+    ) -> None:
+        nonlocal pmid, pmcid, doi, year, best_year_prio
+        nonlocal journal_title, journal_abbrev, title_from_group, title_fallback, abstract
         for child in node:
             tag = _localname(child.tag)
             if not tag:
@@ -672,6 +786,8 @@ def parse_jats(
                     pmid = "".join(child.itertext()).strip()
                 elif pub_type == "pmcid" and not pmcid:
                     pmcid = "".join(child.itertext()).strip()
+                elif pub_type == "doi" and not doi:
+                    doi = "".join(child.itertext()).strip()
                 if in_direct_article_meta and child.get("pub-id-type") == "publisher-id":
                     publisher_ids.append(child)
             elif tag == "article-title":
@@ -683,20 +799,54 @@ def parse_jats(
             elif tag == "abstract":
                 if not abstract:
                     abstract = _extract_prose_text(child)
+            elif tag == "pub-date" and in_article_meta:
+                prio = _pub_date_priority(child)
+                if prio < best_year_prio:
+                    cand_year: int | None = None
+                    for sub in child:
+                        stag = _localname(sub.tag)
+                        if stag == "year":
+                            cand_year = _parse_year_text("".join(sub.itertext()))
+                            if cand_year is not None:
+                                break
+                    if cand_year is None:
+                        cand_year = _parse_year_text("".join(child.itertext()))
+                    if cand_year is not None:
+                        year = cand_year
+                        best_year_prio = prio
+            elif tag == "contrib" and in_article_meta:
+                author = _extract_contrib_author(child)
+                if author:
+                    authors_list.append(author)
+            elif tag == "journal-title" and in_journal_meta:
+                if not journal_title:
+                    journal_title = _txt(child)
+            elif tag == "abbrev-journal-title" and in_journal_meta:
+                if not journal_abbrev:
+                    journal_abbrev = _txt(child)
             elif tag == "ref-list":
                 continue
             else:
-                next_meta = in_direct_article_meta or (
-                    tag == "article-meta" and _localname(node.tag) == "front" and node.getparent() is root
+                next_direct_meta = (
+                    tag == "article-meta"
+                    and _localname(node.tag) == "front"
+                    and node.getparent() is root
                 )
                 _walk_front(
                     child,
-                    in_direct_article_meta=next_meta and tag == "article-meta",
+                    in_direct_article_meta=next_direct_meta,
+                    in_article_meta=in_article_meta or tag == "article-meta",
+                    in_journal_meta=in_journal_meta or tag == "journal-meta",
                     in_title_group=(tag == "title-group"),
                 )
 
-    def _walk_body(node: etree._Element, current_page: int | None) -> None:
-        nonlocal pending_formula, pending_formula_page, prev_is_prose, prev_page
+    def _walk_body(
+        node: etree._Element,
+        current_page: int | None,
+        current_section: str | None,
+    ) -> None:
+        nonlocal pending_formula, pending_formula_page, pending_formula_section
+        nonlocal prev_is_prose, prev_page, prev_section
         for child in node:
             tag = _localname(child.tag)
             if not tag:
@@ -707,10 +857,26 @@ def parse_jats(
                 if child.get("sec-type") == "page":
                     _flush_pending_formula()
                     sec_page = _page_number_from_sec(child)
-                    _walk_body(child, sec_page)
+                    _walk_body(child, sec_page, current_section)
                     _flush_pending_formula()
                 else:
-                    _walk_body(child, current_page)
+                    sec_title = _extract_section_title(child)
+                    if sec_title:
+                        if (
+                            current_section
+                            and sec_title.lower() != current_section.lower()
+                            and not current_section.lower().endswith(f"> {sec_title.lower()}")
+                        ):
+                            next_section = f"{current_section} > {sec_title}"
+                        else:
+                            next_section = sec_title
+                    else:
+                        next_section = current_section
+                    if next_section != current_section:
+                        _flush_pending_formula()
+                    _walk_body(child, current_page, next_section)
+                    if next_section != current_section:
+                        _flush_pending_formula()
             elif tag == "p":
                 nested_tables: list[etree._Element] = []
                 text = _extract_prose_text(
@@ -718,13 +884,17 @@ def parse_jats(
                 )
                 if text:
                     if pending_formula:
-                        if pending_formula_page == current_page:
+                        if (
+                            pending_formula_page == current_page
+                            and pending_formula_section == current_section
+                        ):
                             text = f"{pending_formula} {text}"
                             pending_formula = ""
                             pending_formula_page = None
+                            pending_formula_section = None
                         else:
                             _flush_pending_formula()
-                    _emit_item(text, current_page, is_prose=True)
+                    _emit_item(text, current_page, current_section, is_prose=True)
                 for tw in nested_tables:
                     _emit_table_wrap(tw, current_page)
             elif tag == "disp-formula":
@@ -737,6 +907,7 @@ def parse_jats(
                         and paras
                         and prev_is_prose
                         and prev_page == current_page
+                        and prev_section == current_section
                         and len(paras[-1]) + 1 + len(eq)
                         <= CHUNK_TARGET_CHARS + SMALL_FORMULA_MAX_CHARS
                     ):
@@ -744,6 +915,7 @@ def parse_jats(
                     elif (
                         pending_formula
                         and pending_formula_page == current_page
+                        and pending_formula_section == current_section
                         and len(pending_formula) + 1 + len(eq) <= SMALL_FORMULA_MAX_CHARS
                     ):
                         pending_formula = f"{pending_formula} {eq}"
@@ -751,13 +923,14 @@ def parse_jats(
                         _flush_pending_formula()
                         pending_formula = eq
                         pending_formula_page = current_page
+                        pending_formula_section = current_section
                 else:
                     _flush_pending_formula()
-                    _emit_item(eq, current_page, is_prose=False)
+                    _emit_item(eq, current_page, current_section, is_prose=False)
             elif tag == "table-wrap":
                 _emit_table_wrap(child, current_page)
             else:
-                _walk_body(child, current_page)
+                _walk_body(child, current_page, current_section)
 
     def _walk_floats(node: etree._Element) -> None:
         if not include_tables:
@@ -772,15 +945,21 @@ def parse_jats(
                 _walk_floats(child)
 
     def _walk_root(node: etree._Element) -> None:
-        nonlocal pmid, pmcid, title_from_group, title_fallback, abstract
+        nonlocal pmid, pmcid, doi, title_from_group, title_fallback, abstract
         for child in node:
             tag = _localname(child.tag)
             if not tag or tag in ("back", "ref-list"):
                 continue
             if tag == "front":
-                _walk_front(child, in_direct_article_meta=False, in_title_group=False)
+                _walk_front(
+                    child,
+                    in_direct_article_meta=False,
+                    in_article_meta=False,
+                    in_journal_meta=False,
+                    in_title_group=False,
+                )
             elif tag == "body":
-                _walk_body(child, None)
+                _walk_body(child, None, None)
                 _flush_pending_formula()
             elif tag == "floats-group":
                 _walk_floats(child)
@@ -790,12 +969,20 @@ def parse_jats(
                     pmid = "".join(child.itertext()).strip()
                 elif pub_type == "pmcid" and not pmcid:
                     pmcid = "".join(child.itertext()).strip()
+                elif pub_type == "doi" and not doi:
+                    doi = "".join(child.itertext()).strip()
             elif tag == "article-title":
                 raw_title = "".join(child.itertext()).strip()
                 if not title_fallback:
                     title_fallback = raw_title
             elif tag == "title-group":
-                _walk_front(child, in_direct_article_meta=False, in_title_group=True)
+                _walk_front(
+                    child,
+                    in_direct_article_meta=False,
+                    in_article_meta=False,
+                    in_journal_meta=False,
+                    in_title_group=True,
+                )
             elif tag == "abstract":
                 if not abstract:
                     abstract = _extract_prose_text(child)
@@ -807,6 +994,8 @@ def parse_jats(
     title = title_from_group or title_fallback
     source = _source_path_from_nodes(publisher_ids, member_name)
     pdf = bool(source and source.lower().endswith(".pdf"))
+    journal = journal_title or journal_abbrev
+    authors = "; ".join(authors_list)
 
     meta: ArticleMeta = {
         "pmid": pmid,
@@ -819,6 +1008,16 @@ def parse_jats(
         meta["source_path"] = source
     if pdf:
         meta["paragraph_pages"] = pages
+    if any(s is not None for s in sections):
+        meta["paragraph_sections"] = sections
+    if doi:
+        meta["doi"] = doi
+    if year is not None:
+        meta["year"] = year
+    if authors:
+        meta["authors"] = authors
+    if journal:
+        meta["journal"] = journal
     return meta
 
 
@@ -831,13 +1030,70 @@ def parse_pubmed(tree: etree._ElementTree) -> ArticleMeta:
         '//*[local-name()="Article"]/*[local-name()="Abstract"]/*[local-name()="AbstractText"]'
     )
     abstract = " ".join([_txt(n) for n in abs_nodes]).strip()
-    return {
+    # The article's own IDs only: PubmedData/ReferenceList/Reference/ArticleIdList
+    # holds the DOIs of cited papers.
+    doi = (
+        xp(
+            'string(//*[local-name()="PubmedData"]/*[local-name()="ArticleIdList"]'
+            '/*[local-name()="ArticleId"][@IdType="doi"][1])'
+        ).strip()
+        or xp(
+            'string(//*[local-name()="Article"]/*[local-name()="ELocationID"][@EIdType="doi"][1])'
+        ).strip()
+    )
+    year_raw = (
+        xp('string(//*[local-name()="JournalIssue"]/*[local-name()="PubDate"]/*[local-name()="Year"][1])').strip()
+        or xp(
+            'string(//*[local-name()="JournalIssue"]/*[local-name()="PubDate"]/*[local-name()="MedlineDate"][1])'
+        ).strip()
+    )
+    year = _parse_year_text(year_raw)
+    journal = (
+        xp('string(//*[local-name()="Article"]/*[local-name()="Journal"]/*[local-name()="Title"][1])').strip()
+        or xp(
+            'string(//*[local-name()="Article"]/*[local-name()="Journal"]/*[local-name()="ISOAbbreviation"][1])'
+        ).strip()
+        or xp('string(//*[local-name()="MedlineJournalInfo"]/*[local-name()="MedlineTA"][1])').strip()
+    )
+    authors_list: list[str] = []
+    for author_el in xp('//*[local-name()="Article"]/*[local-name()="AuthorList"]/*[local-name()="Author"]'):
+        last = ""
+        fore = ""
+        initials = ""
+        collective = ""
+        for sub in author_el:
+            stag = _localname(sub.tag)
+            if stag == "LastName" and not last:
+                last = _txt(sub)
+            elif stag == "ForeName" and not fore:
+                fore = _txt(sub)
+            elif stag == "Initials" and not initials:
+                initials = _txt(sub)
+            elif stag == "CollectiveName" and not collective:
+                collective = _txt(sub)
+        if last and (fore or initials):
+            authors_list.append(f"{last}, {fore or initials}")
+        elif last:
+            authors_list.append(last)
+        elif collective:
+            authors_list.append(collective)
+
+    meta: ArticleMeta = {
         "pmid": pmid,
         "pmcid": "",
         "title": title or "",
         "abstract": abstract or "",
         "paragraphs": [],
     }
+    if doi:
+        meta["doi"] = doi
+    if year is not None:
+        meta["year"] = year
+    if authors_list:
+        meta["authors"] = "; ".join(authors_list)
+    if journal:
+        meta["journal"] = journal
+    return meta
 
 
 def parse_xml_fileobj(

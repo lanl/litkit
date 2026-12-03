@@ -18,9 +18,11 @@ from litkit.db.publication import unpublished_shards
 from litkit.db.queries import available_citation_ids
 from litkit.db.schema import (
     DEFAULT_STAGE1_MODE,
-    citation_columns,
+    ensure_in_index_columns,
     ensure_paper_embedding_column,
     get_recorded_stage1_mode,
+    optional_chunk_columns,
+    optional_paper_columns,
     paper_embedding_column,
     set_stage1_mode,
 )
@@ -218,9 +220,13 @@ def _merge_revised_papers(conn, shard, mapping, since):
         return 0
     join = f"LEFT JOIN {shard}.producer_revisions r ON r.paper_id=p.id" if has_revisions else ""
     sequence = "r.sequence" if has_revisions else "0"
+    p_cols = optional_paper_columns(conn, shard)
+    c_cols = optional_chunk_columns(conn, shard)
+    c_cols_bare = optional_chunk_columns(conn, shard, alias="")
     inserted = 0
     revisions = conn.execute(f"""
-        SELECT m.main_pid, p.id, dest.doc_id, p.pmid, p.pmcid, p.title, p.abstract, p.source_path,
+        SELECT m.main_pid, p.id, dest.doc_id, p.pmid, p.pmcid, p.title, p.abstract,
+               {p_cols['source_path']}, {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']},
                COALESCE(p.embedding_text, (SELECT c.text FROM {shard}.chunks c
                           WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id DESC LIMIT 1))
         FROM {shard}.papers p JOIN {mapping} m ON m.shard_pid=p.id
@@ -230,7 +236,21 @@ def _merge_revised_papers(conn, shard, mapping, since):
         -- is older than another alias which resolves to the same main paper.
         ORDER BY m.main_pid, (SELECT MAX(c.id) FROM {shard}.chunks c WHERE c.paper_id=p.id)
     """, (since,))
-    for main_id, local_id, doc_id, pmid, pmcid, title, abstract, source_path, embedding_text in revisions:
+    for (
+        main_id,
+        local_id,
+        doc_id,
+        pmid,
+        pmcid,
+        title,
+        abstract,
+        source_path,
+        doi,
+        year,
+        authors,
+        journal,
+        embedding_text,
+    ) in revisions:
         pmid, pmcid = available_citation_ids(doc_id, pmid, pmcid, conn)
         conn.execute("INSERT OR IGNORE INTO merged_paper_revisions(paper_id) VALUES (?)", (main_id,))
         conn.execute("""
@@ -238,18 +258,26 @@ def _merge_revised_papers(conn, shard, mapping, since):
                 (SELECT text FROM chunks WHERE paper_id=:id AND ord=-1 ORDER BY id DESC LIMIT 1)
             ) IS :input THEN in_index ELSE 0 END,
                 title=:title, abstract=:abstract, source_path=:source, embedding_text=:input,
+                doi=COALESCE(NULLIF(:doi,''), doi),
+                year=COALESCE(:year, year),
+                authors=COALESCE(NULLIF(:authors,''), authors),
+                journal=COALESCE(NULLIF(:journal,''), journal),
                 pmid=COALESCE(NULLIF(pmid,''), :pmid), pmcid=COALESCE(NULLIF(pmcid,''), :pmcid) WHERE id=:id
         """, {"title": title, "abstract": abstract, "source": source_path, "input": embedding_text,
+              "doi": doi, "year": year, "authors": authors, "journal": journal,
               "id": main_id, "pmid": pmid, "pmcid": pmcid})
         inserted += conn.execute(f"""
-            INSERT INTO chunks(paper_id, ord, text, page, in_index)
-            SELECT ?, c.ord, c.text, c.page, 0 FROM {shard}.chunks c WHERE c.paper_id=?
+            INSERT INTO chunks(paper_id, ord, text, page, section, in_index)
+            SELECT ?, c.ord, c.text, {c_cols['page']}, {c_cols['section']}, 0 FROM {shard}.chunks c WHERE c.paper_id=?
               AND NOT EXISTS (SELECT 1 FROM chunks m WHERE m.paper_id=? AND m.ord=c.ord)
         """, (main_id, local_id, main_id)).rowcount
-        source = conn.execute(f"SELECT text, page, ord FROM {shard}.chunks WHERE paper_id=?", (local_id,))
+        source = conn.execute(
+            f"SELECT text, {c_cols_bare['page']}, {c_cols_bare['section']}, ord FROM {shard}.chunks WHERE paper_id=?",
+            (local_id,),
+        )
         conn.executemany("UPDATE chunks SET in_index=CASE WHEN text=? THEN in_index ELSE 0 END, "
-                         "text=?, page=? WHERE paper_id=? AND ord=?",
-                         ((text, text, page, main_id, ordinal) for text, page, ordinal in source))
+                         "text=?, page=?, section=? WHERE paper_id=? AND ord=?",
+                         ((text, text, page, section, main_id, ordinal) for text, page, section, ordinal in source))
         obsolete = conn.execute(f"""
             SELECT id FROM chunks WHERE paper_id=? AND (
                 ord NOT IN (SELECT ord FROM {shard}.chunks WHERE paper_id=?)
@@ -268,6 +296,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
 def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
     if not shard_dbs:
         return {"papers": 0, "chunks": 0, "files": 0, "shards": 0}
+    ensure_in_index_columns(main_conn)
     ensure_paper_embedding_column(main_conn)
     
     _eprint(
@@ -332,7 +361,11 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 if main_mode is None and effective_shard is not None:
                     set_stage1_mode(main_conn, effective_shard)
                 
-                source_path, page = citation_columns(main_conn, shard_alias)
+                p_cols = optional_paper_columns(main_conn, shard_alias)
+                c_cols = optional_chunk_columns(main_conn, shard_alias)
+                source_path = p_cols["source_path"]
+                page = c_cols["page"]
+                section = c_cols["section"]
 
                 embedding_text = paper_embedding_column(main_conn, shard_alias)
 
@@ -340,9 +373,10 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 # Insert papers that don't already exist (by doc_id)
                 main_cur.execute(f"""
                     INSERT OR IGNORE INTO papers(
-                        doc_id, pmid, pmcid, title, abstract, source_path, embedding_text, in_index
+                        doc_id, pmid, pmcid, doi, year, authors, journal, title, abstract, source_path, embedding_text, in_index
                     )
-                    SELECT p.doc_id, p.pmid, p.pmcid, p.title, p.abstract, {source_path}, {embedding_text}, 0
+                    SELECT p.doc_id, p.pmid, p.pmcid, {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']},
+                           p.title, p.abstract, {source_path}, {embedding_text}, 0
                     FROM {shard_alias}.papers p
                     WHERE p.doc_id IS NOT NULL
                       AND p.doc_id != ''
@@ -382,8 +416,8 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 # Insert chunks with remapped paper_id
                 main_cur.execute("CREATE TABLE IF NOT EXISTS merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
                 main_cur.execute(f"""
-                    INSERT OR IGNORE INTO chunks(paper_id, ord, text, page, in_index)
-                    SELECT pm.main_pid, c.ord, c.text, {page}, 0
+                    INSERT OR IGNORE INTO chunks(paper_id, ord, text, page, section, in_index)
+                    SELECT pm.main_pid, c.ord, c.text, {page}, {section}, 0
                     FROM {shard_alias}.chunks c
                     JOIN {temp_map_table} pm ON pm.shard_pid = c.paper_id
                     WHERE NOT pm.new_alias AND pm.main_pid NOT IN (SELECT paper_id FROM merged_paper_revisions)

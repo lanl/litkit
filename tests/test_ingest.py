@@ -805,3 +805,135 @@ def test_parse_jats_floats_group_tables_and_nested_elements():
     assert "Table F1: Floated Results" in meta_on["paragraphs"][2]
     assert "| AUC | 0.98 |" in meta_on["paragraphs"][2]
     assert all("Floated figure ignored" not in para for para in meta_on["paragraphs"])
+
+
+def test_parse_jats_extracts_metadata_and_chunk_sections():
+    from litkit.build.helpers import pack_body
+
+    xml = """<article>
+      <front>
+        <journal-meta>
+          <journal-title-group>
+            <journal-title>Biophysical Journal</journal-title>
+          </journal-title-group>
+        </journal-meta>
+        <article-meta>
+          <article-id pub-id-type="pmid">34567890</article-id>
+          <article-id pub-id-type="pmcid">PMC8765432</article-id>
+          <article-id pub-id-type="doi">10.1016/j.bpj.2022.05.012</article-id>
+          <title-group><article-title>KRAS G12C kinetics</article-title></title-group>
+          <contrib-group>
+            <contrib contrib-type="author">
+              <name><surname>Hlavacek</surname><given-names>William S.</given-names></name>
+            </contrib>
+            <contrib contrib-type="author">
+              <collab>Signaling Consortium</collab>
+            </contrib>
+            <contrib contrib-type="editor">
+              <name><surname>Ignored</surname><given-names>Ed</given-names></name>
+            </contrib>
+          </contrib-group>
+          <pub-date pub-type="pmc-release"><year>2024</year></pub-date>
+          <pub-date pub-type="epub"><year>2022</year></pub-date>
+          <pub-date pub-type="ppub"><year>2023</year></pub-date>
+          <abstract><p>Summary of G12C and SOS1 interactions.</p></abstract>
+        </article-meta>
+      </front>
+      <body>
+        <sec><title>Introduction</title><p>Intro paragraph about KRAS.</p></sec>
+        <sec><title>Methods</title>
+          <p>General methods text.</p>
+          <sec><title>SPR Assay</title><p>Measured Kd and k_off values.</p></sec>
+        </sec>
+        <sec sec-type="results">
+          <p>Results paragraph with sec-type fallback.</p>
+          <table-wrap>
+            <label>Table 2.</label>
+            <caption><title>Kinetic constants</title></caption>
+            <table><thead><tr><th>Mutant</th><th>Kd</th></tr></thead><tbody><tr><td>G12C</td><td>12 nM</td></tr></tbody></table>
+          </table-wrap>
+        </sec>
+      </body>
+    </article>"""
+
+    meta = parse_xml_fileobj(io.BytesIO(xml.encode("utf-8")), "kras.nxml", include_tables=True)
+    assert meta is not None
+    assert meta["doi"] == "10.1016/j.bpj.2022.05.012"
+    # ppub (2023) takes precedence over epub (2022) and pmc-release (2024)
+    assert meta["year"] == 2023
+    assert meta["authors"] == "Hlavacek, William S.; Signaling Consortium"
+    assert meta["journal"] == "Biophysical Journal"
+    assert meta["paragraph_sections"] == [
+        "Introduction",
+        "Methods",
+        "Methods > SPR Assay",
+        "Results",
+        "Table 2",
+    ]
+
+    packed = pack_body(meta, max_chars=1200, min_chars=300, overlap_chars=50)
+    # Section boundaries are preserved so short sections never merge across headings or tables.
+    assert [c.section for c in packed] == [
+        "Introduction",
+        "Methods",
+        "Methods > SPR Assay",
+        "Results",
+        "Table 2",
+    ]
+    # Backward-compatible 2-tuple unpacking still works.
+    assert [(text, page) for text, page in packed][0][1] is None
+
+
+def test_parse_pubmed_extracts_optional_metadata():
+    xml = """<?xml version="1.0"?>
+    <PubmedArticleSet><PubmedArticle>
+      <MedlineCitation>
+        <PMID>990011</PMID>
+        <Article>
+          <Journal>
+            <JournalIssue><PubDate><Year>2020</Year></PubDate></JournalIssue>
+            <Title>Journal of Biological Chemistry</Title>
+          </Journal>
+          <ArticleTitle>SHP-2 phosphatase dynamics</ArticleTitle>
+          <Abstract><AbstractText>SHP-2 binds pTyr.</AbstractText></Abstract>
+          <AuthorList>
+            <Author><LastName>Doe</LastName><ForeName>Jane</ForeName></Author>
+          </AuthorList>
+        </Article>
+      </MedlineCitation>
+      <PubmedData>
+        <ArticleIdList>
+          <ArticleId IdType="doi">10.1074/jbc.2020.12345</ArticleId>
+        </ArticleIdList>
+      </PubmedData>
+    </PubmedArticle></PubmedArticleSet>"""
+    meta = _parse(xml)
+    assert meta is not None
+    assert meta["pmid"] == "990011"
+    assert meta["doi"] == "10.1074/jbc.2020.12345"
+    assert meta["year"] == 2020
+    assert meta["authors"] == "Doe, Jane"
+    assert meta["journal"] == "Journal of Biological Chemistry"
+
+
+def test_parse_pubmed_ignores_doi_of_cited_reference():
+    xml = """<?xml version="1.0"?>
+    <PubmedArticleSet><PubmedArticle>
+      <MedlineCitation>
+        <PMID>30000001</PMID>
+        <Article>
+          <ArticleTitle>Citing</ArticleTitle>
+          <ELocationID EIdType="doi">10.9999/own.2018.1</ELocationID>
+          <Abstract><AbstractText>A.</AbstractText></Abstract>
+        </Article>
+      </MedlineCitation>
+      <PubmedData>
+        <ArticleIdList><ArticleId IdType="pubmed">30000001</ArticleId></ArticleIdList>
+        <ReferenceList><Reference><Citation>x</Citation>
+          <ArticleIdList><ArticleId IdType="doi">10.1111/cited.2010.7</ArticleId></ArticleIdList>
+        </Reference></ReferenceList>
+      </PubmedData>
+    </PubmedArticle></PubmedArticleSet>"""
+    meta = _parse(xml)
+    assert meta is not None
+    assert meta["doi"] == "10.9999/own.2018.1"
