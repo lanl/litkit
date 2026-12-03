@@ -25,6 +25,8 @@ def _make_paper_embedder():
 
 
 def _make_chunk_embedder(devices="auto", *, workers=1, force_devices=False):
+    if os.environ.get("FAKE_FORBID_CHUNK_EMBEDDER") == "1":
+        raise AssertionError("make_chunk_embedder() was called when forbidden")
     return FakeEmbedder(DIM), {"type": "chunk", "impl": "fake", "dim": DIM}
 
 
