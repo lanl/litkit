@@ -120,9 +120,13 @@ def _load_internal_modules() -> SimpleNamespace:
     )
     from litkit.ingest import is_uncompressed_tar, shard_filter
     from litkit.db import (
+        DEFAULT_STAGE1_MODE as db_default_stage1_mode,
         init_db as db_init_db,
         init_shard_db as db_init_shard_db,
         connect_db as db_connect_db,
+        get_recorded_stage1_mode as db_get_recorded_stage1_mode,
+        get_stage1_mode as db_get_stage1_mode,
+        set_stage1_mode as db_set_stage1_mode,
         shard_db_path as db_shard_db_path,
         chunk_ids_to_paper_ids as db_chunk_ids_to_paper_ids,
         flush_pending_marks as db_flush_pending_marks,
@@ -158,9 +162,13 @@ def _load_internal_modules() -> SimpleNamespace:
         is_uncompressed_tar=is_uncompressed_tar,
         shard_filter=shard_filter,
         # DB
+        db_default_stage1_mode=db_default_stage1_mode,
         db_init_db=db_init_db,
         db_init_shard_db=db_init_shard_db,
         db_connect_db=db_connect_db,
+        db_get_recorded_stage1_mode=db_get_recorded_stage1_mode,
+        db_get_stage1_mode=db_get_stage1_mode,
+        db_set_stage1_mode=db_set_stage1_mode,
         db_shard_db_path=db_shard_db_path,
         db_chunk_ids_to_paper_ids=db_chunk_ids_to_paper_ids,
         db_flush_pending_marks=db_flush_pending_marks,
@@ -780,6 +788,9 @@ CKPT_EVERY = 500  # checkpoint scan progress every N processed files
 BODY_MIN_CHARS = 300
 CHUNK_TARGET_CHARS = 1200
 CHUNK_OVERLAP_CHARS = 200
+MAX_TABLE_CHARS_DEFAULT = 4000
+STAGE1_MODES = ("specter2", "mpnet", "none")
+DEFAULT_STAGE1_MODE = "specter2"
 BATCH_TRAIN_FLUSH = int(
     os.environ.get("LITKIT_TRAIN_FLUSH", "4000")
 )  # how many training chunks per embed flush
@@ -983,9 +994,58 @@ def _auto_top_papers() -> int:
 # Use seg_load_checkpoint() and seg_save_checkpoint() from imports above.
 
 
+def _read_workspace_stage1_mode(db_path: Path) -> str | None:
+    """Read workspace stage1_mode using stdlib sqlite3 without loading heavy deps."""
+    if not db_path.is_file():
+        return None
+    import sqlite3
+
+    from litkit.db.handoff import readable_database
+
+    try:
+        timeout_ms = int(
+            os.environ.get("LITKIT_SQLITE_BUSY_TIMEOUT_MS", str(DEFAULT_BUSY_TIMEOUT_MS))
+        )
+    except ValueError:
+        timeout_ms = DEFAULT_BUSY_TIMEOUT_MS
+
+    with readable_database(db_path) as conn:
+        conn.execute(f"PRAGMA busy_timeout={timeout_ms};")
+        try:
+            row = conn.execute(
+                "SELECT value FROM workspace_meta WHERE key = 'stage1_mode'"
+            ).fetchone()
+        except sqlite3.OperationalError as err:
+            if "no such table" in str(err).lower():
+                return None
+            raise
+    if row is None or row[0] is None:
+        return None
+    mode = str(row[0]).strip().lower()
+    if mode not in STAGE1_MODES:
+        raise SystemExit(
+            f"[stage1] ERROR: unsupported workspace stage1_mode={row[0]!r}; "
+            f"expected one of {', '.join(STAGE1_MODES)}."
+        )
+    return mode
+
+
+def _vector_store_ready() -> bool:
+    """Return True if the workspace has all files needed for its Stage-1 mode."""
+    get_runtime()
+    if not (DB_PATH.exists() and CHUNK_INDEX_PATH.exists()):
+        return False
+    if PAPER_INDEX_PATH.exists():
+        return True
+    return _read_workspace_stage1_mode(DB_PATH) == "none"
+
+
 def iter_tar_articles(
     tar_path: Path,
     parse_workers: int = 8,
+    *,
+    include_tables: bool = False,
+    max_table_chars: int = MAX_TABLE_CHARS_DEFAULT,
 ) -> Iterator[tuple["TarMemberMeta | SimpleNamespace", "ArticleMeta"]]:
     """Unified iterator over articles in a tar file.
     
@@ -1005,13 +1065,23 @@ def iter_tar_articles(
         from litkit.progress import is_quiet
         if not is_quiet():
             _eprint(f"[scan] using parallel XML parsing ({parse_workers} workers) for {tar_path.name}")
-        for member_meta, article_meta in d.parallel_iter_tar_articles(tar_path, workers=parse_workers):
+        for member_meta, article_meta in d.parallel_iter_tar_articles(
+            tar_path,
+            workers=parse_workers,
+            include_tables=include_tables,
+            max_table_chars=max_table_chars,
+        ):
             yield member_meta, article_meta
     else:
         # Sequential path for compressed tars (or when parallel disabled)
         for tarinfo, fobj in d.iter_tar_xml_streams(tar_path):
             try:
-                article_meta = d.parse_xml_fileobj(fobj, tarinfo.name)
+                article_meta = d.parse_xml_fileobj(
+                    fobj,
+                    tarinfo.name,
+                    include_tables=include_tables,
+                    max_table_chars=max_table_chars,
+                )
                 if article_meta is not None:
                     # Wrap TarInfo in SimpleNamespace for consistent interface
                     member_meta = SimpleNamespace(
@@ -1093,8 +1163,7 @@ def _build_or_update_indices(args):
     
     if not explicit_build_requested:
         # Query-only run: skip heavy deps if store is already complete
-        store_complete = DB_PATH.exists() and PAPER_INDEX_PATH.exists() and CHUNK_INDEX_PATH.exists()
-        if store_complete:
+        if _vector_store_ready():
             return  # fast path for queries - no heavy deps needed
         # Store incomplete but no explicit build mode → fall through to load deps
         # and attempt to detect if we need to build (backward compat for bare runs)
@@ -1182,8 +1251,58 @@ def _build_or_update_indices(args):
     if args.faiss_writer and (not args.rebuild or args.init_indices_only):
         _recover_writer_batch(conn)
 
+    def _resolve_build_stage1_mode(*, persist: bool) -> str:
+        requested = getattr(args, "stage1_mode", None)
+        if args.rebuild and not args.init_indices_only:
+            return requested or DEFAULT_STAGE1_MODE
+
+        recorded = d.db_get_recorded_stage1_mode(conn)
+        has_papers = conn.execute("SELECT 1 FROM papers LIMIT 1").fetchone() is not None
+        existing_mode: str | None = recorded
+        if existing_mode is None and has_papers:
+            existing_mode = DEFAULT_STAGE1_MODE
+        if existing_mode is None and args.embed_producer:
+            main_path = Path(os.environ.get("LITKIT_MERGED_DB", SQLITE_DIR / "litkit.sqlite3"))
+            if main_path.is_file():
+                existing_mode = _read_workspace_stage1_mode(main_path)
+                if existing_mode is None:
+                    # Check if an older main DB already has papers without workspace_meta.
+                    import sqlite3
+
+                    from litkit.db.handoff import readable_database
+
+                    with readable_database(main_path) as mdb:
+                        try:
+                            if mdb.execute("SELECT 1 FROM papers LIMIT 1").fetchone():
+                                existing_mode = DEFAULT_STAGE1_MODE
+                        except sqlite3.OperationalError as err:
+                            if "no such table" not in str(err).lower():
+                                raise
+
+        if existing_mode is not None:
+            if requested is not None and requested != existing_mode:
+                conn.close()
+                raise SystemExit(
+                    f"[stage1] ERROR: workspace uses stage1_mode={existing_mode!r}; "
+                    f"cannot switch to {requested!r} without --rebuild."
+                )
+            effective = existing_mode
+        else:
+            effective = requested or DEFAULT_STAGE1_MODE
+
+        if persist and recorded != effective:
+            d.db_set_stage1_mode(conn, effective)
+            conn.commit()
+        return effective
+
     if args.init_indices_only:
-        for table, path in (("papers", PAPER_INDEX_PATH), ("chunks", CHUNK_INDEX_PATH)):
+        stage1_mode = _resolve_build_stage1_mode(persist=True)
+        checked_tables = (
+            (("chunks", CHUNK_INDEX_PATH),)
+            if stage1_mode == "none"
+            else (("papers", PAPER_INDEX_PATH), ("chunks", CHUNK_INDEX_PATH))
+        )
+        for table, path in checked_tables:
             if not path.exists() and conn.execute(f"SELECT 1 FROM {table} WHERE in_index=1 LIMIT 1").fetchone():
                 conn.close()
                 raise SystemExit(
@@ -1200,6 +1319,7 @@ def _build_or_update_indices(args):
             efsearch=args.efsearch,
             ivf_nlist=args.ivf_nlist,
             pq_m=args.pq_m,
+            stage1_mode=stage1_mode,
             paper_index_path=PAPER_INDEX_PATH,
             chunk_index_path=CHUNK_INDEX_PATH,
             faiss_lock=FAISS_LOCK,
@@ -1211,7 +1331,26 @@ def _build_or_update_indices(args):
     if args.consume_only:
         if not args.faiss_writer:
             raise ValueError("--consume-only requires --faiss-writer")
-        
+
+        requested = getattr(args, "stage1_mode", None)
+        if requested is not None:
+            recorded = d.db_get_recorded_stage1_mode(conn)
+            has_papers = conn.execute("SELECT 1 FROM papers LIMIT 1").fetchone() is not None
+            existing_mode = (
+                recorded
+                if recorded is not None
+                else (DEFAULT_STAGE1_MODE if has_papers else None)
+            )
+            if existing_mode is not None and requested != existing_mode:
+                conn.close()
+                raise SystemExit(
+                    f"[stage1] ERROR: workspace uses stage1_mode={existing_mode!r}; "
+                    f"cannot consume with {requested!r}."
+                )
+            if recorded is None:
+                d.db_set_stage1_mode(conn, requested)
+                conn.commit()
+
         seg_dir = args.embed_outdir or EMBED_SEGMENTS_DIR
         completed = build_run_consume_only_mode(
             conn,
@@ -1229,15 +1368,22 @@ def _build_or_update_indices(args):
             sys.exit(1)
         return  # Success - end consume-only mode
 
+    stage1_mode = _resolve_build_stage1_mode(persist=not args.rebuild)
+
     # Embedders
-    paper_embedder, _paper_cfg = d.make_paper_embedder()
     chunk_embedder, _chunk_cfg = d.make_chunk_embedder(
         devices=args.embed_devices,
         workers=args.embed_workers,
         force_devices=args.force_embed_devices,
     )
+    if stage1_mode == "specter2":
+        paper_embedder, _paper_cfg = d.make_paper_embedder()
+    elif stage1_mode == "mpnet":
+        paper_embedder = chunk_embedder
+    else:
+        paper_embedder = None
 
-    paper_dim = getattr(paper_embedder, "dim", None) or 768
+    paper_dim = (getattr(paper_embedder, "dim", None) or 768) if paper_embedder is not None else 768
     chunk_dim = chunk_embedder.dim
 
     # Prepare / open FAISS indices
@@ -1295,7 +1441,8 @@ def _build_or_update_indices(args):
         # Confirm before destructive actions
         _confirm_rebuild(conn)
         _eprint(
-            "[rebuild] hard reset: deleting FAISS indices, clearing DB tables, removing checkpoint"
+            f"[rebuild] hard reset (stage1_mode={stage1_mode}): "
+            "deleting FAISS indices, clearing DB tables, removing checkpoint"
         )
         # wipe tables (DELETE in transaction, VACUUM outside)
         from litkit.build.publication import reset_publication
@@ -1305,6 +1452,7 @@ def _build_or_update_indices(args):
             reset_publication(conn, SQLITE_DIR, seg_dir)
             for table in ("chunks", "papers", "files"):
                 cur.execute(f"DELETE FROM {table}")
+            d.db_set_stage1_mode(conn, stage1_mode)
             for path in (PAPER_INDEX_PATH, CHUNK_INDEX_PATH, CHUNK_TRAINED_FLAG, CKPT_PATH):
                 path.unlink(missing_ok=True)
 
@@ -1331,19 +1479,22 @@ def _build_or_update_indices(args):
         chunk_index = None
         needs_training = False
     else:
-        # PAPER index (load existing or create new)
-        paper_index = build_load_or_create_paper_index(
-            paper_index_path=PAPER_INDEX_PATH,
-            faiss_lock_path=FAISS_LOCK,
-            db_lock_path=DB_LOCK,
-            FileLock=FileLock,
-            paper_dim=paper_dim,
-            papers_index=args.papers_index,
-            hnsw_m=args.hnsw_m,
-            efconstruction=args.efconstruction,
-            efsearch=args.efsearch,
-            is_faiss_writer=args.faiss_writer,
-        )
+        # PAPER index (load existing or create new; skipped when stage1_mode='none')
+        if stage1_mode == "none":
+            paper_index = None
+        else:
+            paper_index = build_load_or_create_paper_index(
+                paper_index_path=PAPER_INDEX_PATH,
+                faiss_lock_path=FAISS_LOCK,
+                db_lock_path=DB_LOCK,
+                FileLock=FileLock,
+                paper_dim=paper_dim,
+                papers_index=args.papers_index,
+                hnsw_m=args.hnsw_m,
+                efconstruction=args.efconstruction,
+                efsearch=args.efsearch,
+                is_faiss_writer=args.faiss_writer,
+            )
 
         # CHUNK index - load existing or create new
         chunk_index, needs_training = build_load_or_create_chunk_index(
@@ -1358,6 +1509,9 @@ def _build_or_update_indices(args):
             pq_m=args.pq_m,
             is_faiss_writer=args.faiss_writer,
         )
+
+    include_tables = bool(getattr(args, "include_tables", False))
+    max_table_chars = int(getattr(args, "max_table_chars", MAX_TABLE_CHARS_DEFAULT))
 
     # If IVF-PQ needs training, run training pass (one-time)
     if needs_training:
@@ -1382,6 +1536,8 @@ def _build_or_update_indices(args):
             ),
             chunk_min_chars=int(getattr(args, "chunk_min_chars", BODY_MIN_CHARS)),
             chunk_overlap=int(getattr(args, "chunk_overlap", CHUNK_OVERLAP_CHARS)),
+            include_tables=include_tables,
+            max_table_chars=max_table_chars,
             chunk_embed_bs=args.chunk_embed_bs,
             train_samples=TRAIN_CHUNK_SAMPLES,
             batch_train_flush=BATCH_TRAIN_FLUSH,
@@ -1421,6 +1577,7 @@ def _build_or_update_indices(args):
     ckpt_shard_id = args.shard_id if args.embed_producer else None
 
     # Process all tar files using the extracted module function
+    active_paper_seg_writer = None if stage1_mode == "none" else paper_seg_writer
     paper_index, chunk_index, papers_added_total, chunks_added_total = build_process_tar_files(
         tar_paths=tar_paths,
         conn=conn,
@@ -1428,7 +1585,7 @@ def _build_or_update_indices(args):
         chunk_embedder=chunk_embedder,
         paper_index=paper_index,
         chunk_index=chunk_index,
-        paper_seg_writer=paper_seg_writer,
+        paper_seg_writer=active_paper_seg_writer,
         chunk_seg_writer=chunk_seg_writer,
         ckpt_path=CKPT_PATH,
         ckpt_lock=CKPT_LOCK,
@@ -1453,6 +1610,8 @@ def _build_or_update_indices(args):
         ckpt_shard_id=ckpt_shard_id,
         _producer_locked=args.embed_producer,
         parse_workers=args.parse_workers,
+        include_tables=include_tables,
+        max_table_chars=max_table_chars,
     )
 
     # Final commit + ensure on-disk indices are current *before* sanity
@@ -1471,10 +1630,13 @@ def _build_or_update_indices(args):
 
         if args.consume_segments and seg_dir and Path(seg_dir).exists():
             # Ingest segments - functions handle IDMap2 wrapping and return the (possibly wrapped) index
-            paper_index, p_added = d.seg_ingest_paper_segments(
-                conn, paper_index, seg_dir, FAISS_LOCK, PAPER_INDEX_PATH, DB_LOCK,
-                FileLock=FileLock, errors=segment_errors
-            )
+            if stage1_mode == "none" or paper_index is None:
+                p_added = 0
+            else:
+                paper_index, p_added = d.seg_ingest_paper_segments(
+                    conn, paper_index, seg_dir, FAISS_LOCK, PAPER_INDEX_PATH, DB_LOCK,
+                    FileLock=FileLock, errors=segment_errors
+                )
             chunk_index, c_added = d.seg_ingest_chunk_segments(
                 conn, chunk_index, seg_dir, FAISS_LOCK, CHUNK_INDEX_PATH, DB_LOCK,
                 FileLock=FileLock, errors=segment_errors
@@ -1527,7 +1689,8 @@ def _build_or_update_indices(args):
 
         # Respect lock order while forcing saves and flushing marks
         with FileLock(FAISS_LOCK):
-            faiss_save_force(paper_index, PAPER_INDEX_PATH)
+            if paper_index is not None:
+                faiss_save_force(paper_index, PAPER_INDEX_PATH)
             faiss_save_force(chunk_index, CHUNK_INDEX_PATH)
         with FileLock(DB_LOCK):
             d.db_flush_pending_marks(conn.cursor())
@@ -1537,14 +1700,15 @@ def _build_or_update_indices(args):
             conn.close()
             raise RuntimeError("Segment ingestion stopped before completion. " + " / ".join(segment_errors))
 
-        try:
-            k, _ = kind_and_core(paper_index)
-            if k == "hnsw":
-                _eprint(
-                    f"[done] HNSW (papers): build complete — ntotal={int(getattr(paper_index, 'ntotal', 0) or 0)}"
-                )
-        except Exception:
-            pass
+        if paper_index is not None:
+            try:
+                k, _ = kind_and_core(paper_index)
+                if k == "hnsw":
+                    _eprint(
+                        f"[done] HNSW (papers): build complete — ntotal={int(getattr(paper_index, 'ntotal', 0) or 0)}"
+                    )
+            except Exception:
+                pass
 
         if not args.quiet:
             _eprint("\n=== SUMMARY ================================================")
@@ -1590,9 +1754,23 @@ def shortlist_papers(
     """Thin wrapper: delegates to litkit.retrieval.shortlist_papers."""
     _require_faiss("retrieval")  # fail fast if FAISS missing (even if called directly)
     d = deps()  # ensures loaded + returns namespace (consistent pattern)
+    from litkit.index import faiss_load_cached, faiss_present_ids
     from litkit.retrieval import shortlist_papers as retrieval_shortlist_papers
     get_runtime()
-    enc = embedder or d.make_paper_embedder()[0]
+    if k <= 0:
+        return []
+    stage1_mode = _read_workspace_stage1_mode(DB_PATH) or DEFAULT_STAGE1_MODE
+    if stage1_mode == "none":
+        return []
+    enc = embedder
+    if enc is None:
+        index = faiss_load_cached(PAPER_INDEX_PATH)
+        ntotal = int(getattr(index, "ntotal", 0) or 0)
+        if ntotal > k or (ntotal > 0 and faiss_present_ids(index) is None):
+            if stage1_mode == "mpnet":
+                enc = d.make_chunk_embedder()[0]
+            else:
+                enc = d.make_paper_embedder()[0]
     return retrieval_shortlist_papers(
         question, k,
         paper_index_path=PAPER_INDEX_PATH,
@@ -1739,6 +1917,34 @@ def main():
         type=int,
         default=CHUNK_OVERLAP_CHARS,
         help="Character overlap between consecutive chunks (default 200).",
+    )
+    include_tables_env = os.environ.get("LITKIT_INCLUDE_TABLES", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    ap.add_argument(
+        "--include-tables",
+        action=argparse.BooleanOptionalAction,
+        default=include_tables_env,
+        help="Linearize JATS <table-wrap> elements into indexable chunks (default: off to "
+        "protect PMC OA cluster memory/build budgets; also respects LITKIT_INCLUDE_TABLES=1).",
+    )
+    max_table_env = os.environ.get("LITKIT_MAX_TABLE_CHARS")
+    try:
+        max_table_default = int(max_table_env) if max_table_env is not None else MAX_TABLE_CHARS_DEFAULT
+    except ValueError:
+        max_table_default = MAX_TABLE_CHARS_DEFAULT
+        sys.stderr.write(
+            f"[args] WARNING: Ignoring invalid LITKIT_MAX_TABLE_CHARS={max_table_env!r}; "
+            f"using {MAX_TABLE_CHARS_DEFAULT}\n"
+        )
+    ap.add_argument(
+        "--max-table-chars",
+        type=int,
+        default=max_table_default,
+        help=f"Maximum characters emitted per <table-wrap> when --include-tables is enabled "
+        f"(default {MAX_TABLE_CHARS_DEFAULT}).",
     )
 
     ap.add_argument(
@@ -1892,6 +2098,15 @@ def main():
 
     # retrieval sizes
     ap.add_argument(
+        "--stage1-mode",
+        choices=list(STAGE1_MODES),
+        default=None,
+        help="Workspace Stage-1 paper shortlisting mode: 'specter2' (default for academic corpora), "
+        "'mpnet' (general-domain embedder for policy/non-academic collections), or 'none' "
+        "(skip paper index and search chunks directly). Stored in workspace metadata on build "
+        "and inherited automatically on --update and queries.",
+    )
+    ap.add_argument(
         "--top-papers",
         type=int,
         default=None,  # adaptive if not provided
@@ -2004,6 +2219,9 @@ def main():
     # ═══════════════════════════════════════════════════════════════════════════
     args = ap.parse_args()
 
+    if args.max_table_chars <= 0:
+        sys.exit("[args] ERROR: --max-table-chars must be a positive integer.")
+
     # ivf_nlist_forced = "--ivf-nlist" in sys.argv
     seen_flags = {s.split("=", 1)[0] for s in sys.argv}
     args._ivf_nlist_forced = ("--ivf-nlist" in seen_flags)
@@ -2032,20 +2250,9 @@ def main():
 
     # Do we have a vector store?
     def _vector_store_exists() -> bool:
-        """Return True only if ALL three required paths exist:
-        - PAPER_INDEX_PATH (FAISS paper index)
-        - CHUNK_INDEX_PATH (FAISS chunk index)
-        - DB_PATH (SQLite database)
-        
-        If any component is missing, returns False (treat as "no vector store").
-        This is intentional: a partial store (e.g., DB exists but one index missing)
-        requires a fresh build or --init-indices-only to bootstrap.
-        
-        Note: Path.exists() returns False for missing files (doesn't raise).
-        OSError can occur for permission denied, path too long, etc.
-        """
+        """Return True if all required store files exist for the workspace's Stage-1 mode."""
         try:
-            return PAPER_INDEX_PATH.exists() and CHUNK_INDEX_PATH.exists() and DB_PATH.exists()
+            return _vector_store_ready()
         except OSError as e:
             # Permission denied, path too long, etc. - fail fast with clear message
             _eprint(
@@ -2258,8 +2465,14 @@ def main():
         conn = d.db_connect_db(DB_PATH)
         try:
             _recover_writer_batch(conn)
+            stage1_mode = d.db_get_stage1_mode(conn)
+            if args.stage1_mode is not None and args.stage1_mode != stage1_mode:
+                raise SystemExit(
+                    f"[stage1] ERROR: workspace uses stage1_mode={stage1_mode!r}; "
+                    f"cannot reconcile with {args.stage1_mode!r}."
+                )
             try:
-                paper_index = faiss_load(PAPER_INDEX_PATH)
+                paper_index = None if stage1_mode == "none" else faiss_load(PAPER_INDEX_PATH)
                 chunk_index = faiss_load(CHUNK_INDEX_PATH)
             except FileNotFoundError:
                 sys.stderr.write(
@@ -2269,13 +2482,18 @@ def main():
             p_reset, c_reset = reconcile_sqlite_flags_with_faiss(conn, paper_index, chunk_index)
             if p_reset or c_reset:
                 _eprint(f"[reconcile] reset flags — papers={p_reset} chunks={c_reset}")
-            # backfill (uses current embedders)
-            paper_embedder, _ = d.make_paper_embedder()
+            # backfill (uses current embedders matching workspace stage1_mode)
             chunk_embedder, _ = d.make_chunk_embedder(
                 devices=args.embed_devices,
                 workers=args.embed_workers,
                 force_devices=args.force_embed_devices,
             )
+            if stage1_mode == "specter2":
+                paper_embedder, _ = d.make_paper_embedder()
+            elif stage1_mode == "mpnet":
+                paper_embedder = chunk_embedder
+            else:
+                paper_embedder = None
             backfill_unindexed_vectors(
                 conn,
                 paper_embedder,
@@ -2286,7 +2504,8 @@ def main():
                 chunk_bs=args.chunk_embed_bs,
             )
             with FileLock(FAISS_LOCK):
-                faiss_save_force(paper_index, PAPER_INDEX_PATH)
+                if paper_index is not None:
+                    faiss_save_force(paper_index, PAPER_INDEX_PATH)
                 faiss_save_force(chunk_index, CHUNK_INDEX_PATH)
         finally:
             conn.close()
@@ -2330,20 +2549,52 @@ def main():
 
     # -------- Retrieval pipeline --------
     _require_faiss("retrieval")
-    # Stage 1: shortlist candidate papers (HNSW on SPECTER2)
-    k_papers = args.top_papers if args.top_papers is not None else _auto_top_papers()
-    papers = shortlist_papers(
-        question=question,
-        k=int(k_papers),
-        efsearch=int(args.efsearch or 128),
-        embedder=None,  # constructed lazily inside
-    )
-
-    if not papers:
-        _eprint(
-            "[info] no candidate papers found; consider enabling --allow-global-lexical or lowering --min-chunks-per-paper"
+    workspace_mode = _read_workspace_stage1_mode(DB_PATH) or DEFAULT_STAGE1_MODE
+    if args.stage1_mode is None:
+        query_mode = workspace_mode
+    elif args.stage1_mode == "none":
+        query_mode = "none"
+    elif args.stage1_mode != workspace_mode:
+        raise SystemExit(
+            f"[stage1] ERROR: workspace was built with stage1_mode={workspace_mode!r}; "
+            f"cannot query Stage 1 with {args.stage1_mode!r}."
         )
-        return
+    else:
+        query_mode = args.stage1_mode
+
+    shared_chunk_embedder = None
+    allow_global_lexical = args.allow_global_lexical
+    if query_mode == "none":
+        papers: list[int] = []
+        if allow_global_lexical is None:
+            allow_global_lexical = os.environ.get("LITKIT_ALLOW_GLOBAL_LEXICAL", "1") == "1"
+    else:
+        # Stage 1: shortlist candidate papers (or pass all documents when corpus <= top_papers)
+        k_papers = args.top_papers if args.top_papers is not None else _auto_top_papers()
+        if query_mode == "mpnet" and int(k_papers) > 0:
+            d = deps()
+            from litkit.index import faiss_load_cached, faiss_present_ids
+
+            p_index = faiss_load_cached(PAPER_INDEX_PATH)
+            p_ntotal = int(getattr(p_index, "ntotal", 0) or 0)
+            if p_ntotal > int(k_papers) or (p_ntotal > 0 and faiss_present_ids(p_index) is None):
+                shared_chunk_embedder, _ = d.make_chunk_embedder(
+                    devices=args.embed_devices,
+                    workers=args.embed_workers,
+                    force_devices=args.force_embed_devices,
+                )
+        papers = shortlist_papers(
+            question=question,
+            k=int(k_papers),
+            efsearch=int(args.efsearch or 128),
+            embedder=shared_chunk_embedder,
+        )
+
+        if not papers:
+            _eprint(
+                "[info] no candidate papers found; consider enabling --allow-global-lexical or lowering --min-chunks-per-paper"
+            )
+            return
 
     chunk_ids, meta = search_chunks_constrained(
         question=question,
@@ -2354,7 +2605,8 @@ def main():
         min_chunks_per_paper=args.min_chunks_per_paper,
         lexical_cap=args.lexical_cap,
         lexical_limit=args.lexical_limit,
-        allow_global_lexical=args.allow_global_lexical,
+        allow_global_lexical=allow_global_lexical,
+        embedder=shared_chunk_embedder,
         per_paper_cap=args.per_paper_cap,
     )
 

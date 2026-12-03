@@ -10,9 +10,16 @@ This module centralizes all SQLite-related code that was previously in cli.py:
 """
 
 from litkit.db.schema import (
+    DEFAULT_STAGE1_MODE,
     SCHEMA,
+    STAGE1_MODES,
+    get_recorded_stage1_mode,
+    get_stage1_mode,
+    get_workspace_meta,
     init_db,
     init_shard_db,
+    set_stage1_mode,
+    set_workspace_meta,
 )
 from litkit.db.connection import (
     connect_db,
@@ -47,6 +54,13 @@ from litkit.db.temp_tables import (
 __all__ = [
     # Schema
     "SCHEMA",
+    "STAGE1_MODES",
+    "DEFAULT_STAGE1_MODE",
+    "get_workspace_meta",
+    "set_workspace_meta",
+    "get_recorded_stage1_mode",
+    "get_stage1_mode",
+    "set_stage1_mode",
     "init_db",
     "init_shard_db",
     # Connection

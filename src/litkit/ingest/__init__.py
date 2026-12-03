@@ -16,6 +16,8 @@ from litkit.ingest.ingest import (
     CHUNK_TARGET_CHARS,
     BODY_MIN_CHARS,
     CHUNK_OVERLAP_CHARS,
+    DEFAULT_MAX_TABLE_CHARS,
+    SMALL_FORMULA_MAX_CHARS,
     # XML parsing
     parse_jats,
     parse_pubmed,
@@ -44,6 +46,8 @@ __all__ = [
     "CHUNK_TARGET_CHARS",
     "BODY_MIN_CHARS",
     "CHUNK_OVERLAP_CHARS",
+    "DEFAULT_MAX_TABLE_CHARS",
+    "SMALL_FORMULA_MAX_CHARS",
     # XML parsing
     "parse_jats",
     "parse_pubmed",

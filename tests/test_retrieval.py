@@ -1109,3 +1109,98 @@ def test_cap_chunks_per_paper_keeps_rank_order():
 )
 def test_pick_nprobe(nlist, user, expected):
     assert pick_nprobe(nlist, user) == expected
+
+
+# ---------------------------------------------------------- Stage 1 non-academic handling
+
+
+def test_shortlist_papers_passes_all_documents_when_corpus_fits_top_papers(
+    tmp_path, make_index, unit_vectors
+):
+    from litkit.retrieval import shortlist_papers
+
+    n_papers = 25
+    ids = np.arange(100, 100 + n_papers, dtype=np.int64)
+    index = make_index("hnsw", unit_vectors(n_papers, dim=16), ids=ids)
+    index_path = tmp_path / "papers.faiss"
+    faiss.write_index(index, str(index_path))
+
+    # Even with embedder=None and small efsearch < n_papers, all papers pass through cleanly.
+    got = shortlist_papers(
+        "policy threshold",
+        k=500,
+        paper_index_path=index_path,
+        embedder=None,
+        efsearch=8,
+    )
+    assert got == sorted(ids.tolist())
+
+    # Exact boundary (n_papers == k) also passes every paper through.
+    assert (
+        shortlist_papers("policy threshold", k=n_papers, paper_index_path=index_path, embedder=None)
+        == sorted(ids.tolist())
+    )
+
+    # When n_papers > k, embedder is required and normal ranking runs.
+    with pytest.raises(ValueError, match="embedder is required"):
+        shortlist_papers("policy threshold", k=5, paper_index_path=index_path, embedder=None)
+
+    class _ConstantEmbedder:
+        def encode(self, texts):
+            return np.ones((len(texts), 16), dtype=np.float32)
+
+    ranked = shortlist_papers(
+        "policy threshold",
+        k=5,
+        paper_index_path=index_path,
+        embedder=_ConstantEmbedder(),
+    )
+    assert len(ranked) == 5
+    assert set(ranked) <= set(ids.tolist())
+
+
+def test_shortlist_papers_skips_paper_index_when_stage1_mode_is_none(tmp_path):
+    from litkit.db import set_stage1_mode
+    from litkit.retrieval import shortlist_papers
+
+    db_path = tmp_path / "litkit.sqlite3"
+    conn = init_db(db_path)
+    set_stage1_mode(conn, "none")
+    conn.commit()
+    conn.close()
+
+    # Missing paper index path is never opened when stage1_mode == "none".
+    got = shortlist_papers(
+        "any question",
+        k=500,
+        paper_index_path=tmp_path / "missing_papers.faiss",
+        embedder=None,
+        db_path=db_path,
+        connect_db=connect_db,
+    )
+    assert got == []
+
+
+def test_cli_shortlist_papers_handles_legacy_unwrapped_index_when_small(
+    isolated_env, monkeypatch, unit_vectors
+):
+    from conftest import FakeEmbedder
+    from litkit import cli
+
+    ws = isolated_env
+    index_path = ws / "indices" / "papers.faiss"
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = flat_ip_index(16)
+    raw.add(unit_vectors(4, dim=16))
+    faiss.write_index(raw, str(index_path))
+
+    # Reset lazy runtime so cli binds to isolated_env.
+    monkeypatch.setattr(cli, "_runtime", None)
+    d = cli.deps()
+    monkeypatch.setattr(d, "make_paper_embedder", lambda: (FakeEmbedder(16), {"dim": 16}))
+
+    # Unwrapped legacy index lacks id_map; cli.shortlist_papers must load the embedder
+    # and search rather than failing with ValueError when ntotal <= k.
+    got = cli.shortlist_papers("query", k=500)
+    assert len(got) == 4
+    assert set(got) == {0, 1, 2, 3}

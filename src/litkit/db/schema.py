@@ -11,10 +11,22 @@ from litkit.db.connection import commit_transaction, rollback_transaction
 from litkit.db.normalization import register_search_normalizer
 
 # ---------------------------------------------------------------------------
+# Workspace Metadata & Stage-1 Mode
+# ---------------------------------------------------------------------------
+
+STAGE1_MODES: tuple[str, ...] = ("specter2", "mpnet", "none")
+DEFAULT_STAGE1_MODE = "specter2"
+
+
+# ---------------------------------------------------------------------------
 # Schema Definition (matches cli.py exactly)
 # ---------------------------------------------------------------------------
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS workspace_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS papers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   doc_id TEXT,                      -- stable document identifier (pmcid or pmid or hash)
@@ -62,6 +74,68 @@ def citation_columns(conn: sqlite3.Connection, schema: str = "main") -> tuple[st
     chunk_cols = {row[1] for row in conn.execute(f"PRAGMA {schema}.table_info(chunks)")}
     return ("p.source_path" if "source_path" in paper_cols else "NULL",
             "c.page" if "page" in chunk_cols else "NULL")
+
+
+def get_workspace_meta(
+    conn: sqlite3.Connection, key: str, schema: str = "main"
+) -> str | None:
+    """Read a workspace metadata value without mutating old or read-only databases."""
+    try:
+        row = conn.execute(
+            f"SELECT value FROM {schema}.workspace_meta WHERE key = ?",
+            (key,),
+        ).fetchone()
+    except sqlite3.OperationalError as err:
+        if "no such table" in str(err).lower():
+            return None
+        raise
+    return str(row[0]) if row is not None and row[0] is not None else None
+
+
+def set_workspace_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    """Persist a workspace metadata key/value pair."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS workspace_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO workspace_meta (key, value) VALUES (?, ?)",
+        (key, value),
+    )
+
+
+def get_recorded_stage1_mode(
+    conn: sqlite3.Connection, schema: str = "main"
+) -> str | None:
+    """Return the workspace's explicitly stored Stage-1 mode, or None if unset."""
+    value = get_workspace_meta(conn, "stage1_mode", schema=schema)
+    if value is None:
+        return None
+    mode = value.strip().lower()
+    if mode not in STAGE1_MODES:
+        raise ValueError(
+            f"Unsupported workspace stage1_mode={value!r}; expected one of {STAGE1_MODES}"
+        )
+    return mode
+
+
+def get_stage1_mode(
+    conn: sqlite3.Connection,
+    schema: str = "main",
+    *,
+    default: str = DEFAULT_STAGE1_MODE,
+) -> str:
+    """Return the effective Stage-1 mode for a workspace (defaults to 'specter2')."""
+    return get_recorded_stage1_mode(conn, schema=schema) or default
+
+
+def set_stage1_mode(conn: sqlite3.Connection, mode: str) -> None:
+    """Validate and persist the workspace Stage-1 mode in SQLite metadata."""
+    normalized = (mode or "").strip().lower()
+    if normalized not in STAGE1_MODES:
+        raise ValueError(
+            f"Invalid stage1_mode={mode!r}; expected one of {STAGE1_MODES}"
+        )
+    set_workspace_meta(conn, "stage1_mode", normalized)
 
 
 def _add_doc_id_column(conn: sqlite3.Connection) -> None:

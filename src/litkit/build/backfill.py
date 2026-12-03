@@ -26,7 +26,7 @@ from litkit.index import (
 from litkit.index.ids import copy_hnsw_without_ids
 from litkit.segments.ingest import remove_obsolete_chunks
 from litkit.db import mark_in_index, flush_pending_marks
-from litkit.db.schema import paper_embedding_column
+from litkit.db.schema import get_stage1_mode, paper_embedding_column
 from litkit.progress import eprint
 
 if TYPE_CHECKING:
@@ -35,12 +35,12 @@ if TYPE_CHECKING:
 
 def backfill_unindexed_vectors(
     conn,
-    paper_embedder: "Embedder",
+    paper_embedder: "Embedder | None",
     chunk_embedder: "Embedder",
     paper_index,
     chunk_index,
     *,
-    paper_index_path: Path,
+    paper_index_path: Path | None,
     chunk_index_path: Path,
     faiss_lock_path: Path,
     db_lock_path: Path,
@@ -54,11 +54,11 @@ def backfill_unindexed_vectors(
     
     Args:
         conn: SQLite connection
-        paper_embedder: Embedder for papers (SPECTER2)
+        paper_embedder: Embedder for papers (SPECTER2/MPNet), or None when stage1_mode='none'
         chunk_embedder: Embedder for chunks (SBERT)
-        paper_index: FAISS paper index
+        paper_index: FAISS paper index, or None when stage1_mode='none'
         chunk_index: FAISS chunk index
-        paper_index_path: Path to paper FAISS index file
+        paper_index_path: Path to paper FAISS index file (or None)
         chunk_index_path: Path to chunk FAISS index file
         faiss_lock_path: Path to FAISS lock file
         db_lock_path: Path to DB lock file
@@ -75,10 +75,11 @@ def backfill_unindexed_vectors(
         "), TRIM(COALESCE(p.title,'') || ' ' || COALESCE(p.abstract,''))) FROM papers p"
     )
     remove_obsolete_chunks(conn, chunk_index, chunk_index_path, faiss_lock_path, db_lock_path, FileLock)
-    for table, select, index, path, embedder, bs in (
-        ("papers", paper_rows, paper_index, paper_index_path, paper_embedder, paper_bs),
-        ("chunks", "SELECT id, text FROM chunks", chunk_index, chunk_index_path, chunk_embedder, chunk_bs),
-    ):
+    targets = []
+    if paper_embedder is not None and paper_index is not None and paper_index_path is not None:
+        targets.append(("papers", paper_rows, paper_index, paper_index_path, paper_embedder, paper_bs))
+    targets.append(("chunks", "SELECT id, text FROM chunks", chunk_index, chunk_index_path, chunk_embedder, chunk_bs))
+    for table, select, index, path, embedder, bs in targets:
         query = f"{select} WHERE in_index=0"
         rows = cur.execute(query + " ORDER BY id LIMIT ?", (batch,)).fetchall()
         if not rows:
@@ -135,6 +136,9 @@ def reconcile_sqlite_flags_with_faiss(
     revised = conn.execute("SELECT 1 FROM sqlite_master WHERE name='merged_paper_revisions'").fetchone()
     resets = []
     for table, index, paper_key in (("papers", paper_index, "id"), ("chunks", chunk_index, "paper_id")):
+        if index is None:
+            resets.append(0)
+            continue
         present = faiss_present_ids(index)
         if present is None:
             resets.append(0)
@@ -167,22 +171,26 @@ def post_build_sanity_check(
         chunk_index_path: Path to chunk FAISS index file
     """
     # ----- papers -----
-    try:
-        p_idx = faiss_load(paper_index_path)
-    except Exception:
-        p_idx = None
-    report_faiss_index("papers", paper_index_path)
-
     cur = conn.cursor()
     n_db_p = cur.execute("SELECT COUNT(*) FROM papers").fetchone()[0]
-    n_in_p = cur.execute(
-        "SELECT COUNT(*) FROM papers WHERE in_index=1"
-    ).fetchone()[0]
-    n_faiss_p = int(getattr(p_idx, "ntotal", 0) or 0)
-    eprint(
-        f"[summary] papers: db={n_db_p} in_index={n_in_p} "
-        f"faiss_ntotal={n_faiss_p}"
-    )
+    stage1_mode = get_stage1_mode(conn)
+    if stage1_mode == "none":
+        eprint(f"[summary] papers: stage1_mode=none (paper index disabled; db={n_db_p})")
+    else:
+        try:
+            p_idx = faiss_load(paper_index_path)
+        except Exception:
+            p_idx = None
+        report_faiss_index("papers", paper_index_path)
+
+        n_in_p = cur.execute(
+            "SELECT COUNT(*) FROM papers WHERE in_index=1"
+        ).fetchone()[0]
+        n_faiss_p = int(getattr(p_idx, "ntotal", 0) or 0)
+        eprint(
+            f"[summary] papers: db={n_db_p} in_index={n_in_p} "
+            f"faiss_ntotal={n_faiss_p} stage1_mode={stage1_mode}"
+        )
 
     # ----- chunks -----
     try:
