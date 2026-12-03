@@ -99,7 +99,7 @@ litkit "What mechanisms are described in these papers?"
 
 ### Progressive Retrieval
 
-Read-only commands for coding agents and scripts. Each takes `--json` (errors go to
+Use the Chatty CLI and its installed guide (`chatty skill`) for a suite-managed named corpus. The LitKit commands below open a workspace directly. Python applications can call the same retrieval engine in process. Each takes `--json` (errors go to
 stderr as JSON with a `code` such as `not_found` or `index_not_built`), `--max-chars`
 and `--workspace`; see `litkit <command> --help`.
 
@@ -114,6 +114,7 @@ and `--workspace`; see `litkit <command> --help`.
 `pmcid:PMC1234567#chunk:14`. `search-passages --mode exact` reads every passage (seconds
 per million chunks) and `search-papers --mode lexical` every paper; their default hybrid
 modes match exact tokens only within the Stage 1 shortlist.
+A DOI or a filename shared by multiple records returns `ambiguous_identifier` with two candidate `paper:N` handles. Use the exact handle from search results, or inspect the candidates to choose a record.
 The same operations are available in Python as `litkit.retrieval.search_papers`,
 `search_passages`, `get_chunk_context` and `get_paper`.
 

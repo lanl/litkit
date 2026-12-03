@@ -34,6 +34,7 @@ from litkit.retrieval.lexical import (
 from litkit.retrieval.progressive import (
     VALID_PAPER_MODES,
     VALID_PASSAGE_MODES,
+    AmbiguousIdentifierError,
     build_chunks_fts,
     extract_exact_terms,
     format_citation_handle,
@@ -72,6 +73,7 @@ __all__ = [
     "search_chunks_constrained",
     "get_chunks",
     # Progressive retrieval APIs (ADR 0006)
+    "AmbiguousIdentifierError",
     "VALID_PAPER_MODES",
     "VALID_PASSAGE_MODES",
     "build_chunks_fts",

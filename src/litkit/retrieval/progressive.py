@@ -51,6 +51,7 @@ _EXACT_STOPWORDS = _STOPWORDS | {"or", "so", "if", "do", "no", "up", "out", "any
 _EXACT_TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*")
 _QUOTED_PHRASE_RE = re.compile(r'"([^"]+)"')
 _DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
+_HANDLE_FRAGMENT_RE = re.compile(r"#(?:chunk:-?\d+|(?:chunk_id|p):\d+)$")
 _PMCID_PREFIX_RE = re.compile(r"^pmcid:\s*", re.IGNORECASE)
 _PMID_PREFIX_RE = re.compile(r"^pmid:\s*", re.IGNORECASE)
 _TABLE_SECTION_RE = re.compile(
@@ -519,6 +520,33 @@ def _paper_select_sql(conn: sqlite3.Connection, alias: str = "p") -> str:
     )
 
 
+def _disambiguate_file_handles(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> None:
+    """Keep filenames as metadata when a file handle cannot identify one record."""
+    files = [row for row in rows if row["citation_handle"].startswith("file:")]
+    if not files:
+        return
+    # Older suite releases truncate filenames at a literal '#'.
+    paths = sorted({row["source_path"] for row in files if "#" not in row["source_path"]})
+    owners: dict[str, int] = {}
+    if "source_path" in table_columns(conn, "papers"):
+        for i in range(0, len(paths), 500):
+            batch = paths[i : i + 500]
+            marks = ",".join("?" for _ in batch)
+            owners.update(
+                conn.execute(
+                    f"SELECT source_path, MIN(id) FROM papers WHERE source_path IN ({marks}) "
+                    "GROUP BY source_path HAVING count(*) = 1",
+                    batch,
+                )
+            )
+    for row in files:
+        if owners.get(row["source_path"]) != row["paper_id"]:
+            handle = f"paper:{row['paper_id']}"
+            if row.get("ord") is not None:
+                handle += f"#chunk:{row['ord']}"
+            row["citation_handle"] = handle
+
+
 def _row_to_paper_dict(
     row: tuple[Any, ...],
     *,
@@ -566,7 +594,19 @@ _ID_MATCH_SQL = {
     "doi": "lower({a}.doi) = ? AND {a}.doi <> ''",
     "doc_id": "{a}.doc_id = ? AND {a}.doc_id <> ''",
     "source_path": "{a}.source_path = ?",
+    "source_suffix": "{a}.source_path LIKE ? ESCAPE '\\'",
 }
+
+
+class AmbiguousIdentifierError(ValueError):
+    """The identifier matches multiple records. Candidates are the first two paper IDs."""
+
+    def __init__(self, identifier: str, candidates: list[str]) -> None:
+        self.identifier = identifier
+        self.candidates = candidates
+        super().__init__(
+            f"{identifier!r} matches multiple papers, including {', '.join(candidates)}."
+        )
 
 
 def _lookup_id(
@@ -575,9 +615,13 @@ def _lookup_id(
     if not value:
         return None
     where = _ID_MATCH_SQL[column].format(a="p")
-    return conn.execute(
-        f"SELECT {select} FROM papers p WHERE {where} ORDER BY p.id LIMIT 1", (value,)
-    ).fetchone()
+    parameter = f"%/{escape_like(value)}" if column == "source_suffix" else value
+    rows = conn.execute(
+        f"SELECT {select} FROM papers p WHERE {where} ORDER BY p.id LIMIT 2", (parameter,)
+    ).fetchall()
+    if len(rows) > 1:
+        raise AmbiguousIdentifierError(value, [f"paper:{row[0]}" for row in rows])
+    return rows[0] if rows else None
 
 
 def _resolve_paper_row(conn: sqlite3.Connection, identifier: int | str) -> tuple[Any, ...] | None:
@@ -595,7 +639,7 @@ def _resolve_paper_row(conn: sqlite3.Connection, identifier: int | str) -> tuple
         return None
 
     # Strip optional fragment suffix from citation handles (e.g. pmcid:PMC123#chunk:4)
-    base = raw.split("#", 1)[0].strip()
+    base = _HANDLE_FRAGMENT_RE.sub("", raw).strip()
     lower = base.lower()
 
     if lower.startswith("paper:"):
@@ -619,16 +663,10 @@ def _resolve_paper_row(conn: sqlite3.Connection, identifier: int | str) -> tuple
         if "source_path" not in cols:
             return None
         src = base[5:].strip()
-        row = conn.execute(
-            f"SELECT {select} FROM papers p WHERE p.source_path = ? LIMIT 1",
-            (src,),
-        ).fetchone()
+        row = _lookup_id(conn, select, "source_path", src)
         if row is not None:
             return row
-        return conn.execute(
-            f"SELECT {select} FROM papers p WHERE p.source_path LIKE ? ESCAPE '\\' ORDER BY p.id ASC LIMIT 1",
-            (f"%/{escape_like(src)}",),
-        ).fetchone()
+        return _lookup_id(conn, select, "source_suffix", src)
 
     # Unprefixed lookup
     if lower.startswith("pmc"):
@@ -664,12 +702,7 @@ def _resolve_paper_row(conn: sqlite3.Connection, identifier: int | str) -> tuple
             return row
 
     if "source_path" in cols:
-        row = conn.execute(
-            f"SELECT {select} FROM papers p WHERE p.source_path LIKE ? ESCAPE '\\' ORDER BY p.id ASC LIMIT 1",
-            (f"%/{escape_like(base)}",),
-        ).fetchone()
-        if row is not None:
-            return row
+        return _lookup_id(conn, select, "source_suffix", base)
 
     return None
 
@@ -777,6 +810,7 @@ def _fetch_papers_by_ids(
             continue
         score = float(scores[pid]) if scores is not None and pid in scores else None
         out.append(_row_to_paper_dict(row, chunk_count=counts.get(int(pid), 0), score=score))
+    _disambiguate_file_handles(conn, out)
     return out
 
 
@@ -995,6 +1029,7 @@ def search_papers(
             pids = [int(r[0]) for r in rows]
             counts = _chunk_counts_for_papers(db, pids)
             papers = [_row_to_paper_dict(r, chunk_count=counts.get(int(r[0]), 0)) for r in rows]
+            _disambiguate_file_handles(db, papers)
             return _apply_max_chars_to_papers(papers, max_chars)
 
         stage1_mode = get_stage1_mode(db)
@@ -1169,6 +1204,7 @@ def _fetch_passages_by_ids(
                 ),
             }
         )
+    _disambiguate_file_handles(conn, out)
     return out
 
 
@@ -1705,7 +1741,9 @@ def get_chunk_context(
         year = int(paper_row[7]) if paper_row[7] is not None else None
         authors = paper_row[8]
         journal = paper_row[9]
-        source_path = paper_row[10]
+        paper = _row_to_paper_dict(paper_row, chunk_count=len(rows))
+        _disambiguate_file_handles(db, [paper])
+        source_path = paper["source_path"] if paper["citation_handle"].startswith("file:") else None
 
         chunks: list[dict[str, Any]] = []
         for cid, pid, ord_i, text, section, page in rows:
@@ -1769,10 +1807,8 @@ def get_chunk_context(
             "year": year,
             "authors": authors,
             "journal": journal,
-            "source_path": source_path,
-            "citation_handle": format_paper_handle(
-                resolved_pid, pmcid=pmcid, pmid=pmid, doi=doi, source_path=source_path
-            ),
+            "source_path": paper["source_path"],
+            "citation_handle": paper["citation_handle"],
             "target_ord": target_ord,
             "window": int(window),
             "min_ord": min_ord,
@@ -1847,7 +1883,9 @@ def get_paper(
         pmid = paper_row[2] or ""
         pmcid = paper_row[3] or ""
         doi = paper_row[4]
-        source_path = paper_row[10]
+        paper = _row_to_paper_dict(paper_row, chunk_count=len(rows))
+        _disambiguate_file_handles(db, [paper])
+        source_path = paper["source_path"] if paper["citation_handle"].startswith("file:") else None
 
         available_sections: list[str] = []
         seen_sections: set[str] = set()
@@ -1900,7 +1938,6 @@ def get_paper(
             ):
                 truncated = True
 
-        paper = _row_to_paper_dict(paper_row, chunk_count=len(rows))
         paper.pop("score", None)
         paper["available_sections"] = available_sections
         paper["chunks"] = chunks
@@ -1910,6 +1947,7 @@ def get_paper(
 
 
 __all__ = [
+    "AmbiguousIdentifierError",
     "VALID_PAPER_MODES",
     "VALID_PASSAGE_MODES",
     "build_chunks_fts",
