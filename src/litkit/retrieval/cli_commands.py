@@ -19,6 +19,7 @@ from typing import Any, NoReturn
 from litkit.config.paths import WorkspacePaths
 from litkit.db.handoff import readable_database
 from litkit.db.schema import DEFAULT_STAGE1_MODE, get_stage1_mode
+from litkit.retrieval.evidence import StaleHandleError
 from litkit.retrieval.progressive import (
     VALID_PAPER_MODES,
     VALID_PASSAGE_MODES,
@@ -47,12 +48,15 @@ def emit_cli_error(
     as_json: bool,
     exit_code: int = 2,
     details: dict[str, Any] | None = None,
+    remedies: list[dict[str, Any]] | None = None,
 ) -> NoReturn:
     """Emit a plain or structured JSON error to stderr and exit with `exit_code`."""
     if as_json:
         error: dict[str, Any] = {"code": code, "message": message}
         if details is not None:
             error["details"] = details
+        if remedies:
+            error["remedies"] = remedies
         sys.stderr.write(json.dumps({"error": error}) + "\n")
     else:
         sys.stderr.write(f"[error] {message}\n")
@@ -68,6 +72,18 @@ def _emit_ambiguous_error(
         as_json=as_json,
         exit_code=5,
         details={"identifier": identifier, "candidates": exc.candidates},
+    )
+
+
+def _emit_stale_error(exc: StaleHandleError, as_json: bool) -> NoReturn:
+    remedies = [{"kind": "use_handle", "handle": exc.replacement}] if exc.replacement else []
+    emit_cli_error(
+        "stale_handle",
+        str(exc),
+        as_json=as_json,
+        exit_code=5,
+        details={"handle": exc.handle},
+        remedies=remedies,
     )
 
 
@@ -477,6 +493,10 @@ def _run_chunk_context(argv: list[str]) -> int:
         )
     except AmbiguousIdentifierError as exc:
         _emit_ambiguous_error(exc, args.paper_id, args.json)
+    except StaleHandleError as exc:
+        _emit_stale_error(exc, args.json)
+    except ValueError as exc:
+        emit_cli_error("invalid_argument", str(exc), as_json=args.json)
     if ctx is None:
         emit_cli_error(
             "not_found",
@@ -548,6 +568,10 @@ def _run_get_paper(argv: list[str]) -> int:
         )
     except AmbiguousIdentifierError as exc:
         _emit_ambiguous_error(exc, args.identifier, args.json)
+    except StaleHandleError as exc:
+        _emit_stale_error(exc, args.json)
+    except ValueError as exc:
+        emit_cli_error("invalid_argument", str(exc), as_json=args.json)
     if paper is None:
         emit_cli_error(
             "not_found",
