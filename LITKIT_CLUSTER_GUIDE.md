@@ -96,8 +96,8 @@ export CUDA_LIBB="$CUDA_BASE/lib64"
 
 LitKit is distributed as a SquashFS container image:
 ```
-litkit-v0.3.36-aarch64-lean.sqfs    # ARM64 (aarch64)
-litkit-v0.3.36-x86_64-lean.sqfs     # x86-64 (if available)
+litkit-v0.4.0-aarch64-lean.sqfs    # ARM64 (aarch64)
+litkit-v0.4.0-x86_64-lean.sqfs     # x86-64 (if available)
 ```
 
 ---
@@ -126,7 +126,7 @@ module load charliecloud
 # Build lean container (default)
 just build
 
-# Output: sqfs/litkit-v0.3.36-<arch>-lean.sqfs
+# Output: sqfs/litkit-v0.4.0-<arch>-lean.sqfs
 ```
 
 ### Build Commands
@@ -350,7 +350,7 @@ export CUDA_LIBB="${CUDA_BASE}/lib64"
 export HF_HOST="/path/to/hf_cache"
 
 # Container image path
-export IMG="${LITKIT_REPO}/sqfs/litkit-v0.3.36-aarch64-lean.sqfs"
+export IMG="${LITKIT_REPO}/sqfs/litkit-v0.4.0-aarch64-lean.sqfs"
 ```
 
 ### Manifest Files
@@ -698,4 +698,4 @@ salloc -N1 -t 1:00:00 -p YOUR_PARTITION --no-shell
 
 ---
 
-*LitKit v0.3.36 — Air-gapped RAG for Scientific Literature*
+*LitKit v0.4.0 — Air-gapped RAG for Scientific Literature*
