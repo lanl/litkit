@@ -118,6 +118,9 @@ class BuildConfig:
     chunk_target_chars: int = 1200
     chunk_min_chars: int = 300
     chunk_overlap: int = 200
+    include_tables: bool = False
+    max_table_chars: int = 4000
+    stage1_mode: str = "specter2"
     
     # Embedding parameters
     embed_devices: str = "auto"
@@ -202,6 +205,14 @@ class BuildConfig:
         if self.init_indices_only and not self.faiss_writer:
             raise ValueError("--init-indices-only requires --faiss-writer.")
         
+        # Stage-1 and table guardrails
+        if self.stage1_mode not in ("specter2", "mpnet", "none"):
+            raise ValueError(
+                f"Invalid stage1_mode={self.stage1_mode!r}; expected 'specter2', 'mpnet', or 'none'."
+            )
+        if self.max_table_chars <= 0:
+            raise ValueError("--max-table-chars must be a positive integer.")
+
         # Corpus checks
         if self.needs_corpus() and self.tar_dir is None and self.tar_manifest is None:
             raise ValueError(
@@ -262,6 +273,9 @@ def build_config_from_args(args, *, paths: dict[str, Path]) -> BuildConfig:
         chunk_target_chars=getattr(args, "chunk_target_chars", 1200),
         chunk_min_chars=getattr(args, "chunk_min_chars", 300),
         chunk_overlap=getattr(args, "chunk_overlap", 200),
+        include_tables=getattr(args, "include_tables", False),
+        max_table_chars=getattr(args, "max_table_chars", 4000),
+        stage1_mode=getattr(args, "stage1_mode", None) or "specter2",
         
         # Embedding parameters
         embed_devices=getattr(args, "embed_devices", "auto"),

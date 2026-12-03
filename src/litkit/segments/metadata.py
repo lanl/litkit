@@ -12,6 +12,7 @@ from pathlib import Path
 
 from litkit.db.handoff import completed_checkpoint, readable_database
 from litkit.db.publication import read_publication
+from litkit.db.schema import get_stage1_mode
 from litkit.segments.constants import BUILD_META_FILENAME
 from litkit.segments.discovery import is_pending_segment, iter_segment_files, iter_shard_segment_files
 
@@ -63,11 +64,14 @@ def verify_legacy_shard(
     different_texts = conn.execute(
         "SELECT 1 FROM chunks GROUP BY paper_id, ord HAVING MIN(text) <> MAX(text) LIMIT 1"
     ).fetchone()
-    for kind, directory, prefix, query in (
-        ("papers", paper_dir, "paper_seg", "SELECT id, doc_id FROM papers WHERE in_index=0 OR ?"),
+    stage1_disabled = get_stage1_mode(conn) == "none"
+    kinds = [
         ("chunks", chunk_dir, "chunk_seg", "SELECT c.id, p.doc_id, c.ord FROM chunks c "
          "JOIN papers p ON p.id=c.paper_id WHERE c.in_index=0 OR ?"),
-    ):
+    ]
+    if not stage1_disabled:
+        kinds.insert(0, ("papers", paper_dir, "paper_seg", "SELECT id, doc_id FROM papers WHERE in_index=0 OR ?"))
+    for kind, directory, prefix, query in kinds:
         if any(is_pending_segment(path.name) and path.is_file()
                for path in directory.glob(f"{prefix}_{shard_id}_*")):
             raise RuntimeError(message)

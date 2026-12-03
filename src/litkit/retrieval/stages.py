@@ -16,8 +16,9 @@ from typing import TYPE_CHECKING, Any
 import faiss
 import numpy as np
 
-from litkit.db.schema import citation_columns
+from litkit.db.schema import citation_columns, get_stage1_mode
 from litkit.frontload.cap import cap_chunks_per_paper
+from litkit.index import faiss_load_cached, faiss_present_ids
 from litkit.retrieval.helpers import (
     avg_chunks_for_papers,
 )
@@ -44,24 +45,65 @@ def shortlist_papers(
     k: int,
     *,
     paper_index_path: Path,
-    embedder: "Embedder",
+    embedder: "Embedder | None" = None,
     efsearch: int = 128,
+    db_path: Path | None = None,
+    connect_db=None,
 ) -> list[int]:
-    """Stage 1: Shortlist candidate papers using SPECTER2 + HNSW.
-    
-    Encodes the question with SPECTER2 and retrieves top-k paper IDs
-    from the paper index (HNSW by default).
-    
+    """Stage 1: Shortlist candidate papers using the workspace's paper index.
+
+    When the workspace uses `stage1_mode == "none"`, returns `[]` so Stage 2
+    searches chunks directly. When the paper index has at most `k` documents,
+    returns all present paper IDs directly so small or non-academic corpora
+    never drop documents due to HNSW approximation or weak abstract similarity.
+
     Args:
         question: The user's question
         k: Number of papers to retrieve
         paper_index_path: Path to the paper FAISS index
-        embedder: SPECTER2 embedder instance
+        embedder: Paper embedder instance (SPECTER2 or MPNet); optional when
+            `stage1_mode == "none"` or corpus size <= k
         efsearch: HNSW efSearch parameter
-    
+        db_path: Optional SQLite DB path for reading workspace `stage1_mode`
+        connect_db: Optional DB connection factory (defaults to sqlite3.connect)
+
     Returns:
-        List of paper IDs (up to k)
+        List of paper IDs (up to k, or [] when Stage 1 is disabled)
     """
+    if k <= 0:
+        return []
+
+    if db_path is not None:
+        conn = connect_db(db_path) if connect_db is not None else sqlite3.connect(str(db_path))
+        try:
+            stage1_mode = get_stage1_mode(conn)
+        finally:
+            conn.close()
+        if stage1_mode == "none":
+            _eprint("[retrieve] papers: stage1_mode=none (skipping Stage-1 shortlist)")
+            return []
+
+    index = faiss_load_cached(paper_index_path)
+    ntotal = int(getattr(index, "ntotal", 0) or 0)
+    if ntotal == 0:
+        return []
+
+    if ntotal <= k:
+        present = faiss_present_ids(index)
+        if present is not None:
+            ids = sorted(present)
+            _eprint(
+                f"[retrieve] papers: corpus size {len(ids)} <= top_papers={k}; "
+                "passing all documents to Stage 2"
+            )
+            return ids
+
+    if embedder is None:
+        raise ValueError(
+            "embedder is required to shortlist papers when corpus size exceeds k "
+            "or the paper index lacks an ID map"
+        )
+
     q = embedder.encode([question]).astype("float32", copy=False)
     faiss.normalize_L2(q)
     ids, _, meta = faiss_search(paper_index_path, q, k, efSearch=efsearch)

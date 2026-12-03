@@ -17,7 +17,7 @@ from pathlib import Path
 from sqlite3 import Connection
 from typing import TYPE_CHECKING, Callable
 
-from litkit.db import flush_pending_marks
+from litkit.db import flush_pending_marks, get_stage1_mode
 from litkit.concurrent.locking import FileLock as ProducerFileLock
 from litkit.db.sharding import drained_producers, merge_drained_shards
 from litkit.index import faiss_load
@@ -79,8 +79,14 @@ def run_consume_only_mode(
 
     eprint("[consumer] Starting consume-only mode")
     
-    # Load existing indices
-    paper_index = faiss_load(paper_index_path)
+    # Load chunk index upfront; defer paper index load until after shard merge
+    # in case an uninitialized main DB inherits stage1_mode='none' from shards.
+    stage1_mode = get_stage1_mode(conn)
+    paper_index = (
+        faiss_load(paper_index_path)
+        if stage1_mode != "none" and paper_index_path.exists()
+        else None
+    )
     chunk_index = faiss_load(chunk_index_path)
     
     # Create coordinator and wait for producers
@@ -123,11 +129,17 @@ def run_consume_only_mode(
             )
 
         # NOW ingest segments - main DB has all data for doc_id resolution
+        stage1_mode = get_stage1_mode(conn)
         eprint("[consumer] Ingesting embedding segments...")
-        paper_index, p_added = ingest_paper_segments(
-            conn, paper_index, seg_dir, faiss_lock_path, paper_index_path, db_lock_path,
-            FileLock=FileLock,
-        )
+        if stage1_mode == "none":
+            p_added = 0
+        else:
+            if paper_index is None:
+                paper_index = faiss_load(paper_index_path)
+            paper_index, p_added = ingest_paper_segments(
+                conn, paper_index, seg_dir, faiss_lock_path, paper_index_path, db_lock_path,
+                FileLock=FileLock,
+            )
         chunk_index, c_added = ingest_chunk_segments(
             conn, chunk_index, seg_dir, faiss_lock_path, chunk_index_path, db_lock_path,
             FileLock=FileLock,
@@ -139,12 +151,15 @@ def run_consume_only_mode(
 
         if has_segment_files(seg_dir):
             raise RuntimeError("Segment ingestion stopped before completion. Retry the remaining segments.")
-        missing = {table: conn.execute(f"SELECT COUNT(*) FROM {table} WHERE in_index=0").fetchone()[0]
-                   for table in ("papers", "chunks")}
+        checked_tables = ("chunks",) if stage1_mode == "none" else ("papers", "chunks")
+        missing = {
+            table: conn.execute(f"SELECT COUNT(*) FROM {table} WHERE in_index=0").fetchone()[0]
+            for table in checked_tables
+        }
         if any(missing.values()):
             # Their segments were missing or could not be verified against the current text.
             raise RuntimeError(
-                f"{missing['papers']} papers and {missing['chunks']} passages have no vector for their "
+                f"{missing.get('papers', 0)} papers and {missing.get('chunks', 0)} passages have no vector for their "
                 "current text. Run litkit --faiss-writer --reconcile-only to embed them."
             )
         consumer_coordinator.cleanup_done_files()
