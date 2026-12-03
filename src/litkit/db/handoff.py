@@ -88,6 +88,16 @@ def output_markers(checkpoint, paper_dir, chunk_dir):
     return (paper_dir / f".litkit-output-{token}-papers", chunk_dir / f".litkit-output-{token}-chunks")
 
 
+def _stage1_disabled(db):
+    try:
+        row = db.execute("SELECT value FROM workspace_meta WHERE key='stage1_mode'").fetchone()
+    except sqlite3.OperationalError as err:
+        if "no such table" in str(err).lower():
+            return False
+        raise
+    return row is not None and str(row[0]).strip().lower() == "none"
+
+
 def consumed_output(checkpoint, merged, main_db):
     """Return True when the consumer has indexed everything this checkpoint describes.
 
@@ -99,7 +109,8 @@ def consumed_output(checkpoint, merged, main_db):
         return False
     if any(checkpoint.get(key) != merged.get(key) for key in ("producer_revision", "segment_output")):
         return False
-    for table in ("papers", "chunks"):
+    tables = ("chunks",) if _stage1_disabled(main_db) else ("papers", "chunks")
+    for table in tables:
         try:
             if main_db.execute(f"SELECT 1 FROM {table} WHERE in_index=0 LIMIT 1").fetchone():
                 return False

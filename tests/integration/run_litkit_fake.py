@@ -19,6 +19,8 @@ DIM = int(os.environ.get("FAKE_EMBED_DIM", "32"))
 
 
 def _make_paper_embedder():
+    if os.environ.get("FAKE_FORBID_PAPER_EMBEDDER") == "1":
+        raise AssertionError("make_paper_embedder() was called when forbidden")
     return FakeEmbedder(DIM), {"type": "paper", "impl": "fake", "dim": DIM}
 
 

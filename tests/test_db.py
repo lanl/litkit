@@ -25,7 +25,7 @@ def _names(conn, kind):
 
 
 def test_init_db_creates_schema_and_pragmas(conn):
-    assert _names(conn, "table") == {"papers", "chunks", "files"}
+    assert _names(conn, "table") == {"papers", "chunks", "files", "workspace_meta"}
     assert {"papers_pmcid_uq", "papers_pmid_uq", "papers_doc_id_uq"} <= _names(conn, "index")
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "truncate"
     assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
@@ -610,3 +610,78 @@ def test_merge_shard_databases_raises_when_a_shard_cannot_be_detached(tmp_path):
         conn.open.clear()
         main.close()
     assert shard_db_path(sqlite_dir, 0).exists()  # not deleted after the failed DETACH
+
+
+def test_workspace_stage1_mode_metadata_and_legacy_compat(tmp_path):
+    from litkit.db import (
+        DEFAULT_STAGE1_MODE,
+        get_recorded_stage1_mode,
+        get_stage1_mode,
+        set_stage1_mode,
+    )
+
+    # New DB: unset until written, effective default is specter2.
+    conn = init_db(tmp_path / "new.sqlite3")
+    try:
+        assert get_recorded_stage1_mode(conn) is None
+        assert get_stage1_mode(conn) == DEFAULT_STAGE1_MODE == "specter2"
+        for mode in ("mpnet", "none", "specter2"):
+            set_stage1_mode(conn, mode)
+            conn.commit()
+            assert get_recorded_stage1_mode(conn) == mode
+            assert get_stage1_mode(conn) == mode
+        with pytest.raises(ValueError, match="Invalid stage1_mode"):
+            set_stage1_mode(conn, "bm25")
+    finally:
+        conn.close()
+
+    # Legacy read-only DB without workspace_meta table defaults cleanly without writing.
+    old_path = tmp_path / "legacy.sqlite3"
+    _old_db(old_path, "0.3.33")
+    ro = sqlite3.connect(f"{old_path.as_uri()}?mode=ro", uri=True)
+    try:
+        assert get_recorded_stage1_mode(ro) is None
+        assert get_stage1_mode(ro) == "specter2"
+    finally:
+        ro.close()
+
+
+def test_shard_merge_propagates_and_validates_stage1_mode(tmp_path):
+    from litkit.db import (
+        get_recorded_stage1_mode,
+        init_shard_db,
+        merge_shard_databases,
+        set_stage1_mode,
+        shard_db_path,
+    )
+
+    sqlite_dir = tmp_path / "sqlite"
+    shard0 = init_shard_db(shard_db_path(sqlite_dir, 0), 0)
+    set_stage1_mode(shard0, "mpnet")
+    shard0.execute("INSERT INTO papers(doc_id, title) VALUES ('d0', 'Policy 0')")
+    shard0.commit()
+    shard0.close()
+
+    main = init_db(sqlite_dir / "litkit.sqlite3")
+    try:
+        merge_shard_databases(main, delete_after_merge=True)
+        assert get_recorded_stage1_mode(main) == "mpnet"
+
+        # A shard built with a conflicting stage1_mode must fail fast instead of mixing vectors.
+        shard1 = init_shard_db(shard_db_path(sqlite_dir, 1), 1)
+        set_stage1_mode(shard1, "specter2")
+        shard1.execute("INSERT INTO papers(doc_id, title) VALUES ('d1', 'Paper 1')")
+        shard1.commit()
+        shard1.close()
+        with pytest.raises(RuntimeError, match="stage1_mode='specter2'.*stage1_mode='mpnet'"):
+            merge_shard_databases(main, delete_after_merge=True)
+        shard_db_path(sqlite_dir, 1).unlink()
+
+        # A legacy pre-#45 shard (no workspace_meta table, papers present) must also be rejected
+        # when merging into an mpnet workspace so SPECTER2 and MPNet vectors are never mixed.
+        legacy_shard = shard_db_path(sqlite_dir, 2)
+        _old_db(legacy_shard, "0.3.33")
+        with pytest.raises(RuntimeError, match="stage1_mode='specter2'.*stage1_mode='mpnet'"):
+            merge_shard_databases(main, delete_after_merge=True)
+    finally:
+        main.close()

@@ -1443,3 +1443,259 @@ runpy.run_path(runner, run_name="__main__")
     assert [title for _, title in rows] == ["First paper", "Second paper"]
     index = faiss_load(ws / "indices" / "papers.faiss")
     assert sorted(faiss.vector_to_array(index.id_map)) == [pid for pid, _ in rows]
+
+
+@pytest.mark.parametrize("extension", [".tar", ".tar.gz"])
+def test_cli_indexes_equations_and_bounded_tables_with_physical_pages(
+    isolated_env, tmp_path, extension
+):
+    from litkit.retrieval import get_chunks
+
+    tars = tmp_path / "tars"
+    tars.mkdir()
+    doc = """<article>
+      <front><article-meta>
+        <article-id pub-id-type="publisher-id" specific-use="corpus-source">manuals/reactor.pdf</article-id>
+        <title-group><article-title>Reactor Safety Manual</article-title></title-group>
+        <abstract><p>Overview of operational limits.</p></abstract>
+      </article-meta></front>
+      <body>
+        <sec sec-type="page" id="page-2"><label>2</label>
+          <p>Thermal power balance follows:</p>
+          <disp-formula><tex-math>$$Q = \\dot{m} c_p \\Delta T$$</tex-math></disp-formula>
+        </sec>
+        <sec sec-type="page" id="page-5"><label>5</label>
+          <table-wrap>
+            <label>Table 2</label>
+            <caption><title>Coolant Trip Setpoints</title></caption>
+            <table>
+              <thead><tr><th>Zone</th><th>Trip Limit</th></tr></thead>
+              <tbody>
+                <tr><td>Primary Loop</td><td>612 Kelvin</td></tr>
+                <tr><td>Secondary Loop</td><td>485 Kelvin</td></tr>
+              </tbody>
+            </table>
+          </table-wrap>
+        </sec>
+      </body>
+    </article>"""
+    write_tar(tars / ("manual" + extension), {"reactor.xml": doc})
+
+    # Default build excludes tables (PMC OA guardrail) while keeping equations + page numbers.
+    ws_default = isolated_env / "default"
+    _ok(litkit(ws_default, "--build-only", "--faiss-writer", "--rebuild", "--tar-dir", str(tars), *FLAT))
+    with _db(ws_default) as conn:
+        ids = [r[0] for r in conn.execute("SELECT id FROM chunks ORDER BY ord")]
+        rows = get_chunks(conn, ids)
+    assert any(r["page"] == 2 and "$$Q = \\dot{m} c_p \\Delta T$$" in r["text"] for r in rows)
+    assert all("612 Kelvin" not in r["text"] for r in rows)
+
+    # --include-tables indexes linearized tables attributed to physical page 5 and queryable.
+    ws_tables = isolated_env / "with_tables"
+    _ok(
+        litkit(
+            ws_tables,
+            "--build-only",
+            "--faiss-writer",
+            "--rebuild",
+            "--include-tables",
+            "--max-table-chars",
+            "1500",
+            "--tar-dir",
+            str(tars),
+            *FLAT,
+        )
+    )
+    with _db(ws_tables) as conn:
+        ids = [r[0] for r in conn.execute("SELECT id FROM chunks ORDER BY ord")]
+        rows = get_chunks(conn, ids)
+    assert any(
+        r["source_path"] == "manuals/reactor.pdf"
+        and r["page"] == 5
+        and "612 Kelvin" in r["text"]
+        and "| Primary Loop | 612 Kelvin |" in r["text"]
+        for r in rows
+    )
+    proc = _ok(litkit(ws_tables, "--no-llm", "What is the Primary Loop Coolant Trip Setpoints limit?"))
+    assert "612 Kelvin" in proc.stdout
+
+    # Invalid --max-table-chars fails fast.
+    bad = litkit(ws_tables, "--build-only", "--faiss-writer", "--max-table-chars", "0", "--tar-dir", str(tars))
+    assert bad.returncode != 0
+    assert "--max-table-chars" in bad.stderr
+
+
+def test_small_non_academic_corpus_passes_all_documents_to_stage2(isolated_env, tmp_path):
+    tars = tmp_path / "tars"
+    tars.mkdir()
+    # Target policy document has a generic opening excerpt with zero overlap with the query,
+    # while the concrete requirement lives deep in page 9.
+    policy = """<article>
+      <front><article-meta>
+        <article-id pub-id-type="publisher-id" specific-use="corpus-source">policy/badge.pdf</article-id>
+        <title-group><article-title>Administrative Directive 402</article-title></title-group>
+        <abstract abstract-type="excerpt"><p>General guidance approved by management.</p></abstract>
+      </article-meta></front>
+      <body>
+        <sec sec-type="page"><label>9</label>
+          <p>Visitors must wear a dosimeter badge inside the tritium vault at all times.</p>
+        </sec>
+      </body>
+    </article>"""
+    distractor = jats(
+        pmcid="PMC800001",
+        title="Tritium vault architecture",
+        abstract="Background overview of vault ventilation and badge readers.",
+        paragraphs=["Unrelated architectural history paragraph."],
+    )
+    write_tar(tars / "policy.tar", {"badge.xml": policy, "other.xml": distractor})
+    _ok(litkit(isolated_env, "--build-only", "--faiss-writer", "--rebuild", "--tar-dir", str(tars), *FLAT))
+
+    # Default top_papers (500) exceeds corpus size (2): Stage 1 passes ALL documents to Stage 2
+    # without even instantiating SPECTER2.
+    monkeypatch_env = dict(os.environ, LITKIT_WORKSPACE=str(isolated_env), FAKE_FORBID_PAPER_EMBEDDER="1")
+    proc = _ok(
+        subprocess.run(
+            [sys.executable, str(RUNNER), "--no-llm", "When must visitors wear a dosimeter badge?"],
+            env=monkeypatch_env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    )
+    assert "passing all documents to Stage 2" in proc.stderr
+    assert "dosimeter badge inside the tritium vault" in proc.stdout
+
+
+@pytest.mark.parametrize("stage1_mode", ["mpnet", "none"])
+def test_workspace_stage1_mode_single_node_lifecycle(
+    isolated_env, corpus_dir, monkeypatch, stage1_mode
+):
+    from litkit.db import get_recorded_stage1_mode
+
+    ws = isolated_env
+    # Neither mpnet nor none may ever instantiate SPECTER2 (make_paper_embedder).
+    monkeypatch.setenv("FAKE_FORBID_PAPER_EMBEDDER", "1")
+    build = ["--build-only", "--faiss-writer", "--tar-dir", str(corpus_dir), *FLAT]
+    _ok(litkit(ws, "--rebuild", "--stage1-mode", stage1_mode, *build))
+
+    with _db(ws) as conn:
+        assert get_recorded_stage1_mode(conn) == stage1_mode
+
+    paper_index_path = ws / "indices" / "papers.faiss"
+    if stage1_mode == "none":
+        assert not paper_index_path.exists()
+        assert _count(ws, "SELECT COUNT(*) FROM papers WHERE in_index=1") == 0
+    else:
+        assert paper_index_path.exists()
+        assert _ntotal(ws, "papers.faiss") == EXPECTED_PAPERS
+    assert _ntotal(ws, "chunks.faiss") == EXPECTED_CHUNKS
+
+    # Query inherits workspace stage1_mode automatically without repeating --stage1-mode.
+    question, title = QUESTIONS[1]
+    proc = _ok(litkit(ws, "--no-llm", "--top-papers", "1", "--per-paper-cap", "0", question))
+    assert title in proc.stdout
+    assert CORPUS["egfr"]["paragraphs"][0] in proc.stdout
+
+    # --update and --reconcile-only inherit stored stage1_mode cleanly.
+    _ok(litkit(ws, "--update", *build))
+    _ok(litkit(ws, "--reconcile-only"))
+
+    # Switching stage1_mode without --rebuild fails fast.
+    other = "specter2"
+    conflict = litkit(ws, "--update", "--stage1-mode", other, *build)
+    assert conflict.returncode != 0
+    assert "without --rebuild" in conflict.stderr
+
+    # Querying with an incompatible Stage-1 embedder mode fails fast.
+    bad_query = litkit(ws, "--no-llm", "--stage1-mode", other, question)
+    assert bad_query.returncode != 0
+    assert "cannot query Stage 1" in bad_query.stderr
+
+    # Explicit --stage1-mode none at query time is always allowed on an mpnet workspace.
+    if stage1_mode == "mpnet":
+        direct = _ok(litkit(ws, "--no-llm", "--stage1-mode", "none", question))
+        assert CORPUS["egfr"]["paragraphs"][0] in direct.stdout
+
+
+@pytest.mark.parametrize("stage1_mode", ["mpnet", "none"])
+def test_workspace_stage1_mode_multi_node_producer_consumer(
+    isolated_env, tmp_path, monkeypatch, stage1_mode
+):
+    from litkit.db import get_recorded_stage1_mode
+
+    ws = isolated_env
+    tars = tmp_path / "tars"
+    tars.mkdir()
+    write_tar(tars / "a.tar", {"hiv/PMC100001.nxml": jats(**CORPUS["hiv"])})
+    write_tar(
+        tars / "b.tar",
+        {
+            "egfr/PMC100002.nxml": jats(**CORPUS["egfr"]),
+            "malaria/PMC100003.nxml": jats(**CORPUS["malaria"]),
+        },
+    )
+
+    monkeypatch.setenv("FAKE_EMBED_DIM", "768")
+    monkeypatch.setenv("FAKE_FORBID_PAPER_EMBEDDER", "1")
+    _ok(
+        litkit(
+            ws,
+            "--init-indices-only",
+            "--faiss-writer",
+            "--stage1-mode",
+            stage1_mode,
+            *FLAT,
+        )
+    )
+    if stage1_mode == "none":
+        assert not (ws / "indices" / "papers.faiss").exists()
+    else:
+        assert (ws / "indices" / "papers.faiss").exists()
+
+    # Producers inherit stage1_mode from the bootstrapped main DB across 2 shards.
+    for shard_id in (0, 1):
+        _ok(
+            litkit(
+                ws,
+                "--build-only",
+                "--embed-producer",
+                "--shard-id",
+                str(shard_id),
+                "--num-shards",
+                "2",
+                "--tar-dir",
+                str(tars),
+            )
+        )
+    if stage1_mode == "none":
+        assert not list((ws / "emb_segments").glob("paper_seg_*.npz"))
+        assert len(list((ws / "emb_segments").glob("chunk_seg_*.npz"))) >= 2
+
+    # Conflicting --stage1-mode on --consume-only must fail fast.
+    conflict = litkit(
+        ws,
+        "--build-only",
+        "--consume-only",
+        "--faiss-writer",
+        "--num-shards",
+        "2",
+        "--stage1-mode",
+        "specter2",
+    )
+    assert conflict.returncode != 0
+    assert "cannot consume with" in conflict.stderr
+
+    _ok(litkit(ws, "--build-only", "--consume-only", "--faiss-writer", "--num-shards", "2"))
+    with _db(ws) as conn:
+        assert get_recorded_stage1_mode(conn) == stage1_mode
+        assert conn.execute("SELECT COUNT(*) FROM chunks WHERE in_index=0").fetchone()[0] == 0
+    assert _ntotal(ws, "chunks.faiss") == EXPECTED_CHUNKS
+    if stage1_mode == "none":
+        assert not (ws / "indices" / "papers.faiss").exists()
+    else:
+        assert _ntotal(ws, "papers.faiss") == EXPECTED_PAPERS
+
+    question, title = QUESTIONS[0]
+    proc = _ok(litkit(ws, "--no-llm", question))
+    assert title in proc.stdout

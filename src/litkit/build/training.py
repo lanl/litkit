@@ -27,6 +27,7 @@ from litkit.index import (
 from litkit.build.helpers import pack_body, ensure_parent, maybe_fsync_dir
 from litkit.ingest import iter_tar_paths
 from litkit.ingest.ingest import (
+    DEFAULT_MAX_TABLE_CHARS,
     count_tar_xml_members,
     iter_tar_xml_streams,
     parse_xml_fileobj,
@@ -96,6 +97,8 @@ def train_ivfpq_index(
     chunk_target_chars: int = 1200,
     chunk_min_chars: int = 300,
     chunk_overlap: int = 200,
+    include_tables: bool = False,
+    max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
     chunk_embed_bs: int = 64,
     # Training budget
     train_samples: int = TRAIN_CHUNK_SAMPLES,
@@ -202,7 +205,12 @@ def train_ivfpq_index(
         for tpath in tar_paths_list:
             for member, fobj in iter_tar_xml_streams(tpath):
                 try:
-                    meta = parse_xml_fileobj(fobj, member.name)
+                    meta = parse_xml_fileobj(
+                        fobj,
+                        member.name,
+                        include_tables=include_tables,
+                        max_table_chars=max_table_chars,
+                    )
                     if not meta:
                         continue
                     

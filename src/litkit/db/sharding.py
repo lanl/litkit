@@ -16,7 +16,14 @@ from litkit.db.connection import commit_transaction, rollback_transaction
 from litkit.db.handoff import consumed_output, finish_handoff, merged_checkpoints, readable_database, staged_shards, verify_checkpoint_revision, verify_output_markers
 from litkit.db.publication import unpublished_shards
 from litkit.db.queries import available_citation_ids
-from litkit.db.schema import citation_columns, ensure_paper_embedding_column, paper_embedding_column
+from litkit.db.schema import (
+    DEFAULT_STAGE1_MODE,
+    citation_columns,
+    ensure_paper_embedding_column,
+    get_recorded_stage1_mode,
+    paper_embedding_column,
+    set_stage1_mode,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +303,34 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 files_before = main_cur.execute(
                     "SELECT COUNT(*) FROM files"
                 ).fetchone()[0]
+
+                shard_mode = get_recorded_stage1_mode(main_conn, shard_alias)
+                main_mode = get_recorded_stage1_mode(main_conn)
+                shard_has_papers = (
+                    main_cur.execute(f"SELECT 1 FROM {shard_alias}.papers LIMIT 1").fetchone()
+                    is not None
+                )
+                effective_shard = (
+                    shard_mode
+                    if shard_mode is not None
+                    else (DEFAULT_STAGE1_MODE if shard_has_papers else None)
+                )
+                effective_main = (
+                    main_mode
+                    if main_mode is not None
+                    else (DEFAULT_STAGE1_MODE if papers_before > 0 else None)
+                )
+                if (
+                    effective_shard is not None
+                    and effective_main is not None
+                    and effective_shard != effective_main
+                ):
+                    raise RuntimeError(
+                        f"Cannot merge {shard_db.name}: shard uses stage1_mode={effective_shard!r}, "
+                        f"but workspace uses stage1_mode={effective_main!r}."
+                    )
+                if main_mode is None and effective_shard is not None:
+                    set_stage1_mode(main_conn, effective_shard)
                 
                 source_path, page = citation_columns(main_conn, shard_alias)
 

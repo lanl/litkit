@@ -25,6 +25,7 @@ from litkit.embeddings.base import (
 )
 from litkit.ingest.ingest import (
     ArticleMeta,
+    DEFAULT_MAX_TABLE_CHARS,
     TarMemberMeta,
     count_tar_xml_members,
     iter_tar_xml_streams,
@@ -75,6 +76,9 @@ TAR_RENDER_PCT_STEP = float(
 def iter_tar_articles(
     tar_path: Path,
     parse_workers: int = 8,
+    *,
+    include_tables: bool = False,
+    max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
 ) -> Iterator[tuple[TarMemberMeta | SimpleNamespace, ArticleMeta]]:
     """Unified iterator over articles in a tar file.
     
@@ -93,13 +97,23 @@ def iter_tar_articles(
     if use_parallel:
         if not is_quiet():
             _eprint(f"[scan] using parallel XML parsing ({parse_workers} workers) for {tar_path.name}")
-        for member_meta, article_meta in parallel_iter_tar_articles(tar_path, workers=parse_workers):
+        for member_meta, article_meta in parallel_iter_tar_articles(
+            tar_path,
+            workers=parse_workers,
+            include_tables=include_tables,
+            max_table_chars=max_table_chars,
+        ):
             yield member_meta, article_meta
     else:
         # Sequential path for compressed tars (or when parallel disabled)
         for tarinfo, fobj in iter_tar_xml_streams(tar_path):
             try:
-                article_meta = parse_xml_fileobj(fobj, tarinfo.name)
+                article_meta = parse_xml_fileobj(
+                    fobj,
+                    tarinfo.name,
+                    include_tables=include_tables,
+                    max_table_chars=max_table_chars,
+                )
                 if article_meta is not None:
                     # Wrap TarInfo in SimpleNamespace for consistent interface
                     member_meta = SimpleNamespace(
@@ -151,10 +165,10 @@ def process_tar_files(
     tar_paths: Sequence[Path],
     conn: "sqlite3.Connection",
     # Embedders
-    paper_embedder: "Embedder",
+    paper_embedder: "Embedder | None",
     chunk_embedder: "Embedder",
     # Indices (mutable, returned)
-    paper_index: faiss.Index,
+    paper_index: faiss.Index | None,
     chunk_index: faiss.Index,
     # Segment writers (producer mode)
     paper_seg_writer: "SegmentWriter | None",
@@ -188,8 +202,10 @@ def process_tar_files(
     ckpt_shard_id: int | None,
     # Parse workers
     parse_workers: int,
+    include_tables: bool = False,
+    max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
     _producer_locked: bool = False,
-) -> tuple[faiss.Index, faiss.Index, int, int]:
+) -> tuple[faiss.Index | None, faiss.Index, int, int]:
     """Process tar files and ingest articles into DB and indices.
 
     This is the main tar processing loop extracted from cli.py's build_or_update_indices().
@@ -244,8 +260,8 @@ def process_tar_files(
     if not embed_producer:
         conn.execute("PRAGMA cache_spill=OFF")
 
-    if embed_producer and (paper_seg_writer is None or chunk_seg_writer is None):
-        raise ValueError("Producer mode requires paper and chunk segment writers")
+    if embed_producer and (chunk_seg_writer is None or (paper_embedder is not None and paper_seg_writer is None)):
+        raise ValueError("Producer mode requires chunk (and paper when Stage 1 is enabled) segment writers")
     # Buffers for batch processing
     paper_ids_buf: list[int] = []
     paper_texts_buf: list[str] = []
@@ -293,7 +309,7 @@ def process_tar_files(
                 progress_label=f"Embedding papers (batch of {len(texts)})",
                 batch_size=paper_embed_bs,
                 progress_done_summary=False,
-            ) if pids else None
+            ) if (pids and paper_embedder is not None) else None
             xc = chunk_embedder.encode(
                 passages,
                 progress_label=f"Embedding chunks (batch of {len(passages)})",
@@ -317,7 +333,7 @@ def process_tar_files(
             def stage_segments(paper_dir, chunk_dir):
                 return (
                     paper_seg_writer.stage(paper_dir, doc_ids=doc_ids, vecs=xp, sequence=sequence, texts=texts)
-                    if pids else None,
+                    if (pids and paper_seg_writer is not None) else None,
                     chunk_seg_writer.stage(chunk_dir, paper_doc_ids=parents, ords=ords, vecs=xc,
                                            sequence=sequence, texts=passages) if cids else None,
                 )
@@ -332,18 +348,21 @@ def process_tar_files(
 
             def stage_indexes(paper_dir, chunk_dir):
                 nonlocal paper_index, chunk_index, papers_added, chunks_added
-                if pids:
+                paper_file = None
+                if pids and paper_index is not None:
                     touched_indexes.append((supplied_indexes[0], paper_index, paper_index.ntotal))
-                paper_index, paper_file, papers_added = _stage_index(
-                    cur,
-                    "papers",
-                    paper_index,
-                    paper_dir / paper_index_path.name,
-                    pids,
-                    xp,
-                    replaced_papers,
-                    rebuild=rebuild,
-                )
+                    paper_index, paper_file, papers_added = _stage_index(
+                        cur,
+                        "papers",
+                        paper_index,
+                        paper_dir / paper_index_path.name,
+                        pids,
+                        xp,
+                        replaced_papers,
+                        rebuild=rebuild,
+                    )
+                else:
+                    papers_added = 0
                 if cids:
                     touched_indexes.append((supplied_indexes[1], chunk_index, chunk_index.ntotal))
                 chunk_index, chunk_file, chunks_added = _stage_index(
@@ -474,7 +493,12 @@ def process_tar_files(
 
         # Use iter_tar_articles for parallel XML parsing (--parse-workers)
         with batch_transaction(conn):
-            for m, meta in iter_tar_articles(tpath, parse_workers=parse_workers):
+            for m, meta in iter_tar_articles(
+                tpath,
+                parse_workers=parse_workers,
+                include_tables=include_tables,
+                max_table_chars=max_table_chars,
+            ):
                 if skipped < start_persisted:
                     skipped += 1
                     if skipped == start_persisted:
@@ -615,7 +639,7 @@ def process_tar_files(
                         )
                     # Another shard may have installed a different version
                     # since this retained shard last embedded the paper.
-                    if not reuse_embedding or shard_revision:
+                    if paper_embedder is not None and (not reuse_embedding or shard_revision):
                         paper_ids_buf.append(pid)
                         paper_texts_buf.append(previous_text if reuse_embedding else ta_ab)
                         paper_doc_ids_buf.append(canon_doc_id)
@@ -716,12 +740,17 @@ def process_tar_files(
     with owner_lock, ExitStack() as readers:
         merged = None
         ensure_paper_embedding_column(conn)
+        paper_output_dir = (
+            (paper_seg_writer.outdir if paper_seg_writer is not None else chunk_seg_writer.outdir)
+            if embed_producer
+            else paper_index_path.parent
+        )
         publication = BatchPublication(
             conn,
             ckpt_path,
             ckpt_lock,
             ckpt_shard_id,
-            paper_seg_writer.outdir if embed_producer else paper_index_path.parent,
+            paper_output_dir,
             chunk_seg_writer.outdir if embed_producer else chunk_index_path.parent,
         )
         if embed_producer:
@@ -733,13 +762,13 @@ def process_tar_files(
                 has_files = main_db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='files'").fetchone()
                 if has_files and main_db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
                     merged = main_db.cursor()
-            producer_id = paper_seg_writer.shard_id
+            producer_id = chunk_seg_writer.shard_id
             publication.bind_producer_outputs(
                 merged_checkpoints(main_db, producer_id).get(producer_id), main_db
             )
             verify_legacy_shard(
-                conn, paper_seg_writer.shard_id,
-                paper_seg_writer.outdir, chunk_seg_writer.outdir, merged_db=main_db,
+                conn, producer_id,
+                paper_output_dir, chunk_seg_writer.outdir, merged_db=main_db,
             )
             # A legacy checkpoint can arrive without all of its shard rows.
             # After a merge the checkpoint can also outlive its database.
@@ -752,10 +781,11 @@ def process_tar_files(
         if embed_producer or faiss_writer:
             with FileLock(faiss_lock) if faiss_writer else nullcontext():
                 if publication.recover() and faiss_writer:
-                    paper_index = faiss_load(paper_index_path)
+                    if paper_index is not None and paper_index_path.exists():
+                        paper_index = faiss_load(paper_index_path)
                     chunk_index = faiss_load(chunk_index_path)
                 elif faiss_writer and any(getattr(index, "_litkit_failed_batch", False)
-                                          for index in supplied_indexes):
+                                          for index in supplied_indexes if index is not None):
                     raise ValueError(
                         "A failed batch modified these FAISS handles. "
                         "Reopen the saved indexes before retrying, or resume with the writer CLI."

@@ -448,3 +448,360 @@ def test_single_shard_passes_paths_through_without_stat(tmp_path):
 def test_missing_file_fails_loudly_when_sharding(tmp_path):
     with pytest.raises(RuntimeError, match="Cannot stat tar file"):
         list(shard_filter([tmp_path / "nope.tar"], 0, 2))
+
+
+# ------------------------------------------------------- equations, tables & PMC OA checks
+
+
+def test_parse_jats_extracts_inline_and_display_tex_math():
+    xml = """<article>
+      <front><article-meta>
+        <title-group><article-title>Relativistic Dynamics</article-title></title-group>
+        <abstract><p>Mass-energy relation <inline-formula><tex-math>$E = mc^2$</tex-math></inline-formula>.</p></abstract>
+      </article-meta></front>
+      <body><sec>
+        <p>Inline math with delimiters <inline-formula><tex-math>$\\alpha + \\beta$</tex-math></inline-formula>
+           and bare math <inline-formula><tex-math>\\gamma = 1/\\sqrt{1-v^2/c^2}</tex-math></inline-formula>.</p>
+        <disp-formula id="eq1"><label>(1)</label><tex-math>$$E^2 = (pc)^2 + (mc^2)^2$$</tex-math></disp-formula>
+        <p>Where <inline-formula><tex-math>p</tex-math></inline-formula> is momentum.</p>
+      </sec></body>
+    </article>"""
+    meta = _parse(xml)
+    assert meta["abstract"] == "Mass-energy relation $E = mc^2$."
+    # Small display equation attaches to preceding prose rather than forming a tiny orphan chunk.
+    assert len(meta["paragraphs"]) == 2
+    assert meta["paragraphs"][0] == (
+        "Inline math with delimiters $\\alpha + \\beta$ "
+        "and bare math $\\gamma = 1/\\sqrt{1-v^2/c^2}$. "
+        "$$E^2 = (pc)^2 + (mc^2)^2$$ (1)"
+    )
+    assert meta["paragraphs"][1] == "Where $p$ is momentum."
+
+
+def test_parse_jats_strips_latex_preamble_and_avoids_mathml_duplication():
+    xml = """<article xmlns:mml="http://www.w3.org/1998/Math/MathML" xmlns:xlink="http://www.w3.org/1999/xlink">
+      <front><article-meta>
+        <title-group><article-title>PMC Math</article-title></title-group>
+      </article-meta></front>
+      <body><sec>
+        <p>We define
+          <inline-formula><alternatives>
+            <tex-math id="M1">\\documentclass[12pt]{minimal}
+              \\usepackage{amsmath}
+              \\begin{document}
+              $$\\nabla \\cdot \\mathbf{E} = \\rho / \\varepsilon_0$$
+              \\end{document}
+            </tex-math>
+            <mml:math><mml:mi>E</mml:mi><mml:mo>=</mml:mo><mml:mi>dup</mml:mi></mml:math>
+            <inline-graphic xlink:href="eq1.gif"/>
+          </alternatives></inline-formula>
+          and legacy MathML <inline-formula><mml:math><mml:mi>x</mml:mi><mml:mo>+</mml:mo><mml:mn>1</mml:mn></mml:math></inline-formula>.
+        </p>
+        <disp-formula><label>(2)</label><graphic xlink:href="img_only.png"/></disp-formula>
+        <disp-formula><tex-math>F = ma</tex-math></disp-formula>
+      </sec></body>
+    </article>"""
+    meta = _parse(xml)
+    assert len(meta["paragraphs"]) == 1
+    p = meta["paragraphs"][0]
+    assert "$$\\nabla \\cdot \\mathbf{E} = \\rho / \\varepsilon_0$$" in p
+    assert "\\documentclass" not in p
+    assert "dup" not in p
+    assert "x + 1" in p
+    assert "$$F = ma$$" in p
+    # Graphic-only disp-formula must not emit a stray "(2)" label.
+    assert "(2)" not in p
+
+
+def test_parse_jats_large_and_page_boundary_display_equations():
+    from litkit.build.helpers import pack_body
+
+    big_eq = r"\begin{align}" + " + ".join(f"x_{i}" for i in range(60)) + r"\end{align}"
+    xml = f"""<article>
+      <front><article-meta>
+        <article-id pub-id-type="publisher-id" specific-use="corpus-source">physics/notes.pdf</article-id>
+        <title-group><article-title>Physics Notes</article-title></title-group>
+      </article-meta></front>
+      <body>
+        <sec sec-type="page" id="page-1"><label>1</label>
+          <p>Page one intro.</p>
+        </sec>
+        <sec sec-type="page" id="page-2"><label>2</label>
+          <disp-formula><tex-math>$$a^2 + b^2 = c^2$$</tex-math></disp-formula>
+          <p>Page two explanation.</p>
+          <disp-formula><tex-math>{big_eq}</tex-math></disp-formula>
+        </sec>
+        <sec sec-type="page" id="page-3"><label>3</label>
+          <disp-formula><tex-math>$$\\hbar \\omega = h \\nu$$</tex-math></disp-formula>
+        </sec>
+      </body>
+    </article>"""
+    meta = parse_xml_fileobj(io.BytesIO(xml.encode("utf-8")), "notes.xml")
+    assert meta is not None
+    assert meta["source_path"] == "physics/notes.pdf"
+    # Page 2's leading small equation attaches to Page 2 prose, never Page 1!
+    # Page 2's large equation stays standalone. Page 3's sole equation is preserved.
+    assert meta["paragraphs"] == [
+        "Page one intro.",
+        "$$a^2 + b^2 = c^2$$ Page two explanation.",
+        big_eq,
+        "$$\\hbar \\omega = h \\nu$$",
+    ]
+    assert meta["paragraph_pages"] == [1, 2, 2, 3]
+    chunks = pack_body(meta, max_chars=1200, min_chars=300, overlap_chars=50)
+    assert [(page, "$$a^2 + b^2 = c^2$$" in text) for text, page in chunks if page == 2][0] == (2, True)
+    assert any(page == 3 and "$$\\hbar \\omega = h \\nu$$" in text for text, page in chunks)
+
+
+def test_parse_jats_linearizes_table_wrap_when_enabled_with_page_attribution():
+    xml = """<article>
+      <front><article-meta>
+        <article-id pub-id-type="publisher-id" specific-use="corpus-source">policy/safety.pdf</article-id>
+        <title-group><article-title>Radiation Safety Policy</article-title></title-group>
+      </article-meta></front>
+      <body>
+        <sec sec-type="page" id="page-4"><label>4</label>
+          <p>Exposure thresholds are summarized below.</p>
+          <table-wrap id="tab1">
+            <label>Table 1</label>
+            <caption><title>Annual Dose Limits</title><p>Values in mSv.</p></caption>
+            <table>
+              <thead>
+                <tr><th>Worker Class</th><th>Limit | Unit</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>Occupational</td><td>50 mSv</td></tr>
+                <tr><td>Public</td><td>1 mSv</td></tr>
+              </tbody>
+            </table>
+            <table-wrap-foot><p>Source: 10 CFR 835.</p></table-wrap-foot>
+          </table-wrap>
+          <disp-formula><tex-math>$$D = H \\cdot w_T$$</tex-math></disp-formula>
+          <p>Where w_T is the tissue weighting factor.</p>
+        </sec>
+        <sec sec-type="page" id="page-5"><label>5</label>
+          <table-wrap id="tab2">
+            <caption><title>Pre-linearized Summary</title></caption>
+            <alternatives>
+              <preformat>Metric: Threshold
+Max Temp: 350 K</preformat>
+              <graphic xlink:href="tab2.png" xmlns:xlink="http://www.w3.org/1999/xlink"/>
+            </alternatives>
+          </table-wrap>
+          <ref-list><p>Excluded reference.</p><table-wrap><p>Excluded ref table.</p></table-wrap></ref-list>
+        </sec>
+      </body>
+    </article>"""
+
+    # Default (PMC OA guardrail): tables excluded.
+    default_meta = parse_xml_fileobj(io.BytesIO(xml.encode("utf-8")), "safety.xml")
+    assert default_meta is not None
+    assert all("Occupational" not in p for p in default_meta["paragraphs"])
+    assert all("Max Temp" not in p for p in default_meta["paragraphs"])
+    assert any("$$D = H \\cdot w_T$$" in p for p in default_meta["paragraphs"])
+
+    # Enabled: tables linearized cleanly with physical page attribution.
+    meta = parse_xml_fileobj(
+        io.BytesIO(xml.encode("utf-8")),
+        "safety.xml",
+        include_tables=True,
+    )
+    assert meta is not None
+    assert len(meta["paragraphs"]) == len(meta["paragraph_pages"]) == 4
+    assert meta["paragraph_pages"] == [4, 4, 4, 5]
+    assert meta["paragraphs"][0] == "Exposure thresholds are summarized below."
+    table1 = meta["paragraphs"][1]
+    assert "Table 1: Annual Dose Limits Values in mSv." in table1
+    assert "| Worker Class | Limit \\| Unit |" in table1
+    assert "| --- | --- |" in table1
+    assert "| Occupational | 50 mSv |" in table1
+    assert "| Public | 1 mSv |" in table1
+    assert "Source: 10 CFR 835." in table1
+    # Display formula after table must attach to the following prose, not corrupt the table!
+    assert "$$D = H \\cdot w_T$$" not in table1
+    assert meta["paragraphs"][2] == "$$D = H \\cdot w_T$$ Where w_T is the tissue weighting factor."
+    table2 = meta["paragraphs"][3]
+    assert "Pre-linearized Summary" in table2
+    assert "Metric: Threshold" in table2
+    assert "Max Temp: 350 K" in table2
+    assert all("Excluded" not in p for p in meta["paragraphs"])
+
+
+@pytest.mark.parametrize("max_table_chars", [120, 600, 2500])
+def test_parse_jats_bounds_large_table_wrap_and_splits_with_headers(max_table_chars):
+    rows = "".join(
+        f"<tr><td>Gene_{i:04d}</td><td>{i * 0.25:.2f}</td><td>Pathway alpha beta gamma {i}</td></tr>"
+        for i in range(400)
+    )
+    xml = f"""<article>
+      <front><article-meta>
+        <article-id pub-id-type="publisher-id" specific-use="corpus-source">supp/data.pdf</article-id>
+        <title-group><article-title>Big Table</article-title></title-group>
+      </article-meta></front>
+      <body><sec sec-type="page"><label>7</label>
+        <table-wrap>
+          <label>Table S1</label>
+          <caption><title>Expression Matrix</title></caption>
+          <table>
+            <thead><tr><th>Gene</th><th>Fold</th><th>Notes</th></tr></thead>
+            <tbody>{rows}</tbody>
+          </table>
+        </table-wrap>
+      </sec></body>
+    </article>"""
+    meta = parse_xml_fileobj(
+        io.BytesIO(xml.encode("utf-8")),
+        "data.xml",
+        include_tables=True,
+        max_table_chars=max_table_chars,
+    )
+    assert meta is not None
+    segs = meta["paragraphs"]
+    assert segs
+    assert sum(len(s) for s in segs) <= max_table_chars
+    assert meta["paragraph_pages"] == [7] * len(segs)
+    assert segs[-1].endswith("...")
+    if max_table_chars >= 2500:
+        # Larger tables split into chunk-sized row groups, repeating caption/header.
+        assert len(segs) >= 2
+        assert all("| Gene | Fold | Notes |" in s for s in segs)
+
+
+def test_parallel_iter_tar_articles_respects_include_tables(tmp_path):
+    xml = """<article>
+      <front><article-meta><title-group><article-title>T</article-title></title-group></article-meta></front>
+      <body><sec>
+        <p>Intro.</p>
+        <table-wrap><table><tr><th>K</th><th>V</th></tr><tr><td>A</td><td>1</td></tr></table></table-wrap>
+      </sec></body>
+    </article>"""
+    tar = write_tar(tmp_path / "tables.tar", {"doc.xml": xml})
+    without = list(parallel_iter_tar_articles(tar, workers=2))
+    with_tables = list(parallel_iter_tar_articles(tar, workers=2, include_tables=True, max_table_chars=500))
+    assert without[0][1]["paragraphs"] == ["Intro."]
+    assert len(with_tables[0][1]["paragraphs"]) == 2
+    assert "| A | 1 |" in with_tables[0][1]["paragraphs"][1]
+
+
+def test_parse_jats_single_pass_no_xpath_and_pmc_oa_performance(monkeypatch):
+    import time
+
+    from lxml import etree
+
+    from litkit.ingest import parse_jats
+
+    rows = "".join(f"<tr><td>R{i}</td><td>{i}</td><td>{i * 2}</td></tr>" for i in range(500))
+    refs = "".join(
+        f"<ref id='r{i}'><mixed-citation>Author {i}. Paper title {i}. 2020.</mixed-citation></ref>"
+        for i in range(100)
+    )
+    xml = f"""<article xmlns:mml="http://www.w3.org/1998/Math/MathML">
+      <front><article-meta>
+        <article-id pub-id-type="pmcid">PMC555555</article-id>
+        <article-id pub-id-type="pmid">555555</article-id>
+        <title-group><article-title>PMC OA Benchmark Article</article-title></title-group>
+        <abstract><p>Abstract text with <inline-formula><tex-math>$k_B T$</tex-math></inline-formula>.</p></abstract>
+      </article-meta></front>
+      <body>
+        <sec><title>Methods</title>
+          <p>First paragraph of body text.</p>
+          <disp-formula><tex-math>$$\\Delta G = \\Delta H - T \\Delta S$$</tex-math></disp-formula>
+          <table-wrap><table><thead><tr><th>A</th><th>B</th><th>C</th></tr></thead><tbody>{rows}</tbody></table></table-wrap>
+          <fig><caption><p>Figure caption ignored.</p></caption></fig>
+          <p>Second paragraph of body text.</p>
+        </sec>
+      </body>
+      <back><ref-list>{refs}</ref-list></back>
+    </article>""".encode()
+
+    tree = etree.parse(io.BytesIO(xml))
+
+    # Guardrail: parse_jats() must not invoke XPath queries per article.
+    class _NoXPathTree:
+        def getroot(self):
+            return tree.getroot()
+
+        def xpath(self, *args, **kwargs):
+            raise AssertionError("parse_jats() must use single-pass lxml traversal, not XPath")
+
+    meta = parse_jats(_NoXPathTree())  # type: ignore[arg-type]
+    assert meta["pmcid"] == "PMC555555"
+    assert meta["pmid"] == "555555"
+    assert meta["abstract"] == "Abstract text with $k_B T$."
+    assert len(meta["paragraphs"]) == 2
+    assert "$$\\Delta G = \\Delta H - T \\Delta S$$" in meta["paragraphs"][0]
+    assert all("R499" not in p and "Author 99" not in p for p in meta["paragraphs"])
+
+    # Performance regression check: 100 full PMC-sized articles parse quickly.
+    t0 = time.monotonic()
+    for _ in range(100):
+        res = parse_jats(tree, include_tables=False)
+        assert len(res["paragraphs"]) == 2
+    elapsed_default = time.monotonic() - t0
+    assert elapsed_default < 5.0
+
+    # Early-stop table guardrail check: even a 500-row table with a 600-char cap parses fast.
+    t1 = time.monotonic()
+    for _ in range(100):
+        res = parse_jats(tree, include_tables=True, max_table_chars=600)
+        assert len(res["paragraphs"]) == 3
+        assert len(res["paragraphs"][1]) <= 600
+    elapsed_tables = time.monotonic() - t1
+    assert elapsed_tables < 5.0
+
+
+def test_parse_jats_floats_group_tables_and_nested_elements():
+    xml = """<article xmlns:mml="http://www.w3.org/1998/Math/MathML">
+      <front><article-meta>
+        <title-group><article-title>Floats and Nesting</article-title></title-group>
+      </article-meta></front>
+      <body><sec>
+        <p>Empty math placeholders
+          <inline-formula><alternatives><tex-math>$$</tex-math><mml:math>fallback</mml:math></alternatives></inline-formula>,
+          <inline-formula><tex-math>$$$$</tex-math></inline-formula>,
+          <inline-formula><tex-math>\\(\\)</tex-math></inline-formula>,
+          <inline-formula><tex-math>\\[\\]</tex-math></inline-formula>,
+          <inline-formula><tex-math>$</tex-math></inline-formula>,
+          inline display <disp-formula><tex-math>a = b</tex-math></disp-formula>,
+          <boxed-text><caption><p>Ignored nested caption.</p></caption></boxed-text>
+          and nested table <table-wrap><table><tr><th colspan=" 2 ">Span</th></tr><tr><td>X</td><td>Y</td></tr></table></table-wrap>.
+        </p>
+      </sec></body>
+      <floats-group>
+        <table-wrap-group>
+          <abstract><p>Must not hijack article abstract.</p></abstract>
+          <table-wrap>
+            <label>Table F1</label>
+            <caption><title>Floated Results</title></caption>
+            <table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody><tr><td>AUC</td><td>0.98</td></tr></tbody></table>
+          </table-wrap>
+        </table-wrap-group>
+        <fig><caption><p>Floated figure ignored.</p></caption></fig>
+      </floats-group>
+    </article>"""
+
+    # Default: floats-group and nested tables excluded; no garbage repeated '$'.
+    meta_off = _parse(xml)
+    assert meta_off is not None
+    assert meta_off["abstract"] == ""
+    assert len(meta_off["paragraphs"]) == 1
+    p = meta_off["paragraphs"][0]
+    assert "fallback" in p
+    assert "$$a = b$$" in p
+    assert "$$$" not in p
+    assert r"\(\)" not in p
+    assert r"\[\]" not in p
+    assert "Ignored nested caption" not in p
+    assert "Floated Results" not in p
+    assert "Span" not in p
+
+    # With include_tables=True: both nested table-wrap and floats-group table-wrap are linearized.
+    meta_on = parse_xml_fileobj(io.BytesIO(xml.encode("utf-8")), include_tables=True)
+    assert meta_on is not None
+    assert meta_on["abstract"] == ""
+    assert len(meta_on["paragraphs"]) == 3
+    assert "| Span |  |" in meta_on["paragraphs"][1]
+    assert "| X | Y |" in meta_on["paragraphs"][1]
+    assert "Table F1: Floated Results" in meta_on["paragraphs"][2]
+    assert "| AUC | 0.98 |" in meta_on["paragraphs"][2]
+    assert all("Floated figure ignored" not in para for para in meta_on["paragraphs"])

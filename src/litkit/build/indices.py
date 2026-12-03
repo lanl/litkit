@@ -60,7 +60,7 @@ def init_empty_indices(
         raise ValueError("--init-indices-only requires --faiss-writer")
     
     with FileLock(cfg.faiss_lock):
-        if not cfg.paper_index_path.exists():
+        if cfg.stage1_mode != "none" and not cfg.paper_index_path.exists():
             if cfg.papers_index == "flat":
                 paper_base = flat_ip_index(paper_dim)
             else:

@@ -6,6 +6,10 @@ internal versions are summarized under 0.3.33.
 
 ## [Unreleased]
 
+### Added
+- `parse_jats()` now uses a single-pass `lxml` traversal that extracts `<tex-math>` equations from `<inline-formula>` and `<disp-formula>` (keeping small display equations attached to surrounding prose) and optionally linearizes `<table-wrap>` tables with physical page attribution via `--include-tables` / `--max-table-chars` (default off for PMC OA cluster scale). (#45)
+- Workspace-level `--stage1-mode {specter2,mpnet,none}` stored in SQLite `workspace_meta` for non-academic/policy corpora, plus automatic small-corpus Stage-1 pass-through when document count is at most `top_papers`. (#45)
+
 ### Fixed
 - Backfill embeds each missing paper and passage once per pass when index saves are throttled. Reconciliation checks revised vectors before marking them indexed. (#6)
 - Removing or replacing chunks in an IVF-PQ index preserves search IDs and scores for the remaining passages.
