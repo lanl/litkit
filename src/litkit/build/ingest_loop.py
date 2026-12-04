@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Iterator, Sequence
 import faiss
 
 from litkit.progress import eprint as _eprint
+from litkit.portable.record import SOURCE_SCHEMA, archive_identity, source_record, settings_record
 from litkit.embeddings.base import (
     progress_newline as _progress_newline,
     progress_write as _progress_write,
@@ -60,7 +61,8 @@ from litkit.db.schema import ensure_in_index_columns, ensure_paper_embedding_col
 from litkit.db.sharding import producer_shard_lock
 from litkit.segments.metadata import verify_legacy_shard
 from litkit.build.helpers import (
-    pack_body,
+    article_passages,
+    paper_input,
     dedupe_papers_with_doc_ids,
     dedupe_chunks_with_doc_ids,
 )
@@ -508,11 +510,23 @@ def process_tar_files(
         revised_shard_papers.clear()
 
     def process_tar(tpath: Path) -> None:
+        provenance = None
+        try:
+            initial_identity = archive_identity(tpath)
+        except FileNotFoundError:
+            initial_identity = None
+        source_settings = settings_record(chunk_target_chars, chunk_min_chars, chunk_overlap, include_tables,
+                                          max_table_chars, paper_embedder, chunk_embedder)
         rebuilding_tar = str(tpath) in rebuild_tars
         # Number of *persisted* members previously processed for this tar shard
         start_persisted = int(ckpt_stream.get(str(tpath), 0))
         processed_count = start_persisted  # increments after each successfully handled member
         persisted_count = start_persisted  # last value safely fsynced via commit + checkpoint
+
+        def flush_tar_batch(members):
+            if initial_identity is not None and archive_identity(tpath) != initial_identity:
+                raise ValueError(f"Source changed while ingesting {tpath}")
+            flush_batch(str(tpath), members)
 
         # Set LITKIT_TAR_PRESCAN=0 to skip counting members
         total_members = (
@@ -604,7 +618,7 @@ def process_tar_files(
                     if manifest_article is not None and meta is not None:
                         refresh_known_member(f, m, meta, manifest_article)
                         if pending_refreshes >= ckpt_every:
-                            flush_batch(str(tpath), start_persisted)
+                            flush_tar_batch(start_persisted)
                     skipped += 1
                     if skipped == start_persisted:
                         _render(force=True)  # render resume point
@@ -631,7 +645,7 @@ def process_tar_files(
                         if manifest_article is not None and meta is not None:
                             refresh_known_member(f, m, meta, manifest_article)
                             if pending_refreshes >= ckpt_every:
-                                flush_batch(str(tpath), processed_count + 1)
+                                flush_tar_batch(processed_count + 1)
                         processed_count += 1
                         continue
 
@@ -643,6 +657,12 @@ def process_tar_files(
                 # ═══════════════════════════════════════════════════════════════════
                 # SLOW PATH - Savepoint-protected writes
                 # ═══════════════════════════════════════════════════════════════════
+
+                if provenance is None:
+                    if initial_identity is None:
+                        raise ValueError(f"Source appeared after ingestion began: {tpath}")
+                    provenance = source_record(tpath, source_settings, expected=initial_identity)
+                    conn.execute(SOURCE_SCHEMA)
 
                 # Snapshot buffer lengths BEFORE processing so we can truncate on rollback
                 buf_snapshot = (
@@ -727,11 +747,7 @@ def process_tar_files(
                         )
                         pid = cur.lastrowid
 
-                    ta = (meta["title"] or "").strip()
-                    ab = (meta["abstract"] or "").strip()
-                    ta_ab = (ta + " " + ab).strip() or (
-                        meta["paragraphs"][0][:800] if meta["paragraphs"] else "untitled"
-                    )
+                    ta_ab = paper_input(meta)
                     old_ids = []
                     reuse_embedding = False
                     if existing_row:
@@ -804,6 +820,10 @@ def process_tar_files(
                     else:
                         cur.execute("UPDATE papers SET embedding_text=? WHERE id=?", (ta_ab, pid))
 
+                    if provenance:
+                        cur.execute("INSERT OR IGNORE INTO build_sources VALUES (?,?,?,?)", provenance)
+                    cur.execute("UPDATE papers SET license=?,license_url=?,build_member=? WHERE id=?",
+                                (meta.get("license"), meta.get("license_url"), f, pid))
                     bibliography = meta.get("references")
                     cur.execute("UPDATE papers SET references_json=?, publication_source=?, article_type=?, "
                                 "publication_types=?, retracted=? WHERE id=?", (
@@ -812,16 +832,9 @@ def process_tar_files(
                     ))
                     if has_refresh_table:
                         cur.execute("DELETE FROM publication_refreshes WHERE path=?", (f,))
-                    body = pack_body(meta, chunk_target_chars, chunk_min_chars, chunk_overlap)
-                    abstract_section = "Abstract" if ab else None
-                    abstract_refs = tuple(dict.fromkeys(rid for _, _, rid in meta.get("abstract_citations", [])))
-                    proposed_chunks = [(-1, ta_ab, None, abstract_section, abstract_refs)] if ta_ab else []
-                    proposed_chunks.extend(
-                        (i, item[0], item[1], getattr(item, "section", None), getattr(item, "citations", ()))
-                        for i, item in enumerate(body)
-                    )
-
-                    for ord_i, text_i, page, section, refs in proposed_chunks:
+                    for ord_i, text_i, page, section, refs in article_passages(
+                        meta, ta_ab, chunk_target_chars, chunk_min_chars, chunk_overlap
+                    ):
                         cur.execute(
                             "INSERT INTO chunks(paper_id, ord, text, page, section, cited_refs) VALUES (?,?,?,?,?,?)",
                             (pid, ord_i, text_i, page, section, json.dumps(refs) if refs else None),
@@ -894,12 +907,12 @@ def process_tar_files(
                     or len(chunk_ids_buf) >= chunk_batch
                     or (not embed_producer and processed_count - persisted_count >= ckpt_every)
                 ):
-                    flush_batch(str(tpath), processed_count)
+                    flush_tar_batch(processed_count)
                     persisted_count = processed_count
                     _render(force=True)
 
             if pending_refreshes or processed_count != persisted_count or str(tpath) not in ckpt_stream:
-                flush_batch(str(tpath), processed_count)
+                flush_tar_batch(processed_count)
         _render(force=True)
         _progress_newline(sys.stderr)
 

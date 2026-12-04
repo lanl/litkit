@@ -133,6 +133,23 @@ def pack_body(meta: ArticleMeta, max_chars: int, min_chars: int, overlap_chars: 
     return chunks
 
 
+def paper_input(meta):
+    title = (meta.get("title") or "").strip()
+    abstract = (meta.get("abstract") or "").strip()
+    return (title + " " + abstract).strip() or (
+        meta["paragraphs"][0][:800] if meta["paragraphs"] else "untitled"
+    )
+
+
+def article_passages(meta, paper_text, target, minimum, overlap):
+    """Yield the stable ordinal, text, page, section and citations for each vector."""
+    abstract_refs = tuple(dict.fromkeys(rid for _, _, rid in meta.get("abstract_citations", [])))
+    if paper_text:
+        yield -1, paper_text, None, "Abstract" if (meta.get("abstract") or "").strip() else None, abstract_refs
+    for ordinal, chunk in enumerate(pack_body(meta, target, minimum, overlap)):
+        yield ordinal, chunk[0], chunk[1], getattr(chunk, "section", None), getattr(chunk, "citations", ())
+
+
 def dedupe_papers_with_doc_ids(
     ids: list[int], texts: list[str], doc_ids: list[str], *, keep_last: bool = False
 ) -> tuple[list[int], list[str], list[str]]:

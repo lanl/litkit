@@ -228,6 +228,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
     revisions = conn.execute(f"""
         SELECT m.history_only, m.new_alias, p.doc_id, m.main_pid, p.id, dest.doc_id, p.pmid, p.pmcid, p.title, p.abstract,
                {p_cols['source_path']}, {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']}, {p_cols['references_json']},
+               {p_cols['license']}, {p_cols['license_url']}, {p_cols['build_member']},
                {p_cols['publication_source']}, {p_cols['article_type']}, {p_cols['publication_types']}, {p_cols['retracted']},
                COALESCE(p.embedding_text, (SELECT c.text FROM {shard}.chunks c
                           WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id DESC LIMIT 1))
@@ -253,6 +254,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
         authors,
         journal,
         references_json,
+        license_name, license_url, build_member,
         publication_source, article_type, publication_types, retracted,
         embedding_text,
     ) in revisions:
@@ -284,6 +286,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
                 (SELECT text FROM chunks WHERE paper_id=:id AND ord=-1 ORDER BY id DESC LIMIT 1)
             ) IS :input THEN in_index ELSE 0 END,
                 title=:title, abstract=:abstract, source_path=:source, embedding_text=:input, references_json=:refs,
+                license=:license, license_url=:url, build_member=:member,
                 publication_source=:publication_source, article_type=:article_type,
                 publication_types=:types, retracted=:retracted,
                 doi=COALESCE(NULLIF(:doi,''), doi),
@@ -292,6 +295,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
                 journal=COALESCE(NULLIF(:journal,''), journal),
                 pmid=COALESCE(NULLIF(pmid,''), :pmid), pmcid=COALESCE(NULLIF(pmcid,''), :pmcid) WHERE id=:id
         """, {"title": title, "abstract": abstract, "source": source_path, "input": embedding_text, "refs": references_json,
+              "license": license_name, "url": license_url, "member": build_member,
               "publication_source": publication_source, "article_type": article_type, "types": publication_types, "retracted": retracted,
               "doi": doi, "year": year, "authors": authors, "journal": journal,
               "id": main_id, "pmid": pmid, "pmcid": pmcid})
@@ -398,14 +402,19 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
 
                 embedding_text = paper_embedding_column(main_conn, shard_alias)
 
+                if main_cur.execute(f"SELECT 1 FROM {shard_alias}.sqlite_master WHERE name='build_sources'").fetchone():
+                    from litkit.portable.record import SOURCE_SCHEMA
+                    main_cur.execute(SOURCE_SCHEMA)
+                    main_cur.execute(f"INSERT OR IGNORE INTO build_sources SELECT * FROM {shard_alias}.build_sources")
                 # 1) BULK MERGE PAPERS
                 # Insert papers that don't already exist (by doc_id)
                 main_cur.execute(f"""
                     INSERT OR IGNORE INTO papers(
-                        doc_id, pmid, pmcid, doi, year, authors, journal, title, abstract, source_path, embedding_text, references_json, publication_source, article_type, publication_types, retracted, in_index
+                        doc_id, pmid, pmcid, doi, year, authors, journal, title, abstract, source_path, embedding_text, references_json, license, license_url, build_member, publication_source, article_type, publication_types, retracted, in_index
                     )
                     SELECT p.doc_id, p.pmid, p.pmcid, {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']},
                            p.title, p.abstract, {source_path}, {embedding_text}, {p_cols['references_json']},
+                           {p_cols['license']}, {p_cols['license_url']}, {p_cols['build_member']},
                            {p_cols['publication_source']}, {p_cols['article_type']}, {p_cols['publication_types']}, {p_cols['retracted']}, 0
                     FROM {shard_alias}.papers p
                     WHERE p.doc_id IS NOT NULL

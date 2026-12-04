@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS papers (
   -- Paper vector input when multiple versions share an ID
   embedding_text TEXT,
   references_json TEXT,
+  license TEXT, license_url TEXT, build_member TEXT,
   publication_source BLOB,
   article_type TEXT,
   publication_types TEXT,
@@ -94,7 +95,7 @@ def optional_paper_columns(
     return {
         name: (f"{prefix}{name}" if name in cols else "NULL")
         for name in ("doc_id", "source_path", "doi", "year", "authors", "journal", "references_json",
-                     "publication_source", "article_type", "publication_types", "retracted")
+                     "license", "license_url", "build_member", "publication_source", "article_type", "publication_types", "retracted")
     }
 
 
@@ -252,6 +253,8 @@ def ensure_paper_embedding_column(conn: sqlite3.Connection) -> None:
 
 
 _ADDED_COLUMNS = (
+    ("papers", "license", "TEXT"), ("papers", "license_url", "TEXT"),
+    ("papers", "build_member", "TEXT"),
     ("papers", "publication_source", "BLOB"),
     ("papers", "article_type", "TEXT"),
     ("papers", "publication_types", "TEXT"),

@@ -1845,6 +1845,11 @@ def main():
         sys.stderr.write("[env] Python >= 3.10 required.\n")
         sys.exit(2)
 
+    if sys.argv[1:2] == ["export-vectors"]:
+        from litkit.portable.cli import main as portable_main
+        portable_main(sys.argv[1:])
+        return
+
     if sys.argv[1:2] == ["build-fts"]:
         from contextlib import closing
         from litkit.config.paths import WorkspacePaths
@@ -1902,6 +1907,7 @@ def main():
     ap = argparse.ArgumentParser(
         description="An air-gapped HPC two-stage RAG pipeline for the PMC-OA corpus",
         epilog=(
+            "  litkit export-vectors DIR   Export vectors and a text-free passage mapping\n"
             "  litkit build-fts [--workspace DIR]  Index passage text for exact search\n"
             "Progressive retrieval subcommands (all support --json, --limit, --max-chars):\n"
             "  litkit search-papers [query]   Stage-1 / metadata search with filters\n"

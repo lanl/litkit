@@ -32,7 +32,7 @@ def reset_publication(conn: sqlite3.Connection, sqlite_dir: Path, seg_dir: Path)
 
     if read_publication(conn):
         conn.execute("UPDATE ingest_publication SET tar=NULL WHERE singleton=1")
-    for table in ("merged_paper_revisions", "obsolete_chunk_vectors", "obsolete_paper_vectors", "paper_doc_aliases", "paper_citation_links"):
+    for table in ("merged_paper_revisions", "obsolete_chunk_vectors", "obsolete_paper_vectors", "paper_doc_aliases", "paper_citation_links", "build_sources"):
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
             conn.execute(f"DELETE FROM {table}")
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='merged_shard_checkpoints'").fetchone():
