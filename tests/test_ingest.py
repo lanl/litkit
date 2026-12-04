@@ -87,6 +87,8 @@ def test_parse_pubmed_record():
         "title": "A PubMed record",
         "abstract": "Only an abstract.",
         "paragraphs": [],
+        "publication_types": ["other"],
+        "retracted": False,
     }
 
 
@@ -937,3 +939,15 @@ def test_parse_pubmed_ignores_doi_of_cited_reference():
     meta = _parse(xml)
     assert meta is not None
     assert meta["doi"] == "10.9999/own.2018.1"
+
+def test_pubmed_publication_types_distinguish_notice_from_target():
+    for label, expected, retracted in [
+        ("Retraction of Publication", ["retraction"], False),
+        ("Retracted Publication", ["other"], True),
+        ("Meta-Analysis", ["meta-analysis"], False),
+    ]:
+        xml = pubmed_xml("123", "Record", "Summary").replace(
+            "</Article>", f"<PublicationTypeList><PublicationType>{label}</PublicationType>"
+            "</PublicationTypeList></Article>")
+        meta = _parse(xml)
+        assert (meta["publication_types"], meta["retracted"]) == (expected, retracted)

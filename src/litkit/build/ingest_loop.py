@@ -204,6 +204,7 @@ def process_tar_files(
     parse_workers: int,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
+    publication_manifest: Path | None = None,
     _producer_locked: bool = False,
 ) -> tuple[faiss.Index | None, faiss.Index, int, int]:
     """Process tar files and ingest articles into DB and indices.
@@ -273,6 +274,13 @@ def process_tar_files(
 
     papers_added_total = 0
     chunks_added_total = 0
+
+    manifest_articles = {}
+    if publication_manifest is not None:
+        with Path(publication_manifest).open(encoding="utf-8") as source:
+            manifest_articles = json.load(source)["articles"]
+        if not isinstance(manifest_articles, dict):
+            raise ValueError("Expected text-fetch workspace metadata with an articles mapping")
 
     replaced_papers: set[int] = set()
     replaced_chunks: set[int] = set()
@@ -697,8 +705,17 @@ def process_tar_files(
                         )
 
                     bibliography = meta.get("references")
-                    cur.execute("UPDATE papers SET references_json=? WHERE id=?", (
-                        json.dumps(bibliography, ensure_ascii=False) if bibliography is not None else None, pid,
+                    types = meta.get("publication_types", ["other"])
+                    retracted = bool(meta.get("retracted"))
+                    if extra := manifest_articles.get(m.name.removeprefix("./")):
+                        from litkit.ingest.publication_types import classify
+
+                        types, marked = classify([*types, *extra.get("publication_types", [])])
+                        retracted = retracted or marked or extra.get("retracted") is True
+                    cur.execute("UPDATE papers SET references_json=?, article_type=?, "
+                                "publication_types=?, retracted=? WHERE id=?", (
+                        json.dumps(bibliography, ensure_ascii=False) if bibliography is not None else None,
+                        meta.get("article_type"), json.dumps(types), int(retracted), pid,
                     ))
                     body = pack_body(meta, chunk_target_chars, chunk_min_chars, chunk_overlap)
                     abstract_section = "Abstract" if ab else None

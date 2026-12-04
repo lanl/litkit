@@ -16,6 +16,8 @@ Design notes:
 
 from __future__ import annotations
 
+import json
+import warnings
 import math
 import re
 import sqlite3
@@ -51,7 +53,7 @@ if TYPE_CHECKING:
 VALID_PASSAGE_MODES: tuple[str, ...] = ("hybrid", "semantic", "exact")
 VALID_PAPER_MODES: tuple[str, ...] = ("auto", "semantic", "lexical", "hybrid")
 _VALID_FILTER_KEYS = frozenset(
-    {"year_from", "year_to", "author", "doi", "pmcid", "pmid", "journal"}
+    {"year_from", "year_to", "author", "doi", "pmcid", "pmid", "journal", "types", "exclude_types"}
 )
 
 _EXACT_STOPWORDS = _STOPWORDS | {"or", "so", "if", "do", "no", "up", "out", "any", "all"}
@@ -366,6 +368,8 @@ def _merge_filters(
     pmcid: str | None = None,
     pmid: str | None = None,
     journal: str | None = None,
+    types: Sequence[str] | str | None = None,
+    exclude_types: Sequence[str] | str | None = None,
 ) -> dict[str, Any]:
     merged: dict[str, Any] = {}
     if filters:
@@ -384,7 +388,7 @@ def _merge_filters(
         "doi": doi,
         "pmcid": pmcid,
         "pmid": pmid,
-        "journal": journal,
+        "journal": journal, "types": types, "exclude_types": exclude_types,
     }
     for k, v in explicit.items():
         if v is not None and v != "":
@@ -392,11 +396,16 @@ def _merge_filters(
     return merged
 
 
+class PublicationTypeWarning(UserWarning):
+    """The requested type filter is unavailable on a legacy database."""
+
+
 def _build_paper_filter_sql(
     conn: sqlite3.Connection,
     filters: Mapping[str, Any],
     *,
     alias: str = "p",
+    result_warnings: list[str] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Build parameterized SQL WHERE clauses for paper metadata filters."""
     if not filters:
@@ -404,6 +413,29 @@ def _build_paper_filter_sql(
     cols = table_columns(conn, "papers")
     clauses: list[str] = []
     params: dict[str, Any] = {}
+
+    for key in ("types", "exclude_types"):
+        values = filters.get(key)
+        if not values:
+            continue
+        from litkit.ingest.publication_types import PUBLICATION_TYPES
+
+        names = [values] if isinstance(values, str) else list(values)
+        if any(name not in PUBLICATION_TYPES for name in names):
+            raise ValueError(f"Unknown publication type in {names!r}. Choose from {sorted(PUBLICATION_TYPES)}.")
+        if "publication_types" not in cols:
+            message = "This workspace lacks publication types. Rebuild to filter by type."
+            if result_warnings is None:
+                warnings.warn(message, PublicationTypeWarning, stacklevel=3)
+            else:
+                result_warnings.append(message)
+            return ["1 = 0"], {}
+        keys = [f"f_{key}_{i}" for i in range(len(names))]
+        params.update(zip(keys, names, strict=True))
+        placeholders = ",".join(":" + k for k in keys)
+        exists = "EXISTS" if key == "types" else "NOT EXISTS"
+        clauses.append(f"{alias}.publication_types IS NOT NULL AND {exists}"
+                       f" (SELECT 1 FROM json_each({alias}.publication_types) WHERE value IN ({placeholders}))")
 
     if "year_from" in filters:
         if "year" not in cols:
@@ -523,7 +555,8 @@ def _paper_select_sql(conn: sqlite3.Connection, alias: str = "p") -> str:
     return (
         f"{alias}.id, {p_cols['doc_id']}, {alias}.pmid, {alias}.pmcid, "
         f"{p_cols['doi']}, {alias}.title, {alias}.abstract, "
-        f"{p_cols['year']}, {p_cols['authors']}, {p_cols['journal']}, {p_cols['source_path']}"
+        f"{p_cols['year']}, {p_cols['authors']}, {p_cols['journal']}, {p_cols['source_path']}, "
+        f"{p_cols['article_type']}, {p_cols['publication_types']}, {p_cols['retracted']}"
     )
 
 
@@ -554,6 +587,11 @@ def _disambiguate_file_handles(conn: sqlite3.Connection, rows: list[dict[str, An
             row["citation_handle"] = handle
 
 
+def _type_fields(raw, types, retracted):
+    return {"article_type": raw, "types": json.loads(types) if types else [],
+            "retracted": bool(retracted) if retracted is not None else None}
+
+
 def _row_to_paper_dict(
     row: tuple[Any, ...],
     *,
@@ -574,6 +612,7 @@ def _row_to_paper_dict(
     return {
         "paper_id": paper_id,
         "doc_id": doc_id,
+        **_type_fields(*row[11:14]),
         "pmcid": pmcid,
         "pmid": pmid,
         "doi": doi,
@@ -998,8 +1037,11 @@ def search_papers(
     pmcid: str | None = None,
     pmid: str | None = None,
     journal: str | None = None,
+    types: Sequence[str] | str | None = None,
+    exclude_types: Sequence[str] | str | None = None,
     mode: str = "auto",
     max_chars: int | None = None,
+    result_warnings: list[str] | None = None,
     connect_db=None,
 ) -> list[dict[str, Any]]:
     """Stage-1 and/or metadata search over papers with optional filters.
@@ -1042,12 +1084,12 @@ def search_papers(
         doi=doi,
         pmcid=pmcid,
         pmid=pmid,
-        journal=journal,
+        journal=journal, types=types, exclude_types=exclude_types,
     )
     query_s = (query or "").strip()
 
     with _open_conn(conn, db_path, connect_db) as db:
-        filter_clauses, filter_params = _build_paper_filter_sql(db, merged_filters)
+        filter_clauses, filter_params = _build_paper_filter_sql(db, merged_filters, result_warnings=result_warnings)
         cols = table_columns(db, "papers")
 
         # Pure metadata listing when no query text is given
@@ -1180,7 +1222,8 @@ def _fetch_passages_by_ids(
             SELECT c.id, c.paper_id, c.ord, c.text, {c_cols['section']}, {c_cols['page']},
                    p.title, p.pmid, p.pmcid,
                    {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']},
-                   {p_cols['source_path']}, {p_cols['doc_id']}
+                   {p_cols['source_path']}, {p_cols['doc_id']},
+                   {p_cols['article_type']}, {p_cols['publication_types']}, {p_cols['retracted']}
             FROM chunks c
             JOIN papers p ON p.id = c.paper_id
             WHERE c.id IN ({marks})
@@ -1225,6 +1268,7 @@ def _fetch_passages_by_ids(
                     match_types.get(chunk_id, "exact") if match_types is not None else "exact"
                 ),
                 "paper_title": title,
+                **_type_fields(*row[15:18]),
                 "pmid": pmid,
                 "pmcid": pmcid,
                 "doi": doi,
@@ -1541,6 +1585,9 @@ def search_passages(
     pmcid: str | None = None,
     pmid: str | None = None,
     journal: str | None = None,
+    types: Sequence[str] | str | None = None,
+    exclude_types: Sequence[str] | str | None = None,
+    result_warnings: list[str] | None = None,
     connect_db=None,
 ) -> list[dict[str, Any]]:
     """Search passages using `"hybrid"`, `"semantic"`, or `"exact"` retrieval.
@@ -1592,11 +1639,11 @@ def search_passages(
         doi=doi,
         pmcid=pmcid,
         pmid=pmid,
-        journal=journal,
+        journal=journal, types=types, exclude_types=exclude_types,
     )
 
     with _open_conn(conn, db_path, connect_db) as db:
-        filter_clauses, filter_params = _build_paper_filter_sql(db, merged_filters)
+        filter_clauses, filter_params = _build_paper_filter_sql(db, merged_filters, result_warnings=result_warnings)
 
         if norm_mode == "exact":
             exact_hits = _exact_passage_search(
@@ -1866,6 +1913,7 @@ def get_chunk_context(
             "year": year,
             "authors": authors,
             "journal": journal,
+            **_type_fields(*paper_row[11:14]),
             "source_path": paper["source_path"],
             "citation_handle": paper["citation_handle"],
             "target_ord": target_ord,

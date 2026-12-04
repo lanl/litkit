@@ -156,6 +156,8 @@ def _add_paper_filter_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--doi", type=str, default=None, help="Filter by exact DOI.")
     parser.add_argument("--pmcid", type=str, default=None, help="Filter by exact PMCID.")
     parser.add_argument("--pmid", type=str, default=None, help="Filter by exact PMID.")
+    parser.add_argument("--type", dest="types", action="append", help="Include papers with any listed publication type (repeatable).")
+    parser.add_argument("--exclude-type", dest="exclude_types", action="append", help="Exclude papers with a listed publication type (repeatable).")
     parser.add_argument("--journal", type=str, default=None, help="Filter by journal name.")
 
 
@@ -173,9 +175,16 @@ def _add_embedder_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _print_publication_types(row):
+    if row.get("types"):
+        print("    Publication types: " + ", ".join(row["types"]))
+    if row.get("retracted"):
+        print("    RETRACTED")
+
+
 def _collect_filters(args: argparse.Namespace) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for key in ("year_from", "year_to", "author", "doi", "pmcid", "pmid", "journal"):
+    for key in ("year_from", "year_to", "author", "doi", "pmcid", "pmid", "journal", "types", "exclude_types"):
         val = getattr(args, key, None)
         if val is not None and val != "":
             out[key] = val
@@ -225,6 +234,7 @@ def _run_search_papers(argv: list[str]) -> int:
             as_json=args.json,
         )
 
+    result_warnings = []
     filters = _collect_filters(args)
     query_s = (args.query or "").strip()
     stage1_mode = _read_stage1_mode_readonly(paths.db_path)
@@ -259,6 +269,7 @@ def _run_search_papers(argv: list[str]) -> int:
         results = search_papers(
             query=query_s or None,
             filters=filters,
+            result_warnings=result_warnings,
             limit=args.limit,
             db_path=paths.db_path,
             paper_index_path=paper_index_path,
@@ -281,6 +292,7 @@ def _run_search_papers(argv: list[str]) -> int:
                     "query": query_s,
                     "mode": effective_mode,
                     "filters": filters,
+                    **({"warnings": result_warnings} if result_warnings else {}),
                     "count": len(results),
                     "results": results,
                 }
@@ -288,6 +300,8 @@ def _run_search_papers(argv: list[str]) -> int:
         )
         return 0
 
+    for message in result_warnings:
+        print(message, file=sys.stderr)
     if not results:
         print("No matching papers found.")
         return 0
@@ -296,6 +310,7 @@ def _run_search_papers(argv: list[str]) -> int:
         year_s = f" ({p['year']})" if p.get("year") else ""
         handle = p.get("citation_handle", f"paper:{p['paper_id']}")
         print(f"[{idx}] {p['title'] or 'untitled'}{year_s} — {handle} (chunks={p['chunk_count']})")
+        _print_publication_types(p)
         if p.get("authors"):
             print(f"    Authors: {p['authors']}")
         if p.get("journal"):
@@ -364,6 +379,7 @@ def _run_search_passages(argv: list[str]) -> int:
             as_json=args.json,
         )
 
+    result_warnings = []
     filters = _collect_filters(args)
     sections = args.section if args.section else None
     section_arg: str | list[str] | None = (
@@ -419,6 +435,7 @@ def _run_search_passages(argv: list[str]) -> int:
             min_chunks_per_paper=args.min_chunks_per_paper,
             per_paper_cap=args.per_paper_cap,
             filters=filters,
+            result_warnings=result_warnings,
         )
     except ValueError as err:
         emit_cli_error("invalid_argument", str(err), as_json=args.json)
@@ -433,6 +450,7 @@ def _run_search_passages(argv: list[str]) -> int:
                     "mode": args.mode,
                     "section": section_arg,
                     "filters": filters,
+                    **({"warnings": result_warnings} if result_warnings else {}),
                     "count": len(results),
                     "results": results,
                 }
@@ -440,6 +458,8 @@ def _run_search_passages(argv: list[str]) -> int:
         )
         return 0
 
+    for message in result_warnings:
+        print(message, file=sys.stderr)
     if not results:
         print("No matching passages found.")
         return 0
@@ -447,6 +467,7 @@ def _run_search_passages(argv: list[str]) -> int:
     for idx, ch in enumerate(results, start=1):
         sec = f" [{ch['section']}]" if ch.get("section") else ""
         print(f"[{idx}] {ch['citation_handle']}{sec} (score={ch['score']:.4f}, {ch['match_type']})")
+        _print_publication_types(ch)
         if ch.get("paper_title"):
             print(f"    {ch['paper_title']}")
         print(f"    {ch['text']}")
@@ -510,6 +531,7 @@ def _run_chunk_context(argv: list[str]) -> int:
         return 0
 
     print(f"{ctx['title'] or 'untitled'} ({ctx['citation_handle']})")
+    _print_publication_types(ctx)
     for ch in ctx["chunks"]:
         marker = ">>>" if ch["is_target"] else "   "
         sec = f" [{ch['section']}]" if ch.get("section") else ""
@@ -586,6 +608,7 @@ def _run_get_paper(argv: list[str]) -> int:
 
     year_s = f" ({paper['year']})" if paper.get("year") else ""
     print(f"{paper['title'] or 'untitled'}{year_s} — {paper['citation_handle']}")
+    _print_publication_types(paper)
     if paper.get("authors"):
         print(f"Authors: {paper['authors']}")
     if paper.get("journal"):

@@ -114,6 +114,9 @@ class ArticleMeta(TypedDict):
     abstract: str
     paragraphs: list[str]
     source_path: NotRequired[str]
+    article_type: NotRequired[str]
+    publication_types: NotRequired[list[str]]
+    retracted: NotRequired[bool]
     references: NotRequired[list[dict[str, str]]]
     paragraph_citations: NotRequired[dict[int, list[tuple[int, int, str]]]]
     abstract_citations: NotRequired[list[tuple[int, int, str]]]
@@ -1134,6 +1137,16 @@ def parse_jats(
         "abstract": abstract or "",
         "paragraphs": paras,
     }
+    from litkit.ingest.publication_types import classify
+
+    raw_type = root.get("article-type", "")
+    subjects = root.findall("{*}front/{*}article-meta/{*}article-categories//{*}subject")
+    related = root.findall("{*}front/{*}article-meta/{*}related-article")
+    labels = [raw_type, *(_txt(node) for node in subjects)]
+    if any(node.get("related-article-type") == "retraction-in" for node in related):
+        labels.append("retracted")
+    meta["article_type"] = raw_type
+    meta["publication_types"], meta["retracted"] = classify(labels)
     if references is not None:
         meta["references"] = references
     if paragraph_citations:
@@ -1225,6 +1238,14 @@ def parse_pubmed(tree: etree._ElementTree) -> ArticleMeta:
         meta["doi"] = doi
     if year is not None:
         meta["year"] = year
+    from litkit.ingest.publication_types import classify
+
+    types = xp('//*[local-name()="MedlineCitation"]/*[local-name()="Article"]'
+               '/*[local-name()="PublicationTypeList"]/*[local-name()="PublicationType"]')
+    labels = [_txt(node) for node in types]
+    if xp('//*[local-name()="CommentsCorrections"][@RefType="RetractionIn"]'):
+        labels.append("retracted")
+    meta["publication_types"], meta["retracted"] = classify(labels)
     if authors_list:
         meta["authors"] = "; ".join(authors_list)
     if journal:

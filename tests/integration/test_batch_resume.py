@@ -1465,3 +1465,44 @@ def test_resume_retries_interrupted_staging_cleanup(tmp_path, archive, monkeypat
     assert build.run()[2:] == (1, 2)
     assert not list(build.segments.glob(".litkit-batch-*"))
     assert [len(ids) for ids, _ in build.consume()] == [3, 6]
+
+
+@pytest.mark.parametrize("producer", [False, True])
+def test_publication_types_update_across_archives(tmp_path, producer):
+    from litkit.retrieval import get_chunk_context, get_paper, search_papers, search_passages
+    import json
+
+    archive = tmp_path / "initial.tar"
+    build = Build(tmp_path / "sqlite", archive, producer=producer)
+    path = build.root / "litkit.sqlite3" if producer else build.db
+    source = tmp_path / "workspace.json"
+    source.write_text(json.dumps({"articles": {
+        "valid/notice.xml": {"publication_types": ["retraction-of-publication"]},
+        "valid/revised.xml": {"publication_types": ["retracted-publication"], "retracted": True},
+    }}))
+    title = "Cohort analysis"
+    original = jats(pmcid="PMC42", title=title).replace(
+        "research-article", "review-article").replace(
+        "<title-group>", "<article-categories><subj-group><subject>Systematic Review</subject>"
+        "</subj-group></article-categories><title-group>")
+    notice = jats(pmcid="PMC43", title="Cohort notice").replace("research-article", "retraction")
+    write_tar(archive, {"valid/original.xml": original, "valid/notice.xml": notice})
+    with closing(init_db(path)) as db:
+        for n in (0, 1):
+            if n:
+                archive = tmp_path / "later.tar"
+                write_tar(archive, {"valid/revised.xml": original})
+            build.run(tar_paths=[archive], publication_manifest=source)
+            if producer:
+                merge_shard_databases(db, delete_after_merge=False, segment_dir=build.segments)
+                build.ingest_merged(db)
+            paper = get_paper("PMC42", conn=db)
+            assert paper["article_type"] == "review-article"
+            assert paper["types"] == ["review", "systematic-review"]
+            assert paper["retracted"] is bool(n)
+            assert get_paper("PMC43", conn=db)["retracted"] is False
+            for hit in (get_chunk_context("PMC42", -1, conn=db),
+                        search_papers(types="review", exclude_types=["retraction"], conn=db)[0],
+                        search_passages("cohort", types="systematic-review", mode="exact", conn=db)[0]):
+                assert hit["retracted"] is bool(n)
+                assert hit["pmcid"] == "PMC42"
