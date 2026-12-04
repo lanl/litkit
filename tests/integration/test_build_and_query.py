@@ -1761,7 +1761,7 @@ def test_progressive_retrieval_cli_json_and_payload_bounds(tmp_path, monkeypatch
     tars = tmp_path / "tars"
     tars.mkdir()
     kras_xml = """<?xml version="1.0"?>
-    <article>
+    <article article-type="research-article">
       <front>
         <journal-meta><journal-title-group><journal-title>Nature</journal-title></journal-title-group></journal-meta>
         <article-meta>
@@ -1773,6 +1773,7 @@ def test_progressive_retrieval_cli_json_and_payload_bounds(tmp_path, monkeypatch
             <contrib contrib-type="author"><name><surname>Hlavacek</surname><given-names>William S.</given-names></name></contrib>
           </contrib-group>
           <pub-date pub-type="ppub"><year>2022</year></pub-date>
+          <related-article related-article-type="retraction-forward"/>
           <abstract><p>Kinetic characterization of KRAS G12C with SOS1 and SHP-2 inhibitors.</p></abstract>
         </article-meta>
       </front>
@@ -1925,3 +1926,7 @@ def test_progressive_retrieval_cli_json_and_payload_bounds(tmp_path, monkeypatch
     assert 1 <= leg_data["count"] <= 2
     assert sum(len(r["text"]) for r in leg_data["results"]) <= 150
     assert all("citation_handle" in r for r in leg_data["results"])
+    evidence = [r for r in leg_data["results"] if r["pmcid"] == "PMC555001"]
+    assert evidence and all(r["retracted"] and "research" in r["types"] for r in evidence)
+    packed = _ok(litkit(ws, "KRAS G12C", "--no-llm", "--limit", "2"))
+    assert "RETRACTED" in packed.stdout

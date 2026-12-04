@@ -199,3 +199,11 @@ def test_render_references_order_ids_and_title_fallback():
 def test_render_references_untitled_and_empty():
     assert render_references([{"docnum": 1}]) == "References\n[1] untitled."
     assert render_references([]) == "References\n"
+
+
+def test_retracted_paper_remains_flagged_in_the_cited_references():
+    _, refs = normalize_answer_and_build_refs(
+        "Evidence [1].", [{"paper_id": 7, "paper_title": "Original study", "retracted": True}]
+    )
+    assert refs[0]["retracted"] is True
+    assert "Original study. [RETRACTED]" in render_references(refs)

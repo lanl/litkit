@@ -1468,6 +1468,211 @@ def test_resume_retries_interrupted_staging_cleanup(tmp_path, archive, monkeypat
     assert [len(ids) for ids, _ in build.consume()] == [3, 6]
 
 
+@pytest.mark.parametrize("producer", [False, True])
+def test_publication_types_update_across_archives(tmp_path, producer):
+    from litkit.retrieval import get_chunk_context, get_paper, search_papers, search_passages
+    import json
+
+    archive = tmp_path / "initial.tar"
+    build = Build(tmp_path / "sqlite", archive, producer=producer)
+    path = build.root / "litkit.sqlite3" if producer else build.db
+    source = tmp_path / "workspace.json"
+    source.write_text(json.dumps({"articles": {
+        "valid/notice.xml": {"publication_types": ["retraction-of-publication"]},
+        "valid/revised.xml": {"publication_types": ["retracted-publication"], "retracted": True},
+    }}))
+    title = "Cohort analysis"
+    original = jats(pmcid="PMC42", title=title).replace(
+        "research-article", "review-article").replace(
+        "<title-group>", "<article-categories><subj-group><subject>Systematic Review</subject>"
+        "</subj-group></article-categories><title-group>")
+    notice = jats(pmcid="PMC43", title="Cohort notice").replace("research-article", "retraction")
+    write_tar(archive, {"valid/original.xml": original, "valid/notice.xml": notice})
+    with closing(init_db(path)) as db:
+        for n in (0, 1):
+            if n:
+                archive = tmp_path / "later.tar"
+                write_tar(archive, {"valid/revised.xml": original})
+            build.run(tar_paths=[archive], publication_manifest=source)
+            if producer:
+                merge_shard_databases(db, delete_after_merge=False, segment_dir=build.segments)
+                build.ingest_merged(db)
+            paper = get_paper("PMC42", conn=db)
+            assert paper["article_type"] == "review-article"
+            assert paper["types"] == ["review", "systematic-review"]
+            assert paper["retracted"] is bool(n)
+            assert get_paper("PMC43", conn=db)["retracted"] is False
+            for hit in (get_chunk_context("PMC42", -1, conn=db),
+                        search_papers(types="review", exclude_types=["retraction"], conn=db)[0],
+                        search_passages("cohort", types="systematic-review", mode="exact", conn=db)[0]):
+                assert hit["retracted"] is bool(n)
+                assert hit["pmcid"] == "PMC42"
+
+
+@pytest.mark.parametrize("build_mode", ["writer", "retained-producer", "detached-producer"])
+def test_refresh_known_member_from_changed_text_fetch_manifest(tmp_path, build_mode):
+    import json
+    from litkit.retrieval import get_paper
+
+    producer = build_mode != "writer"
+    archive = tmp_path / "articles.tar"
+    build = Build(tmp_path / "sqlite", archive, producer=producer)
+    db_path = build.root / "litkit.sqlite3" if producer else build.db
+    member = "valid/report.xml"
+    write_tar(archive, {member: jats(pmcid="PMC42", title="Technical report")})
+    sidecar = tmp_path / "workspace.json"
+    with closing(init_db(db_path)) as db:
+        for i, (labels, types, retracted) in enumerate([
+            (["Technical Report"], ["other"], False),
+            (["Systematic Review", "Retracted Publication"], ["systematic-review"], True),
+            (["Review"], ["review"], False),
+        ]):
+            info = {"source_types": {"osti": labels}, "publication_types": labels, "retracted": retracted}
+            sidecar.write_text(json.dumps({"articles": {member: info}}))
+            counts = build.run(publication_manifest=sidecar)[2:]
+            if i:
+                assert counts == (0, 0)
+            if producer:
+                merge_shard_databases(db, delete_after_merge=build_mode == "detached-producer",
+                                      segment_dir=build.segments)
+                build.ingest_merged(db)
+            paper = get_paper("PMC42", conn=db)
+            assert paper["article_type"] == "research-article"  # synthetic GROBID XML wrapper
+            assert paper["types"] == types
+            assert paper["retracted"] is retracted
+            chunk_ids = [c["chunk_id"] for c in paper["chunks"]]
+            if i:
+                assert chunk_ids == original_ids
+            else:
+                original_ids = chunk_ids
+
+
+def test_unconsumed_manifest_change_can_be_reversed_on_a_detached_producer(tmp_path):
+    import json
+    from litkit.retrieval import get_paper
+
+    archive = write_tar(tmp_path / "a.tar", {"valid/x.xml": jats(pmcid="PMC42", title="Report")})
+    build = Build(tmp_path / "sqlite", archive)
+    sidecar = tmp_path / "workspace.json"
+    with closing(init_db(build.root / "litkit.sqlite3")) as main:
+        build.run()
+        merge_shard_databases(main, delete_after_merge=True, segment_dir=build.segments)
+        build.ingest_merged(main)
+        for flag in (True, False):
+            sidecar.write_text(json.dumps({"articles": {"valid/x.xml": {"retracted": flag}}}))
+            assert build.run(publication_manifest=sidecar)[2:] == (0, 0)
+        merge_shard_databases(main, delete_after_merge=True, segment_dir=build.segments)
+        assert get_paper("PMC42", conn=main)["retracted"] is False
+
+
+def test_manifest_refresh_cannot_retract_a_different_paper_at_a_reused_path(tmp_path):
+    from litkit.retrieval import get_paper
+
+    archive = tmp_path / "changed.tar"
+    build = Build(tmp_path / "sqlite", archive, producer=False)
+    member = "valid/paper.xml"
+    write_tar(archive, {member: jats(pmcid="PMC41", title="Report A")})
+    build.run()
+    # Identical member size and timestamp alone cannot establish identity.
+    write_tar(archive, {member: jats(pmcid="PMC42", title="Report B")})
+    sidecar = tmp_path / "workspace.json"
+    sidecar.write_text('{"articles":{"valid/paper.xml":{"retracted":true}}}')
+    assert build.run(publication_manifest=sidecar)[2:] == (0, 0)
+    with closing(init_db(build.db)) as conn:
+        assert get_paper("PMC41", conn=conn)["retracted"] is False
+
+
+@pytest.mark.parametrize("writer_workers", [1, 2])
+@pytest.mark.parametrize("changed", ["body", "native_status"])
+def test_queued_manifest_refresh_cannot_replace_a_newer_archive_revision(tmp_path, writer_workers, changed):
+    from litkit.retrieval import get_paper
+
+    archive = tmp_path / "changed.tar"
+    member = "valid/paper.xml"
+    xml = jats(pmcid="PMC41", title="Report", paragraphs=["Revision A"])
+    if changed == "native_status":
+        initial = xml.replace("</article-meta>", '<related-article related-article-type="retraction-forward"/></article-meta>')
+        updated = initial.replace("retraction-forward", "unrelated-relation")
+    else:
+        initial = xml
+        updated = xml.replace("Revision A", "Revision B")
+    assert len(initial) == len(updated)
+    write_tar(archive, {member: initial})
+    root = tmp_path / "sqlite"
+    producer = Build(root, archive)
+    writer = Build(root, archive, producer=False)
+    with closing(init_db(root / "litkit.sqlite3")) as main:
+        producer.run(parse_workers=2)
+        merge_shard_databases(main, delete_after_merge=True, segment_dir=producer.segments)
+        producer.ingest_merged(main)
+        sidecar = tmp_path / "workspace.json"
+        # Force a queued status change even when the old XML was itself retracted.
+        sidecar.write_text('{"articles":{"valid/paper.xml":{"publication_types":["review"],"retracted":true}}}')
+        assert producer.run(publication_manifest=sidecar)[2:] == (0, 0)
+        # A newer version took ownership of the same path before the consumer
+        # could apply the queued status for Report A.
+        write_tar(archive, {member: updated})
+        writer.run(conn=main, rebuild=True, parse_workers=writer_workers)
+        merge_shard_databases(main, delete_after_merge=True, segment_dir=producer.segments)
+        paper = get_paper("PMC41", conn=main)
+        assert (paper["types"], paper["retracted"]) == (["research"], False)
+
+
+@pytest.mark.parametrize("bridge_shard", [0, 1], ids=["bridge-first", "refresh-first"])
+def test_legacy_bridge_does_not_inherit_older_members_queued_retraction(tmp_path, bridge_shard):
+    from litkit.retrieval import get_paper
+
+    member = "article.xml"
+    old = Build(tmp_path, tmp_path / "original.tar", shard_id=1 - bridge_shard)
+    bridge = Build(tmp_path, tmp_path / "revision.tar", shard_id=bridge_shard)
+    write_tar(old.tar, {member: jats(pmid="123", title="Original report")})
+    write_tar(bridge.tar, {member: jats(pmid="123", pmcid="PMC42", title="Revised report")})
+    with closing(init_db(tmp_path / "litkit.sqlite3")) as main:
+        old.run()
+        merge_shard_databases(main, delete_after_merge=True, segment_dir=old.segments)
+        old.ingest_merged(main)
+        sidecar = tmp_path / "workspace.json"
+        sidecar.write_text('{"articles":{"article.xml":{"retracted":true}}}')
+        assert old.run(publication_manifest=sidecar)[2:] == (0, 0)
+        bridge.run()
+        # A queued producer shard from before article-status provenance was recorded.
+        with closing(sqlite3.connect(bridge.db)) as shard:
+            for field in ("publication_source", "article_type", "publication_types", "retracted"):
+                shard.execute(f"ALTER TABLE papers DROP COLUMN {field}")
+            shard.commit()
+        for _ in range(2):
+            merge_shard_databases(main, delete_after_merge=False, segment_dir=bridge.segments)
+            paper = get_paper("PMC42", conn=main)
+            assert (paper["title"], paper["article_type"], paper["types"], paper["retracted"]) == (
+                "Revised report", None, [], None
+            )
+            assert main.execute("SELECT publication_source FROM papers").fetchall() == [(None,)]
+
+
+def test_failed_manifest_publication_rolls_back_an_autocommit_connection(tmp_path, monkeypatch):
+    from litkit.build.publication import BatchPublication
+    from litkit.retrieval import get_paper
+
+    member = "valid/paper.xml"
+    archive = write_tar(tmp_path / "a.tar", {member: jats(pmcid="PMC41", title="Report")})
+    producer = Build(tmp_path / "sqlite", archive)
+    producer.run()
+    sidecar = tmp_path / "workspace.json"
+    sidecar.write_text('{"articles":{"valid/paper.xml":{"retracted":true}}}')
+
+    def interrupt(*args):
+        raise OSError("interrupted before publication")
+
+    with closing(sqlite3.connect(producer.db, autocommit=True)) as db:
+        with monkeypatch.context() as fault:
+            fault.setattr(BatchPublication, "publish", interrupt)
+            with pytest.raises(OSError, match="interrupted before publication"):
+                producer.run(conn=db, publication_manifest=sidecar)
+        assert get_paper("PMC41", conn=db)["retracted"] is False
+        assert producer.run(conn=db, publication_manifest=sidecar)[2:] == (0, 0)
+        assert get_paper("PMC41", conn=db)["retracted"] is True
+
+
 def test_linked_identifiers_replace_buffered_rows_and_retry_after_failure(tmp_path, monkeypatch):
     archive = tmp_path / "together.tar"
     write_tar(archive, [

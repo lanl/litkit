@@ -44,7 +44,11 @@ CREATE TABLE IF NOT EXISTS papers (
   in_index INTEGER DEFAULT 0,
   -- Paper vector input when multiple versions share an ID
   embedding_text TEXT,
-  references_json TEXT
+  references_json TEXT,
+  publication_source BLOB,
+  article_type TEXT,
+  publication_types TEXT,
+  retracted INTEGER
 );
 CREATE TABLE IF NOT EXISTS chunks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -89,7 +93,8 @@ def optional_paper_columns(
     prefix = f"{alias}." if alias else ""
     return {
         name: (f"{prefix}{name}" if name in cols else "NULL")
-        for name in ("doc_id", "source_path", "doi", "year", "authors", "journal", "references_json")
+        for name in ("doc_id", "source_path", "doi", "year", "authors", "journal", "references_json",
+                     "publication_source", "article_type", "publication_types", "retracted")
     }
 
 
@@ -247,6 +252,10 @@ def ensure_paper_embedding_column(conn: sqlite3.Connection) -> None:
 
 
 _ADDED_COLUMNS = (
+    ("papers", "publication_source", "BLOB"),
+    ("papers", "article_type", "TEXT"),
+    ("papers", "publication_types", "TEXT"),
+    ("papers", "retracted", "INTEGER"),
     ("papers", "references_json", "TEXT"),
     ("chunks", "cited_refs", "TEXT"),
     ("papers", "in_index", "INTEGER DEFAULT 0"),

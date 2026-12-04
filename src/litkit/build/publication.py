@@ -263,6 +263,15 @@ class BatchPublication:
             maybe_fsync_dir(target)
             maybe_fsync_dir(pending)
         sequenced, _, sequence, _ = segment_order(chunk or paper or "")
+        if self.producer and self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='publication_refreshes'"
+        ).fetchone():
+            # A metadata-only refresh emits no segment filename. Its durable
+            # sequence must advance on recovery as well as on a clean commit.
+            latest = self.conn.execute("SELECT MAX(sequence) FROM publication_refreshes").fetchone()[0]
+            if latest is not None:
+                sequence = max(latest, sequence or 0)
+                sequenced = True
         if sequenced:
             self.checkpoint["segment_sequence"] = max(sequence, self.checkpoint.get("segment_sequence", 0))
         self.checkpoint_tar(tar, members)

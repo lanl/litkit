@@ -7,6 +7,7 @@ internal versions are summarized under 0.3.33.
 ## [Unreleased]
 
 ### Added
+- Paper and passage results report publication type and retraction status. Search with repeatable `--type` and `--exclude-type` filters. (#58)
 - `litkit build-fts` indexes passage text for exact search. The optional index stays current through updates, rebuilds and shard merges. (#56)
 
 ### Fixed
