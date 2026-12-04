@@ -32,11 +32,9 @@ def classify(labels):
     return sorted(types or {"other"}), retracted
 
 
-def publication_source(path, member, meta):
-    """Identify the exact member revision that supplied a paper's publication metadata."""
-    identity = [path, member.size, float(member.mtime), meta.get("pmid"), meta.get("pmcid"),
-                meta["title"], meta["abstract"]]
-    return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).digest()
+def publication_source(path: str, content_sha256: bytes) -> bytes:
+    """Bind publication metadata to an archive member's path and exact bytes."""
+    return hashlib.sha256(path.encode("utf-8") + b"\0" + content_sha256).digest()
 
 
 def publication_fields(meta, manifest_article):

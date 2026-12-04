@@ -6,6 +6,7 @@ This module contains the main tar ingestion loop extracted from cli.py.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -74,13 +75,32 @@ TAR_RENDER_PCT_STEP = float(
 )
 
 
+class _HashingReader:
+    """Hash raw XML as the parser consumes a compressed archive member."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.hasher = hashlib.sha256()
+
+    def read(self, size=-1):
+        block = self.stream.read(size)
+        self.hasher.update(block)
+        return block
+
+    def digest(self):
+        # A recovering parser can finish before the end of malformed XML.
+        while self.read(64 * 1024):
+            pass
+        return self.hasher.digest()
+
+
 def iter_tar_articles(
     tar_path: Path,
     parse_workers: int = 8,
     *,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
-) -> Iterator[tuple[TarMemberMeta | SimpleNamespace, ArticleMeta]]:
+) -> Iterator[tuple[TarMemberMeta, ArticleMeta]]:
     """Unified iterator over articles in a tar file.
     
     For uncompressed .tar files (when parse_workers > 1), uses parallel XML parsing.
@@ -109,18 +129,19 @@ def iter_tar_articles(
         # Sequential path for compressed tars (or when parallel disabled)
         for tarinfo, fobj in iter_tar_xml_streams(tar_path):
             try:
+                reader = _HashingReader(fobj)
                 article_meta = parse_xml_fileobj(
-                    fobj,
+                    reader,
                     tarinfo.name,
                     include_tables=include_tables,
                     max_table_chars=max_table_chars,
                 )
                 if article_meta is not None:
-                    # Wrap TarInfo in SimpleNamespace for consistent interface
-                    member_meta = SimpleNamespace(
+                    member_meta = TarMemberMeta(
                         name=tarinfo.name,
                         size=int(getattr(tarinfo, "size", 0)),
                         mtime=float(getattr(tarinfo, "mtime", 0.0) or 0.0),
+                        content_sha256=reader.digest(),
                     )
                     yield member_meta, article_meta
             finally:
@@ -292,7 +313,7 @@ def process_tar_files(
     def refresh_known_member(path, member, meta, manifest_article):
         """Apply a sidecar change without rewriting text, chunk IDs or vectors."""
         nonlocal pending_refreshes, has_refresh_table
-        source = publication_source(path, member, meta)
+        source = publication_source(path, member.content_sha256)
         select = (
             "SELECT p.id, p.article_type, p.publication_types, p.retracted "
             "FROM files f JOIN papers p ON p.id=f.paper_id WHERE f.path=? AND p.publication_source=?"
@@ -770,7 +791,7 @@ def process_tar_files(
                     cur.execute("UPDATE papers SET references_json=?, publication_source=?, article_type=?, "
                                 "publication_types=?, retracted=? WHERE id=?", (
                         json.dumps(bibliography, ensure_ascii=False) if bibliography is not None else None,
-                        publication_source(f, m, meta), *publication_fields(meta, manifest_article), pid,
+                        publication_source(f, m.content_sha256), *publication_fields(meta, manifest_article), pid,
                     ))
                     if has_refresh_table:
                         cur.execute("DELETE FROM publication_refreshes WHERE path=?", (f,))

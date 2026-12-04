@@ -40,6 +40,7 @@ Notes:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import re
@@ -1599,12 +1600,13 @@ def _parse_xml_bytes(
 
 class TarMemberMeta:
     """Minimal file metadata from a tar member, used for checkpointing."""
-    __slots__ = ("name", "size", "mtime")
+    __slots__ = ("name", "size", "mtime", "content_sha256")
 
-    def __init__(self, name: str, size: int, mtime: float):
+    def __init__(self, name: str, size: int, mtime: float, content_sha256: bytes | None = None):
         self.name = name
         self.size = size
         self.mtime = mtime
+        self.content_sha256 = content_sha256
 
 
 def parallel_iter_tar_articles(
@@ -1678,7 +1680,7 @@ def parallel_iter_tar_articles(
                     )
                 else:
                     future = pool.submit(_parse_xml_bytes, data, member.name)
-                pending[future] = TarMemberMeta(member.name, member.size, member.mtime)
+                pending[future] = TarMemberMeta(member.name, member.size, member.mtime, hashlib.sha256(data).digest())
 
             if not pending:
                 return

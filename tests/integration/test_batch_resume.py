@@ -1581,29 +1581,40 @@ def test_manifest_refresh_cannot_retract_a_different_paper_at_a_reused_path(tmp_
         assert get_paper("PMC41", conn=conn)["retracted"] is False
 
 
-def test_queued_manifest_refresh_cannot_replace_a_newer_archive_revision(tmp_path):
+@pytest.mark.parametrize("writer_workers", [1, 2])
+@pytest.mark.parametrize("changed", ["body", "native_status"])
+def test_queued_manifest_refresh_cannot_replace_a_newer_archive_revision(tmp_path, writer_workers, changed):
     from litkit.retrieval import get_paper
 
     archive = tmp_path / "changed.tar"
     member = "valid/paper.xml"
-    write_tar(archive, {member: jats(pmcid="PMC41", title="Report A")})
+    xml = jats(pmcid="PMC41", title="Report", paragraphs=["Revision A"])
+    if changed == "native_status":
+        initial = xml.replace("</article-meta>", '<related-article related-article-type="retraction-forward"/></article-meta>')
+        updated = initial.replace("retraction-forward", "unrelated-relation")
+    else:
+        initial = xml
+        updated = xml.replace("Revision A", "Revision B")
+    assert len(initial) == len(updated)
+    write_tar(archive, {member: initial})
     root = tmp_path / "sqlite"
     producer = Build(root, archive)
     writer = Build(root, archive, producer=False)
     with closing(init_db(root / "litkit.sqlite3")) as main:
-        producer.run()
+        producer.run(parse_workers=2)
         merge_shard_databases(main, delete_after_merge=True, segment_dir=producer.segments)
         producer.ingest_merged(main)
         sidecar = tmp_path / "workspace.json"
-        sidecar.write_text('{"articles":{"valid/paper.xml":{"retracted":true}}}')
+        # Force a queued status change even when the old XML was itself retracted.
+        sidecar.write_text('{"articles":{"valid/paper.xml":{"publication_types":["review"],"retracted":true}}}')
         assert producer.run(publication_manifest=sidecar)[2:] == (0, 0)
         # A newer version took ownership of the same path before the consumer
         # could apply the queued status for Report A.
-        write_tar(archive, {member: jats(pmcid="PMC41", title="Report B")})
-        writer.run(conn=main, rebuild=True)
+        write_tar(archive, {member: updated})
+        writer.run(conn=main, rebuild=True, parse_workers=writer_workers)
         merge_shard_databases(main, delete_after_merge=True, segment_dir=producer.segments)
         paper = get_paper("PMC41", conn=main)
-        assert (paper["title"], paper["retracted"]) == ("Report B", False)
+        assert (paper["types"], paper["retracted"]) == (["research"], False)
 
 
 def test_failed_manifest_publication_rolls_back_an_autocommit_connection(tmp_path, monkeypatch):
