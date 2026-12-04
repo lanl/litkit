@@ -115,6 +115,7 @@ and `--workspace`; see `litkit <command> --help`.
 per million chunks) and `search-papers --mode lexical` every paper; their default hybrid
 modes match exact tokens only within the Stage 1 shortlist.
 A DOI or a filename shared by multiple records returns `ambiguous_identifier` with two candidate `paper:N` handles. Use the exact handle from search results, or inspect the candidates to choose a record.
+Save a passage’s `evidence_handle` to check its full source text on later reads. Its `evidence:v1:` prefix prevents legacy readers from silently opening an unchecked location. It combines the paper, ordinal and a 96-bit prefix of SHA-256. After a content change, `chunk-context` and `get-paper` return `stale_handle` (exit 5). If the original text moved to exactly one other ordinal in the paper, the error includes a replacement handle. The Python APIs raise `StaleHandleError`. A numeric paper ID also carries a fingerprint of its document metadata so a reassigned row cannot silently change sources. Existing location handles still refer to the current index.
 The same operations are available in Python as `litkit.retrieval.search_papers`,
 `search_passages`, `get_chunk_context` and `get_paper`.
 

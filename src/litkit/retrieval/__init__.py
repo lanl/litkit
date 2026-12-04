@@ -15,6 +15,7 @@ pure-SQLite progressive retrieval paths do not pull in faiss or numpy.
 from __future__ import annotations
 
 from litkit.db.normalization import register_search_normalizer
+from litkit.retrieval.evidence import StaleHandleError
 from litkit.retrieval.helpers import (
     avg_chunks_for_papers,
     escape_like,
@@ -74,6 +75,7 @@ __all__ = [
     "get_chunks",
     # Progressive retrieval APIs (ADR 0006)
     "AmbiguousIdentifierError",
+    "StaleHandleError",
     "VALID_PAPER_MODES",
     "VALID_PASSAGE_MODES",
     "build_chunks_fts",

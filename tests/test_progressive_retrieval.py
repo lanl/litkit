@@ -14,6 +14,7 @@ from litkit.db import init_db
 from litkit.index import flat_ip_index
 from litkit.retrieval import (
     AmbiguousIdentifierError,
+    StaleHandleError,
     build_chunks_fts,
     extract_exact_terms,
     format_citation_handle,
@@ -595,6 +596,48 @@ def test_get_paper_identifiers_sections_and_tables(tmp_path):
     assert get_paper("PMC999999", db_path=db_path) is None
 
 
+def test_checked_handle_tracks_full_source_across_reindex(tmp_path, capsys):
+    from litkit.retrieval.cli_commands import maybe_dispatch_progressive_cli
+
+    path = _populate_rich_corpus(tmp_path)["db_path"]
+    hits = search_passages("G12C", mode="exact", db_path=path, max_chars=8)
+    hit = hits[0]
+    saved = hit["evidence_handle"]
+    center = get_chunk_context(saved, hit["ord"], window=0, db_path=path)["chunks"][0]
+    assert center["evidence_handle"] == saved and len(center["text"]) > 8
+    with pytest.raises(ValueError, match="ordinal"):
+        get_chunk_context(saved, hit["ord"] + 1, db_path=path)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("UPDATE chunks SET ord=80 WHERE id=?", (hit["chunk_id"],))
+        with pytest.raises(StaleHandleError) as moved:
+            get_paper(saved, conn=conn)
+        assert conn.in_transaction
+        conn.commit()
+        replacement = moved.value.replacement
+        assert (
+            replacement
+            and get_chunk_context(replacement, 80, conn=conn)["chunks"][0]["text"] == center["text"]
+        )
+        assert not conn.in_transaction
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as exited:
+            maybe_dispatch_progressive_cli(
+                ["get-paper", saved, "--workspace", str(tmp_path), "--json"]
+            )
+        assert exited.value.code == 5
+        error = json.loads(capsys.readouterr().err)["error"]
+        assert error["code"] == "stale_handle" and error["remedies"] == [
+            {"kind": "use_handle", "handle": replacement}
+        ]
+        conn.execute("UPDATE chunks SET text='different' WHERE id=?", (hit["chunk_id"],))
+        with pytest.raises(StaleHandleError) as changed:
+            get_paper(saved, conn=conn)
+        assert changed.value.replacement is None
+    finally:
+        conn.close()
+
+
 # --------------------------------------------------------------------------- legacy read-only DB
 
 
@@ -759,6 +802,8 @@ def test_ambiguous_lookup_and_literal_hash_in_source(tmp_path, capsys):
     assert len(hits) == 2
     for hit in hits:
         pid = hit["paper_id"]
+        saved = hit["evidence_handle"]
+        assert get_paper(saved, db_path=db_path)["paper_id"] == pid
         assert hit["source_path"] == "reports/report.pdf" and hit["page"] == 2
         assert hit["citation_handle"] == f"paper:{pid}#chunk:-1"
         paper = get_paper(hit["citation_handle"], db_path=db_path)
@@ -770,3 +815,8 @@ def test_ambiguous_lookup_and_literal_hash_in_source(tmp_path, capsys):
             ctx["chunks"][0]["text"] == hit["text"]
             and ctx["chunks"][0]["citation_handle"] == hit["citation_handle"]
         )
+
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE papers SET doc_id='replacement' WHERE id=?", (pid,))
+        with pytest.raises(StaleHandleError):
+            get_paper(saved, conn=db)

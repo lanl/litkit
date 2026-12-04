@@ -35,6 +35,13 @@ from litkit.db.schema import (
     table_columns,
 )
 from litkit.frontload.cap import cap_chunks_per_paper
+from litkit.retrieval.evidence import (
+    StaleHandleError,
+    check_passage,
+    evidence_handle,
+    parse_evidence_handle,
+    source_digest,
+)
 from litkit.retrieval.helpers import _STOPWORDS, escape_like
 
 if TYPE_CHECKING:
@@ -707,6 +714,38 @@ def _resolve_paper_row(conn: sqlite3.Connection, identifier: int | str) -> tuple
     return None
 
 
+@contextmanager
+def _checked_paper_row(
+    db: sqlite3.Connection,
+    identifier: int | str,
+    requested_ord: int | None = None,
+) -> Iterator[tuple[Any, ...] | None]:
+    parsed = parse_evidence_handle(str(identifier))
+    if parsed is None:
+        yield _resolve_paper_row(db, identifier)
+        return
+    base, ordinal, _ = parsed
+    if requested_ord is not None and requested_ord != ordinal:
+        raise ValueError(f"The evidence handle names ordinal {ordinal}.")
+    # Share the caller's transaction or hold a stable snapshot through both
+    # verification and expansion. Leave borrowed connections as we found them.
+    started = not db.in_transaction
+    if started:
+        db.execute("BEGIN")
+    try:
+        try:
+            row = _resolve_paper_row(db, base)
+        except AmbiguousIdentifierError as exc:
+            raise StaleHandleError(str(identifier)) from exc
+        if row is None:
+            raise StaleHandleError(str(identifier))
+        check_passage(db, int(row[0]), str(identifier), parsed)
+        yield row
+    finally:
+        if started:
+            db.rollback()
+
+
 def _chunk_counts_for_papers(conn: sqlite3.Connection, paper_ids: Sequence[int]) -> dict[int, int]:
     if not paper_ids:
         return {}
@@ -1141,7 +1180,7 @@ def _fetch_passages_by_ids(
             SELECT c.id, c.paper_id, c.ord, c.text, {c_cols['section']}, {c_cols['page']},
                    p.title, p.pmid, p.pmcid,
                    {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']},
-                   {p_cols['source_path']}
+                   {p_cols['source_path']}, {p_cols['doc_id']}
             FROM chunks c
             JOIN papers p ON p.id = c.paper_id
             WHERE c.id IN ({marks})
@@ -1205,6 +1244,18 @@ def _fetch_passages_by_ids(
             }
         )
     _disambiguate_file_handles(conn, out)
+    for passage in out:
+        passage["evidence_handle"] = evidence_handle(
+            passage["citation_handle"],
+            passage["ord"],
+            passage["text"],
+            source_digest(
+                rowmap[passage["chunk_id"]][14],
+                passage["doi"],
+                passage["source_path"],
+                passage["paper_title"],
+            ),
+        )
     return out
 
 
@@ -1707,8 +1758,10 @@ def get_chunk_context(
     lo = target_ord - int(window)
     hi = target_ord + int(window)
 
-    with _open_conn(conn, db_path, connect_db) as db:
-        paper_row = _resolve_paper_row(db, paper_id)
+    with (
+        _open_conn(conn, db_path, connect_db) as db,
+        _checked_paper_row(db, paper_id, target_ord) as paper_row,
+    ):
         if paper_row is None:
             return None
 
@@ -1768,6 +1821,12 @@ def get_chunk_context(
                         page=page_i,
                     ),
                 }
+            )
+
+        source = source_digest(paper["doc_id"], paper["doi"], paper["source_path"], paper["title"])
+        for chunk in chunks:
+            chunk["evidence_handle"] = evidence_handle(
+                chunk["citation_handle"], chunk["ord"], chunk["text"], source
             )
 
         truncated = False
@@ -1863,8 +1922,10 @@ def get_paper(
 
     requested_sections = _normalize_sections_arg(sections)
 
-    with _open_conn(conn, db_path, connect_db) as db:
-        paper_row = _resolve_paper_row(db, identifier)
+    with (
+        _open_conn(conn, db_path, connect_db) as db,
+        _checked_paper_row(db, identifier) as paper_row,
+    ):
         if paper_row is None:
             return None
 
@@ -1923,6 +1984,12 @@ def get_paper(
                         page=page_i,
                     ),
                 }
+            )
+
+        source = source_digest(paper["doc_id"], paper["doi"], paper["source_path"], paper["title"])
+        for chunk in chunks:
+            chunk["evidence_handle"] = evidence_handle(
+                chunk["citation_handle"], chunk["ord"], chunk["text"], source
             )
 
         truncated = False
