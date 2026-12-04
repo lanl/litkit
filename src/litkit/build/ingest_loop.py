@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Iterator, Sequence
 import faiss
 
 from litkit.progress import eprint as _eprint
+from litkit.portable.record import SOURCE_SCHEMA, source_record, settings_record
 from litkit.embeddings.base import (
     progress_newline as _progress_newline,
     progress_write as _progress_write,
@@ -56,7 +57,8 @@ from litkit.db.schema import ensure_in_index_columns, ensure_paper_embedding_col
 from litkit.db.sharding import producer_shard_lock
 from litkit.segments.metadata import verify_legacy_shard
 from litkit.build.helpers import (
-    pack_body,
+    article_passages,
+    paper_input,
     dedupe_papers_with_doc_ids,
     dedupe_chunks_with_doc_ids,
 )
@@ -409,6 +411,9 @@ def process_tar_files(
         revised_shard_papers.clear()
 
     def process_tar(tpath: Path) -> None:
+        provenance = None
+        source_settings = settings_record(chunk_target_chars, chunk_min_chars, chunk_overlap, include_tables,
+                                          max_table_chars, paper_embedder, chunk_embedder)
         rebuilding_tar = str(tpath) in rebuild_tars
         # Number of *persisted* members previously processed for this tar shard
         start_persisted = int(ckpt_stream.get(str(tpath), 0))
@@ -536,6 +541,10 @@ def process_tar_files(
                 # SLOW PATH - Savepoint-protected writes
                 # ═══════════════════════════════════════════════════════════════════
 
+                if provenance is None and tpath.is_file():
+                    provenance = source_record(tpath, source_settings)
+                    conn.execute(SOURCE_SCHEMA)
+
                 # Snapshot buffer lengths BEFORE processing so we can truncate on rollback
                 buf_snapshot = (
                     len(paper_ids_buf),
@@ -627,11 +636,7 @@ def process_tar_files(
 
                     db_register_file(cur, str(f), pid, st)
 
-                    ta = (meta["title"] or "").strip()
-                    ab = (meta["abstract"] or "").strip()
-                    ta_ab = (ta + " " + ab).strip() or (
-                        meta["paragraphs"][0][:800] if meta["paragraphs"] else "untitled"
-                    )
+                    ta_ab = paper_input(meta)
                     # Rebuilds keep the first canonical paper embedding, including
                     # when an alias arrives after its original batch was published.
                     # Updates still embed revised text received under a new path.
@@ -696,20 +701,17 @@ def process_tar_files(
                             ),
                         )
 
+                    if provenance:
+                        cur.execute("INSERT OR IGNORE INTO build_sources VALUES (?,?,?,?)", provenance)
+                    cur.execute("UPDATE papers SET license=?,license_url=?,build_member=? WHERE id=?",
+                                (meta.get("license"), meta.get("license_url"), f, pid))
                     bibliography = meta.get("references")
                     cur.execute("UPDATE papers SET references_json=? WHERE id=?", (
                         json.dumps(bibliography, ensure_ascii=False) if bibliography is not None else None, pid,
                     ))
-                    body = pack_body(meta, chunk_target_chars, chunk_min_chars, chunk_overlap)
-                    abstract_section = "Abstract" if ab else None
-                    abstract_refs = tuple(dict.fromkeys(rid for _, _, rid in meta.get("abstract_citations", [])))
-                    proposed_chunks = [(-1, ta_ab, None, abstract_section, abstract_refs)] if ta_ab else []
-                    proposed_chunks.extend(
-                        (i, item[0], item[1], getattr(item, "section", None), getattr(item, "citations", ()))
-                        for i, item in enumerate(body)
-                    )
-
-                    for ord_i, text_i, page, section, refs in proposed_chunks:
+                    for ord_i, text_i, page, section, refs in article_passages(
+                        meta, ta_ab, chunk_target_chars, chunk_min_chars, chunk_overlap
+                    ):
                         cur.execute(
                             "INSERT INTO chunks(paper_id, ord, text, page, section, cited_refs) VALUES (?,?,?,?,?,?)",
                             (pid, ord_i, text_i, page, section, json.dumps(refs) if refs else None),

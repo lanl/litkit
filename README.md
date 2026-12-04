@@ -216,3 +216,24 @@ derivative works, distribute copies to the public, perform publicly and display 
 others to do so.
 
 LANL software release O5068.
+
+## Vector releases
+
+`litkit export-vectors RELEASE --workspace WORKSPACE` writes the FAISS files,
+a SQLite mapping from vector IDs to documents and hashed passages, source
+checksums and build settings in `manifest.json`, and paper citations and
+licenses in `attribution.jsonl`. The release omits abstracts and passage text.
+Pass `--license CC-BY-4.0` to include papers with that license. Repeat the
+option for more licenses. Articles without a license have the label `unknown`.
+
+New builds record each archive's SHA-256, chunk and table settings, LitKit
+version and model snapshot revisions. For a legacy workspace, supply a JSON
+file with `--settings` and make its source archives available. The file uses
+the fields below. Substitute the actual model revisions and build options.
+
+```json
+{"litkit_version":"0.4.0","chunk_target_chars":1200,"chunk_min_chars":300,
+ "chunk_overlap":200,"include_tables":false,"max_table_chars":4000,
+ "paper_model":{"name":"allenai/specter2_base","revision":"PAPER_COMMIT"},
+ "chunk_model":{"name":"sentence-transformers/all-mpnet-base-v2","revision":"CHUNK_COMMIT"}}
+```

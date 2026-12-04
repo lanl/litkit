@@ -6,6 +6,9 @@ internal versions are summarized under 0.3.33.
 
 ## [Unreleased]
 
+### Added
+- `litkit export-vectors` writes FAISS indexes, text hashes, source checksums, model revisions and per-paper attribution. Use `--license` to select licenses. (#65)
+
 ### Fixed
 - Concurrent SQLite opens wait for a WAL mode switch up to the configured busy timeout. (#52)
 - macOS builds and queries pin OpenMP and MKL to one thread before loading FAISS and torch, including when the shell requests more. (#53)

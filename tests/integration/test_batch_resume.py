@@ -941,7 +941,7 @@ def test_workspace_copy_cannot_discard_another_producers_committed_segments(
 def test_member_savepoint_preserves_only_successful_members(tmp_path, archive, monkeypatch, strict):
     from litkit.build import ingest_loop
 
-    real_pack = ingest_loop.pack_body
+    real_pack = ingest_loop.article_passages
 
     def fail_middle(meta, *args):
         if meta["title"] == "Article 1":
@@ -950,7 +950,7 @@ def test_member_savepoint_preserves_only_successful_members(tmp_path, archive, m
 
     build = Build(tmp_path / "producer", archive)
     with monkeypatch.context() as fault:
-        fault.setattr(ingest_loop, "pack_body", fail_middle)
+        fault.setattr(ingest_loop, "article_passages", fail_middle)
         if strict:
             with pytest.raises(InjectedFailure):
                 build.run()

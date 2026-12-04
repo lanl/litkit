@@ -50,7 +50,10 @@ class ChunkEmbedderSBERT:
         if self.workers > 0 and len(self.devices) > self.workers:
             self.devices = self.devices[: self.workers]
 
+        self.model_id = SBERT_ID
         model_path = local_snapshot_dir(SBERT_ID)  # must exist for offline runs
+
+        self.revision = model_path.name
 
         # Multi-GPU only when >1 CUDA device
         multi_gpu = len(self.devices) > 1 and self.devices[0].startswith("cuda")

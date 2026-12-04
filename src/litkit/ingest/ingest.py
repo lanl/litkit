@@ -114,6 +114,8 @@ class ArticleMeta(TypedDict):
     abstract: str
     paragraphs: list[str]
     source_path: NotRequired[str]
+    license: NotRequired[str]
+    license_url: NotRequired[str]
     references: NotRequired[list[dict[str, str]]]
     paragraph_citations: NotRequired[dict[int, list[tuple[int, int, str]]]]
     abstract_citations: NotRequired[list[tuple[int, int, str]]]
@@ -1134,6 +1136,13 @@ def parse_jats(
         "abstract": abstract or "",
         "paragraphs": paras,
     }
+    from litkit.portable.record import jats_license
+
+    license_name, license_url = jats_license(root.find("{*}front/{*}article-meta"))
+    if license_name:
+        meta["license"] = license_name
+    if license_url:
+        meta["license_url"] = license_url
     if references is not None:
         meta["references"] = references
     if paragraph_citations:
