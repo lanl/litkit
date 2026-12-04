@@ -226,7 +226,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
     inserted = 0
     revisions = conn.execute(f"""
         SELECT m.main_pid, p.id, dest.doc_id, p.pmid, p.pmcid, p.title, p.abstract,
-               {p_cols['source_path']}, {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']},
+               {p_cols['source_path']}, {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']}, {p_cols['references_json']},
                COALESCE(p.embedding_text, (SELECT c.text FROM {shard}.chunks c
                           WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id DESC LIMIT 1))
         FROM {shard}.papers p JOIN {mapping} m ON m.shard_pid=p.id
@@ -249,6 +249,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
         year,
         authors,
         journal,
+        references_json,
         embedding_text,
     ) in revisions:
         pmid, pmcid = available_citation_ids(doc_id, pmid, pmcid, conn)
@@ -257,27 +258,27 @@ def _merge_revised_papers(conn, shard, mapping, since):
             UPDATE papers SET in_index=CASE WHEN COALESCE(embedding_text,
                 (SELECT text FROM chunks WHERE paper_id=:id AND ord=-1 ORDER BY id DESC LIMIT 1)
             ) IS :input THEN in_index ELSE 0 END,
-                title=:title, abstract=:abstract, source_path=:source, embedding_text=:input,
+                title=:title, abstract=:abstract, source_path=:source, embedding_text=:input, references_json=:refs,
                 doi=COALESCE(NULLIF(:doi,''), doi),
                 year=COALESCE(:year, year),
                 authors=COALESCE(NULLIF(:authors,''), authors),
                 journal=COALESCE(NULLIF(:journal,''), journal),
                 pmid=COALESCE(NULLIF(pmid,''), :pmid), pmcid=COALESCE(NULLIF(pmcid,''), :pmcid) WHERE id=:id
-        """, {"title": title, "abstract": abstract, "source": source_path, "input": embedding_text,
+        """, {"title": title, "abstract": abstract, "source": source_path, "input": embedding_text, "refs": references_json,
               "doi": doi, "year": year, "authors": authors, "journal": journal,
               "id": main_id, "pmid": pmid, "pmcid": pmcid})
         inserted += conn.execute(f"""
-            INSERT INTO chunks(paper_id, ord, text, page, section, in_index)
-            SELECT ?, c.ord, c.text, {c_cols['page']}, {c_cols['section']}, 0 FROM {shard}.chunks c WHERE c.paper_id=?
+            INSERT INTO chunks(paper_id, ord, text, page, section, cited_refs, in_index)
+            SELECT ?, c.ord, c.text, {c_cols['page']}, {c_cols['section']}, {c_cols['cited_refs']}, 0 FROM {shard}.chunks c WHERE c.paper_id=?
               AND NOT EXISTS (SELECT 1 FROM chunks m WHERE m.paper_id=? AND m.ord=c.ord)
         """, (main_id, local_id, main_id)).rowcount
         source = conn.execute(
-            f"SELECT text, {c_cols_bare['page']}, {c_cols_bare['section']}, ord FROM {shard}.chunks WHERE paper_id=?",
+            f"SELECT text, {c_cols_bare['page']}, {c_cols_bare['section']}, {c_cols_bare['cited_refs']}, ord FROM {shard}.chunks WHERE paper_id=?",
             (local_id,),
         )
         conn.executemany("UPDATE chunks SET in_index=CASE WHEN text=? THEN in_index ELSE 0 END, "
-                         "text=?, page=?, section=? WHERE paper_id=? AND ord=?",
-                         ((text, text, page, section, main_id, ordinal) for text, page, section, ordinal in source))
+                         "text=?, page=?, section=?, cited_refs=? WHERE paper_id=? AND ord=?",
+                         ((text, text, page, section, refs, main_id, ordinal) for text, page, section, refs, ordinal in source))
         obsolete = conn.execute(f"""
             SELECT id FROM chunks WHERE paper_id=? AND (
                 ord NOT IN (SELECT ord FROM {shard}.chunks WHERE paper_id=?)
@@ -373,10 +374,10 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 # Insert papers that don't already exist (by doc_id)
                 main_cur.execute(f"""
                     INSERT OR IGNORE INTO papers(
-                        doc_id, pmid, pmcid, doi, year, authors, journal, title, abstract, source_path, embedding_text, in_index
+                        doc_id, pmid, pmcid, doi, year, authors, journal, title, abstract, source_path, embedding_text, references_json, in_index
                     )
                     SELECT p.doc_id, p.pmid, p.pmcid, {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']},
-                           p.title, p.abstract, {source_path}, {embedding_text}, 0
+                           p.title, p.abstract, {source_path}, {embedding_text}, {p_cols['references_json']}, 0
                     FROM {shard_alias}.papers p
                     WHERE p.doc_id IS NOT NULL
                       AND p.doc_id != ''
@@ -416,8 +417,8 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 # Insert chunks with remapped paper_id
                 main_cur.execute("CREATE TABLE IF NOT EXISTS merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
                 main_cur.execute(f"""
-                    INSERT OR IGNORE INTO chunks(paper_id, ord, text, page, section, in_index)
-                    SELECT pm.main_pid, c.ord, c.text, {page}, {section}, 0
+                    INSERT OR IGNORE INTO chunks(paper_id, ord, text, page, section, cited_refs, in_index)
+                    SELECT pm.main_pid, c.ord, c.text, {page}, {section}, {optional_chunk_columns(main_conn, shard_alias)['cited_refs']}, 0
                     FROM {shard_alias}.chunks c
                     JOIN {temp_map_table} pm ON pm.shard_pid = c.paper_id
                     WHERE NOT pm.new_alias AND pm.main_pid NOT IN (SELECT paper_id FROM merged_paper_revisions)

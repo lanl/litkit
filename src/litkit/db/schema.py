@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS papers (
   -- 0=not yet in FAISS, 1=added
   in_index INTEGER DEFAULT 0,
   -- Paper vector input when multiple versions share an ID
-  embedding_text TEXT
+  embedding_text TEXT,
+  references_json TEXT
 );
 CREATE TABLE IF NOT EXISTS chunks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -51,6 +52,7 @@ CREATE TABLE IF NOT EXISTS chunks (
   text TEXT NOT NULL,
   page INTEGER,
   section TEXT,
+  cited_refs TEXT,
   in_index INTEGER DEFAULT 0,       -- 0=not yet in FAISS, 1=added
   FOREIGN KEY(paper_id) REFERENCES papers(id)
 );
@@ -86,7 +88,7 @@ def optional_paper_columns(
     prefix = f"{alias}." if alias else ""
     return {
         name: (f"{prefix}{name}" if name in cols else "NULL")
-        for name in ("doc_id", "source_path", "doi", "year", "authors", "journal")
+        for name in ("doc_id", "source_path", "doi", "year", "authors", "journal", "references_json")
     }
 
 
@@ -98,7 +100,7 @@ def optional_chunk_columns(
     prefix = f"{alias}." if alias else ""
     return {
         name: (f"{prefix}{name}" if name in cols else "NULL")
-        for name in ("page", "section")
+        for name in ("page", "section", "cited_refs")
     }
 
 
@@ -234,6 +236,8 @@ def ensure_paper_embedding_column(conn: sqlite3.Connection) -> None:
 
 
 _ADDED_COLUMNS = (
+    ("papers", "references_json", "TEXT"),
+    ("chunks", "cited_refs", "TEXT"),
     ("papers", "in_index", "INTEGER DEFAULT 0"),
     ("chunks", "in_index", "INTEGER DEFAULT 0"),
     ("papers", "source_path", "TEXT"),
@@ -290,6 +294,27 @@ def ensure_in_index_columns(conn: sqlite3.Connection) -> None:
             else:
                 rollback_transaction(conn)
             raise
+    conn.execute("CREATE INDEX IF NOT EXISTS papers_pmcid_lower ON papers(lower(pmcid)) WHERE pmcid<>''")
+    conn.execute("CREATE INDEX IF NOT EXISTS papers_title_lower ON papers(lower(title)) WHERE title<>''")
+    # The bibliography is copied with the paper when producer shards merge.
+    # Maintain reverse lookups in the same transaction, including on revision.
+    conn.execute("""CREATE TABLE IF NOT EXISTS citation_targets (
+        identifier TEXT COLLATE NOCASE NOT NULL, paper_id INTEGER NOT NULL,
+        PRIMARY KEY(identifier, paper_id)) WITHOUT ROWID""")
+    conn.execute("CREATE INDEX IF NOT EXISTS citation_targets_paper ON citation_targets(paper_id)")
+    insert_targets = """
+        INSERT OR IGNORE INTO citation_targets(identifier, paper_id)
+        SELECT field.key || ':' || field.value, NEW.id
+        FROM json_each(NEW.references_json) AS ref, json_each(ref.value) AS field
+        WHERE field.key IN ('doi','pmid','pmcid','title') AND field.value <> '';
+    """
+    conn.execute(f"""CREATE TRIGGER IF NOT EXISTS citation_targets_insert AFTER INSERT ON papers
+        WHEN NEW.references_json IS NOT NULL BEGIN {insert_targets} END""")
+    conn.execute(f"""CREATE TRIGGER IF NOT EXISTS citation_targets_update AFTER UPDATE OF references_json ON papers
+        WHEN OLD.references_json IS NOT NEW.references_json BEGIN
+        DELETE FROM citation_targets WHERE paper_id=OLD.id; {insert_targets} END""")
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS citation_targets_delete AFTER DELETE ON papers BEGIN
+        DELETE FROM citation_targets WHERE paper_id=OLD.id; END""")
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS papers_doc_id_uq ON papers(doc_id) WHERE doc_id <> ''"
     )
