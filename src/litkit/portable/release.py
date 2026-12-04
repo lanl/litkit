@@ -367,7 +367,7 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                 )
             where = " WHERE " + predicate if allowed else ""
             legacy = LegacyArchives(source_root, records, catalog)
-            originals, selected_sources = set(), set()
+            excluded_candidates, selected_sources = set(), set()
             for uri, selected in db.execute(
                 f"SELECT f.path,{predicate} FROM files f JOIN papers p ON p.id=f.paper_id", allowed
             ):
@@ -378,7 +378,14 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                 else:
                     # Preserve the publisher's directory layout without requiring
                     # access to archives excluded by the license filter.
-                    originals.update(archive for archive, _ in candidates)
+                    excluded_candidates.add(frozenset(archive for archive, _ in candidates))
+            originals = set()
+            for candidates in excluded_candidates:
+                # An excluded member may be another paper in the same known archive.
+                # A speculative delimiter split must not widen the publisher root.
+                originals.update(
+                    candidates & selected_sources or candidates & records.keys() or candidates
+                )
             source_paths = archive_names(originals | selected_sources, check_collisions=False)
             for archive in selected_sources - records.keys():
                 source_paths[archive] = legacy.relocated_name(archive, source_paths[archive])

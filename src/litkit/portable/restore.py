@@ -39,6 +39,7 @@ class Rebuild:
         self.mapping = mapping
         self.manifest = manifest
         self.sources = {s["name"]: s for s in manifest["sources"]}
+        self.reassigned_file = False
         self.settings = {s["name"]: s["settings"] for s in manifest["sources"]}
         self.next_paper = mapping.execute("SELECT COALESCE(MAX(id),0)+1 FROM articles").fetchone()[
             0
@@ -84,13 +85,24 @@ class Rebuild:
         )
         db.execute(SOURCE_SCHEMA)
 
-    def resolve(self, name, member, meta):
+    def resolve(self, name, member, meta, content_sha, unchanged):
         """A citation ID follows a renamed member; a reused filename cannot steal another ID."""
         match = self.mapping.execute(
-            """SELECT a.id,a.current_file,f.original FROM files f JOIN articles a ON a.id=f.paper_id
-               WHERE source=? AND member=?""",
+            """SELECT a.id,CASE WHEN a.current_file=f.original THEN 4
+                                WHEN a.current_file IS NULL THEN 2 ELSE 0 END,
+                      f.original, a.metadata
+               FROM files f JOIN articles a ON a.id=f.paper_id WHERE source=? AND member=?""",
             (name, member),
         ).fetchone()
+        if unchanged or (
+            match
+            and match[1] == 4
+            and json.loads(match[3]).get("publication_source")
+            == publication_source(match[2], content_sha).hex()
+        ):
+            # The release records the actual owner of every included member. A
+            # repeated filename can have an earlier or skipped, unrelated citation.
+            return match[:2] if match else None
         pmid, pmcid = meta.get("pmid") or None, meta.get("pmcid") or None
         owners = self.db.execute(
             "SELECT pid,pmid,pmcid FROM owners WHERE pmid=? OR pmcid=?", (pmid, pmcid)
@@ -119,17 +131,33 @@ class Rebuild:
             self.next_paper += 1
             self.db.execute("INSERT INTO owners VALUES(?,?,?)", (pmid, pmcid, pid))
         if match and match[0] == pid:
-            return pid, 4 if match[1] == match[2] else 2 if not match[1] else 0
+            return match[:2]
         return pid, 1
 
     def ingest(
-        self, name, member, uri, size, mtime, meta, settings, content_sha, *, cached_pid=None
+        self,
+        name,
+        member,
+        uri,
+        size,
+        mtime,
+        meta,
+        settings,
+        content_sha,
+        *,
+        cached_pid=None,
+        unchanged=False,
     ):
         if cached_pid is None:
-            pid, priority = self.resolve(name, member, meta)
+            owner = self.resolve(name, member, meta, content_sha, unchanged)
+            if owner is None:
+                return
+            pid, priority = owner
         else:
             pid, priority = cached_pid, 4
-        self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", (uri, size, mtime, pid))
+        registered = self.db.execute(
+            "INSERT OR IGNORE INTO files VALUES(?,?,?,?)", (uri, size, mtime, pid)
+        )
         previous = self.db.execute(
             "SELECT priority,verified,uri,content_sha FROM picked WHERE pid=?", (pid,)
         ).fetchone()
@@ -143,10 +171,14 @@ class Rebuild:
             and prior.get("publication_source") == publication_source(old[3], content_sha).hex()
         )
         if exact and priority == 4:
-            verified = 2
+            verified = 3
         elif old and articles.verified_article(self.mapping, pid, meta, settings):
             # A historical alias can have the same XML with different chunk settings.
-            verified = 2 if exact else 1
+            consistent = all(
+                not (meta.get(k) and prior.get(k) and meta[k] != prior[k])
+                for k in ("pmid", "pmcid")
+            )
+            verified = 3 if exact else 2 if consistent else 1
         else:
             verified = 0
         if priority in (0, 2) and verified:
@@ -154,6 +186,20 @@ class Rebuild:
         if not priority:
             return
         rank = (priority, verified)
+        earlier_owner = None
+        if not registered.rowcount:
+            earlier_owner = self.db.execute(
+                """SELECT f.paper_id,p.priority,p.verified,p.uri FROM files f
+                   LEFT JOIN picked p ON p.pid=f.paper_id WHERE f.path=? AND f.paper_id<>?""",
+                (uri, pid),
+            ).fetchone()
+            if (
+                earlier_owner
+                and earlier_owner[3] == uri
+                and earlier_owner[2]
+                and earlier_owner[1:3] > rank
+            ):
+                return
         if previous:
             if rank < previous[:2] or (rank == previous[:2] and previous[3] == content_sha):
                 return
@@ -167,6 +213,9 @@ class Rebuild:
             "INSERT OR REPLACE INTO picked VALUES(?,?,?,?,?)",
             (pid, priority, verified, uri, content_sha),
         )
+        self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", (uri, size, mtime, pid))
+        if earlier_owner:
+            self.reassigned_file = True
         previous_doc = None
         if previous:
             previous_doc = self.db.execute(
@@ -191,6 +240,8 @@ class Rebuild:
             k: meta.get(k) or prior.get(k)
             for k in ("pmid", "pmcid", "doi", "authors", "journal", "year")
         }
+        if unchanged or (exact and priority == 4):
+            metadata.update(pmid=prior.get("pmid"), pmcid=prior.get("pmcid"))
         metadata.update(
             {k: meta.get(k) for k in ("title", "abstract", "source_path", "license", "license_url")}
         )
@@ -266,7 +317,8 @@ class Rebuild:
                 config = record["settings"]
             identity = archive_identity(path)
             checksum, size = archive_checksum(path, expected=identity)
-            if record and checksum != record["sha256"]:
+            unchanged = record is not None and checksum == record["sha256"]
+            if record and not unchanged:
                 self.report["changed_sources"].append(name)
             self.db.execute(
                 "INSERT INTO build_sources VALUES(?,?,?,?)",
@@ -284,47 +336,78 @@ class Rebuild:
                     meta,
                     config,
                     member.content_sha256,
+                    unchanged=unchanged,
                 )
             if archive_identity(path) != identity:
                 raise ValueError(f"Source changed while rebuilding {name}")
+        if self.reassigned_file:
+            # A repeated filename may have temporarily supplied an unrelated
+            # article before we saw the verified edition. Retain its genuine aliases.
+            self.db.execute(
+                "CREATE TEMP TABLE unowned AS SELECT id FROM papers EXCEPT SELECT paper_id FROM files"
+            )
+            self.db.execute("DELETE FROM chunks WHERE paper_id IN (SELECT id FROM unowned)")
+            self.db.execute("DELETE FROM papers WHERE id IN (SELECT id FROM unowned)")
+            self.db.execute("DELETE FROM picked WHERE pid IN (SELECT id FROM unowned)")
 
     def read_cache(self, cache, root):
         folder = articles.cache_path(cache, self.manifest, 0).parent
+        checked = set()
         for path in folder.glob("*.xml"):
-            if not path.stem.isascii() or not path.stem.isdigit() or len(path.stem) > 19:
+            number = path.stem.partition(".")[0]
+            if not number.isascii() or not number.isdigit() or len(number) > 19:
                 continue
-            pid = int(path.stem)
-            if pid > 2**63 - 1:
+            pid = int(number)
+            if pid > 2**63 - 1 or pid in checked:
                 continue
+            checked.add(pid)
             row = self.mapping.execute(
-                "SELECT metadata FROM articles WHERE id=?", (pid,)
+                "SELECT metadata,current_file FROM articles WHERE id=?", (pid,)
             ).fetchone()
             if row is None:
                 continue
-            value = row[0]
+            metadata = json.loads(row[0])
             if self.db.execute("SELECT 1 FROM picked WHERE pid=?", (pid,)).fetchone():
                 continue
             config = articles.settings_for_article(self.mapping, pid, self.settings)
-            try:
-                raw, meta = articles.read_cached_article(
-                    path, self.mapping, pid, json.loads(value), config
-                )
-            except (ValueError, OSError):
-                self.report["invalid_cached_papers"].append(pid)
+            complete = None
+            invalid = False
+            primary = articles.cache_path(cache, self.manifest, pid)
+            for _, candidate in articles.cache_sources(primary, metadata):
+                try:
+                    raw, meta = articles.read_cached_article(
+                        candidate, self.mapping, pid, metadata, config
+                    )
+                except FileNotFoundError:
+                    continue
+                except (ValueError, OSError):
+                    invalid = True
+                    continue
+                if articles.license_allowed(meta, self.manifest) and articles.verified_article(
+                    self.mapping, pid, meta, config
+                ):
+                    content_sha = hashlib.sha256(raw).digest()
+                    if complete is None:
+                        complete = meta, content_sha
+                    if (
+                        row[1]
+                        and metadata.get("publication_source")
+                        == publication_source(row[1], content_sha).hex()
+                    ):
+                        complete = meta, content_sha
+                        break
+            if complete is None:
+                if invalid:
+                    self.report["invalid_cached_papers"].append(pid)
                 continue
-            if not articles.verified_article(
-                self.mapping, pid, meta, config
-            ) or not articles.license_allowed(meta, self.manifest):
-                continue
+            meta, content_sha = complete
             name, member = self.mapping.execute(
                 """SELECT f.source,f.member FROM files f JOIN articles a ON a.id=f.paper_id
                 WHERE a.id=? ORDER BY (f.original=a.current_file) DESC,f.original LIMIT 1""",
                 (pid,),
             ).fetchone()
             uri = f"tar://{safe_path(root,name)}!/{member}"
-            self.ingest(
-                name, member, uri, 0, 0, meta, config, hashlib.sha256(raw).digest(), cached_pid=pid
-            )
+            self.ingest(name, member, uri, 0, 0, meta, config, content_sha, cached_pid=pid)
             self.report["cached_papers"].append(pid)
             record = self.sources[name]
             self.db.execute(
