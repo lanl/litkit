@@ -104,6 +104,23 @@ def test_add_with_ids_dedup_does_not_duplicate_in_hnsw(unit_vectors):
     np.testing.assert_allclose(index.reconstruct(3), X[2], atol=1e-6)
 
 
+def test_dedup_rejects_invalid_ids_before_changing_hnsw(unit_vectors):
+    index = faiss.IndexIDMap2(hnsw_index(DIM))
+    X = unit_vectors(3, DIM)
+    add_with_ids_dedup(index, [1, 2, 3], X)
+    with pytest.raises(ValueError, match="one-dimensional"):
+        add_with_ids_dedup(index, np.array([[2], [3]]), X[:2])
+    assert index.ntotal == 3
+    np.testing.assert_allclose(index.reconstruct(2), X[1], atol=1e-6)
+
+
+def test_dedup_requires_persistent_external_id_map(unit_vectors):
+    index = flat_ip_index(DIM)
+    with pytest.raises(TypeError, match="IndexIDMap2"):
+        add_with_ids_dedup(index, [37], unit_vectors(1, DIM))
+    assert index.ntotal == 0
+
+
 def test_safe_remove_ids(unit_vectors, capsys):
     X = unit_vectors(5, DIM)
     flat = faiss.IndexIDMap2(flat_ip_index(DIM))

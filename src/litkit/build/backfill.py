@@ -81,7 +81,8 @@ def backfill_unindexed_vectors(
             continue
         if not isinstance(index, faiss.IndexIDMap2):
             index = faiss.IndexIDMap2(index)
-        if kind_and_core(index)[0] == "hnsw" and index.ntotal:
+        is_hnsw = kind_and_core(index)[0] == "hnsw"
+        if is_hnsw and index.ntotal:
             present = faiss_present_ids(index) or set()
             replacing = present.intersection(row[0] for row in cur.execute(f"SELECT id FROM {table} WHERE in_index=0"))
             if replacing:
@@ -97,7 +98,7 @@ def backfill_unindexed_vectors(
                                       progress_label=f"Embedding {table} (backfill, {len(texts)})")
             with FileLock(faiss_lock_path):
                 first = not index.ntotal
-                added, ids_added = add_with_ids_dedup(index, ids, vectors)
+                added, ids_added = add_with_ids_dedup(index, ids, vectors, skip_dedup=is_hnsw)
                 if added != len(ids):
                     raise RuntimeError(f"Unable to replace every {table} vector in this backfill batch.")
                 pending.extend(int(i) for i in ids_added)

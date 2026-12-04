@@ -151,9 +151,10 @@ def _stage_index(cur, table, index, path, ids, vectors, removed, *, rebuild):
     if not isinstance(index, faiss.IndexIDMap2):
         index = faiss.IndexIDMap2(index)
     force = not index.ntotal or bool(removed)
+    is_hnsw = kind_and_core(index)[0] == "hnsw"
     if removed:
         stale = removed if rebuild else removed.union(ids)
-        if kind_and_core(index)[0] == "hnsw":
+        if is_hnsw:
             # A saved graph cannot remove nodes in place. Build a replacement
             # only when a retired ID is already in the graph.
             if not stale.isdisjoint(faiss.vector_to_array(index.id_map)):
@@ -162,7 +163,7 @@ def _stage_index(cur, table, index, path, ids, vectors, removed, *, rebuild):
                 index = replacement
         else:
             safe_remove_ids(index, make_id_selector(sorted(stale)))
-    added, ids_added = add_with_ids_dedup(index, ids, vectors, skip_dedup=rebuild or bool(removed))
+    added, ids_added = add_with_ids_dedup(index, ids, vectors, skip_dedup=rebuild or bool(removed) or is_hnsw)
     save = faiss_save_force if force else faiss_save
     if (added or removed) and save(index, path):
         db_mark_in_index(cur, table, [int(i) for i in ids_added])

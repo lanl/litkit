@@ -19,7 +19,7 @@ def add_with_ids_dedup(
     """Add vectors with IDs, optionally removing stale IDs first (dedup).
     
     Normalizes vectors and (unless skip_dedup=True) removes any existing
-    IDs before adding. Ensures the index is wrapped in IndexIDMap2 for
+    IDs before adding. The caller must retain an IndexIDMap2 wrapper for
     safe external ID semantics.
     
     Args:
@@ -35,6 +35,11 @@ def add_with_ids_dedup(
         - num_added: Number of vectors actually added
         - ids_added_array: numpy array of IDs that were added
     """
+    if not isinstance(index, faiss.IndexIDMap2):
+        raise TypeError("Pass a faiss.IndexIDMap2 and retain it to access external labels")
+    ids_arr = np.asarray(ids, dtype="int64")
+    if ids_arr.ndim != 1:
+        raise ValueError("Vector IDs must be one-dimensional")
     # Ensure float32 and contiguous
     X = np.ascontiguousarray(X.astype("float32"))
     
@@ -42,13 +47,6 @@ def add_with_ids_dedup(
         raise ValueError("Vector shape must match the number of IDs and the FAISS dimension")
     # Normalize for inner product = cosine similarity
     faiss.normalize_L2(X)
-    
-    # Convert to numpy array
-    ids_arr = np.asarray(ids, dtype="int64")
-    
-    # Ensure IndexIDMap2 for safe external ID semantics
-    if not isinstance(index, faiss.IndexIDMap2):
-        index = faiss.IndexIDMap2(index)
     
     if not skip_dedup:
         last = {int(label): pos for pos, label in enumerate(ids_arr)}
