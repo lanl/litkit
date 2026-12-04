@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 import faiss
+import numpy as np
 import pytest
 
 from conftest import CORPUS, downgrade_to_0_3_33, jats, write_tar
@@ -649,11 +650,81 @@ def test_writer_killed_before_its_throttled_save_keeps_a_revision_vector(
     assert "stopped before the final save" in stopped.stderr, stopped.stderr[-2000:]
     (ws / "sqlite" / "faiss_writer.guard").unlink(missing_ok=True)
     _ok(litkit(ws, "--faiss-writer", "--reconcile-only", *indexes))
-    # HNSW also keeps the old vector beside the new one (#7).
-    assert _vectors_match_text(ws, duplicates=papers_index == "hnsw") == {
+    assert _vectors_match_text(ws) == {
         "papers": [],
         "chunks": [],
     }
+
+
+@pytest.mark.parametrize("old_duplicate", [False, True])
+def test_reconcile_repairs_worker_revision_and_legacy_graph(isolated_env, tmp_path, old_duplicate):
+    ws = isolated_env
+    tars = tmp_path / "incoming"
+    tars.mkdir()
+    fields = next(iter(CORPUS.values()))
+    write_tar(tars / "a.tar", {"a.xml": jats(**fields)})
+    indexes = ["--chunks-index", "flat", "--papers-index", "hnsw"]
+    _ok(litkit(ws, "--rebuild", "--faiss-writer", "--tar-dir", str(tars), *indexes))
+    if old_duplicate:
+        path = ws / "indices" / "papers.faiss"
+        index = faiss.read_index(str(path))
+        # A pre-fix graph can contain a stale node under a current paper ID.
+        index.add_with_ids(-index.reconstruct(1).reshape(1, -1), np.array([1], dtype="int64"))
+        faiss.write_index(index, str(path))
+    else:
+        revision = dict(fields, title="Revised article", paragraphs=["Replacement passage " * 15])
+        write_tar(tars / "b.tar", {"b.xml": jats(**revision)})
+        _ok(litkit(ws, "--update", "--tar-dir", str(tars), *indexes))
+    _ok(litkit(ws, "--faiss-writer", "--reconcile-only", *indexes))
+    assert _vectors_match_text(ws) == {"papers": [], "chunks": []}
+    with sqlite3.connect(ws / "sqlite" / "litkit.sqlite3") as conn:
+        for table in ("papers", "chunks"):
+            ids = [r[0] for r in conn.execute(f"SELECT id FROM {table} ORDER BY id")]
+            saved = faiss.read_index(str(ws / "indices" / f"{table}.faiss"))
+            assert sorted(faiss.vector_to_array(saved.id_map)) == ids
+
+
+def test_consumer_detects_duplicate_labels_and_rejects_a_stale_body(tmp_path, isolated_env):
+    ws = isolated_env
+    tars = tmp_path / "incoming"
+    tars.mkdir()
+    segments = tmp_path / "segments"
+    fields = next(iter(CORPUS.values()))
+    write_tar(tars / "a.tar", {"a.xml": jats(**fields)})
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *INDEXES))
+    _ok(_one_shard_producer(ws, tars, segments))
+    old = next(segments.glob("chunk_seg_*.npz"))
+    saved = tmp_path / old.name
+    shutil.copyfile(old, saved)
+    consume = ["--faiss-writer", "--consume-only", "--embed-outdir", str(segments), *INDEXES]
+    _ok(litkit(ws, *consume))
+
+    path = ws / "indices" / "papers.faiss"
+    index = faiss.read_index(str(path))
+    index.add_with_ids(-index.reconstruct(1).reshape(1, -1), np.array([1], dtype="int64"))
+    faiss.write_index(index, str(path))
+    write_tar(tars / "b.tar", {"b.xml": jats(**dict(fields, paragraphs=["Replacement " * 40]))})
+    _ok(litkit(ws, "--update", "--tar-dir", str(tars), *INDEXES))
+    # Migrated databases can lack the recorded input for both revised and
+    # unchanged papers. Hashed segments must still be verifiable.
+    with sqlite3.connect(ws / "sqlite" / "litkit.sqlite3") as db:
+        db.execute("UPDATE papers SET embedding_text=NULL")
+    shutil.copyfile(saved, old)
+    (segments / "producer_0.done").touch()
+    # Supply an unrelated paper segment to exercise verification of all
+    # outstanding revisions as the consumer reads it.
+    extras = tmp_path / "other"
+    extras.mkdir()
+    write_tar(extras / "other.tar", {"other.xml": jats(title="Independent study")})
+    _ok(_one_shard_producer(ws, extras, segments))
+    failed = litkit(ws, *consume)
+    assert failed.returncode != 0 and "--reconcile-only" in failed.stderr
+    reopened = faiss.read_index(str(path))
+    assert faiss.vector_to_array(reopened.id_map).tolist() == [2]
+    with sqlite3.connect(ws / "sqlite" / "litkit.sqlite3") as db:
+        assert db.execute("SELECT in_index FROM chunks WHERE ord=0").fetchone() == (0,)
+    _ok(litkit(ws, "--faiss-writer", "--reconcile-only", *INDEXES))
+    assert _vectors_match_text(ws) == {"papers": [], "chunks": []}
 
 
 def _encoded(ws, *args):

@@ -43,6 +43,8 @@ from litkit.index import (
     faiss_save,
     faiss_save_force,
 )
+from litkit.index.ids import copy_hnsw_without_ids
+from litkit.index.introspection import kind_and_core
 from litkit.db import (
     already_processed as db_already_processed,
     register_file as db_register_file,
@@ -52,7 +54,7 @@ from litkit.db import (
 from litkit.build.publication import BatchPublication
 from litkit.db.connection import batch_transaction, commit_transaction
 from litkit.db.handoff import completed_checkpoint, merged_checkpoints, readable_database
-from litkit.db.queries import available_citation_ids
+from litkit.db.queries import available_citation_ids, consolidate_owners, linked_owners, record_citation_link
 from litkit.db.publication import read_publication
 from litkit.db.schema import ensure_in_index_columns, ensure_paper_embedding_column, table_columns
 from litkit.db.sharding import producer_shard_lock
@@ -171,10 +173,19 @@ def _stage_index(cur, table, index, path, ids, vectors, removed, *, rebuild):
     if not isinstance(index, faiss.IndexIDMap2):
         index = faiss.IndexIDMap2(index)
     force = not index.ntotal or bool(removed)
+    is_hnsw = kind_and_core(index)[0] == "hnsw"
     if removed:
         stale = removed if rebuild else removed.union(ids)
-        safe_remove_ids(index, make_id_selector(sorted(stale)))
-    added, ids_added = add_with_ids_dedup(index, ids, vectors, skip_dedup=rebuild or bool(removed))
+        if is_hnsw:
+            # A saved graph cannot remove nodes in place. Build a replacement
+            # only when a retired ID is already in the graph.
+            if not stale.isdisjoint(faiss.vector_to_array(index.id_map)):
+                replacement = faiss.clone_index(index)
+                copy_hnsw_without_ids(index, replacement, stale)
+                index = replacement
+        else:
+            safe_remove_ids(index, make_id_selector(sorted(stale)))
+    added, ids_added = add_with_ids_dedup(index, ids, vectors, skip_dedup=rebuild or bool(removed) or is_hnsw)
     save = faiss_save_force if force else faiss_save
     if (added or removed) and save(index, path):
         db_mark_in_index(cur, table, [int(i) for i in ids_added])
@@ -306,6 +317,7 @@ def process_tar_files(
 
     replaced_papers: set[int] = set()
     replaced_chunks: set[int] = set()
+    retired_papers: set[int] = set()
     revised_shard_papers: set[int] = set()
 
     pending_refreshes = 0
@@ -371,6 +383,10 @@ def process_tar_files(
         pids, texts, doc_ids = dedupe_papers_with_doc_ids(
             paper_ids_buf, paper_texts_buf, paper_doc_ids_buf, keep_last=True
         )
+        if retired_papers:
+            survivors = [(i, t, d) for i, t, d in zip(pids, texts, doc_ids, strict=True)
+                         if i not in retired_papers]
+            pids, texts, doc_ids = ([row[k] for row in survivors] for k in range(3))
         cids, passages, parents, ords = dedupe_chunks_with_doc_ids(
             chunk_ids_buf, chunk_texts_buf, chunk_paper_doc_ids_buf, chunk_ords_buf
         )
@@ -485,6 +501,7 @@ def process_tar_files(
             chunk_ords_buf,
         ):
             buf.clear()
+        retired_papers.clear()
         replaced_papers.clear()
         replaced_chunks.clear()
         pending_refreshes = 0
@@ -650,6 +667,12 @@ def process_tar_files(
 
                     # Content-addressed doc_id: use DB's canonical doc_id when reusing
                     # an existing paper row.
+                    supplied_link = bool(pmid and pmcid)
+                    local_owners, new_link = linked_owners(cur, pmid, pmcid, meta.get("doi"), merged=merged)
+                    retired = None
+                    if len(local_owners) == 2:
+                        retired = consolidate_owners(cur, local_owners,
+                                                     queue_vectors=not (faiss_writer or embed_producer))
                     existing_row = _find_paper(cur, pmcid, pmid, f)
                     canonical = None
                     if existing_row is None and merged is not None:
@@ -683,7 +706,7 @@ def process_tar_files(
                     else:
                         canon_doc_id = canonical[0] if canonical and canonical[0] else f
                     shard_revision = embed_producer and (existing_row is not None or canonical is not None)
-                    if shard_revision:
+                    if shard_revision and not supplied_link:
                         pmid, pmcid = available_citation_ids(canon_doc_id, pmid, pmcid, cur, merged)
                     if not existing_row:
                         cur.execute(
@@ -704,51 +727,58 @@ def process_tar_files(
                         )
                         pid = cur.lastrowid
 
-                    seen_this_path = (
-                        cur.execute("SELECT 1 FROM files WHERE path=?", (str(f),)).fetchone()
-                        is not None
-                    )
-                    old_ids = []
-                    if seen_this_path or (shard_revision and existing_row):
-                        old_ids = [row[0] for row in cur.execute(
-                            "SELECT id FROM chunks WHERE paper_id=?", (pid,)
-                        )]
-                        cur.execute("DELETE FROM chunks WHERE paper_id=?", (pid,))
-                        cur.execute("UPDATE papers SET in_index=0 WHERE id=?", (pid,))
-
-                    db_register_file(cur, str(f), pid, st)
-
                     ta = (meta["title"] or "").strip()
                     ab = (meta["abstract"] or "").strip()
                     ta_ab = (ta + " " + ab).strip() or (
                         meta["paragraphs"][0][:800] if meta["paragraphs"] else "untitled"
                     )
-                    # Rebuilds keep the first canonical paper embedding, including
-                    # when an alias arrives after its original batch was published.
-                    # Updates still embed revised text received under a new path.
+                    old_ids = []
                     reuse_embedding = False
                     if existing_row:
-                        if previous_text is None and not seen_this_path:
+                        if previous_text is None:
                             prior = cur.execute(
                                 "SELECT text FROM chunks WHERE paper_id=? AND ord=-1 ORDER BY id DESC LIMIT 1",
                                 (pid,),
                             ).fetchone()
                             previous_text = prior[0] if prior else None
-                        reuse_embedding = (not seen_this_path and previous_text is not None
-                                           and (rebuilding_tar or previous_text == ta_ab))
-                        cur.execute(
-                            "UPDATE papers SET embedding_text=? WHERE id=?",
-                            (previous_text if reuse_embedding else ta_ab, pid),
-                        )
+                        reuse_embedding = previous_text == ta_ab and retired is None
+                        old_ids = [row[0] for row in cur.execute(
+                            "SELECT id FROM chunks WHERE paper_id=?", (pid,)
+                        )]
+                        cur.execute("DELETE FROM chunks WHERE paper_id=?", (pid,))
+                        if not reuse_embedding:
+                            cur.execute("UPDATE papers SET in_index=0 WHERE id=?", (pid,))
+
+                    if existing_row and not embed_producer:
+                        # The SQLite-only worker cannot publish FAISS changes. Record
+                        # retirements in the same transaction as their replacements.
+                        cur.execute("CREATE TABLE IF NOT EXISTS merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
+                        cur.execute("INSERT OR IGNORE INTO merged_paper_revisions VALUES (?)", (pid,))
+                        if old_ids and not faiss_writer:
+                            cur.execute("CREATE TABLE IF NOT EXISTS obsolete_chunk_vectors (id INTEGER PRIMARY KEY)")
+                            cur.executemany("INSERT OR IGNORE INTO obsolete_chunk_vectors VALUES (?)", ((i,) for i in old_ids))
+
+                    if new_link:
+                        record_citation_link(cur, pid)
+                    elif merged_has_links and (pmid or pmcid):
+                        # This producer has seen the published link. Its new archive
+                        # can revise the linked paper with either identifier alone.
+                        if merged.execute(
+                            "SELECT 1 FROM papers p JOIN paper_citation_links l ON l.paper_id=p.id "
+                            "WHERE (p.pmid=? AND p.pmid<>'') OR (p.pmcid=? AND p.pmcid<>'')",
+                            (pmid, pmcid),
+                        ).fetchone():
+                            record_citation_link(cur, pid)
+
+                    db_register_file(cur, str(f), pid, st)
                     # Another shard may have installed a different version
                     # since this retained shard last embedded the paper.
                     if paper_embedder is not None and (not reuse_embedding or shard_revision):
                         paper_ids_buf.append(pid)
-                        paper_texts_buf.append(previous_text if reuse_embedding else ta_ab)
+                        paper_texts_buf.append(ta_ab)
                         paper_doc_ids_buf.append(canon_doc_id)
-                    if shard_revision or (existing_row and seen_this_path):
-                        if not shard_revision:
-                            # A revised member may now carry an ID another row owns.
+                    if existing_row or shard_revision:
+                        if not shard_revision and not supplied_link:
                             pmid, pmcid = available_citation_ids(canon_doc_id, pmid, pmcid, cur, merged)
                         cur.execute(
                             "UPDATE papers SET title=?, abstract=?, source_path=?, embedding_text=?, "
@@ -761,7 +791,7 @@ def process_tar_files(
                                 meta["title"],
                                 meta["abstract"],
                                 meta.get("source_path"),
-                                previous_text if reuse_embedding else ta_ab,
+                                ta_ab,
                                 meta.get("doi"),
                                 meta.get("year"),
                                 meta.get("authors"),
@@ -771,21 +801,8 @@ def process_tar_files(
                                 pid,
                             ),
                         )
-                    elif existing_row:
-                        cur.execute(
-                            "UPDATE papers SET "
-                            "doi=COALESCE(NULLIF(doi, ''), ?), "
-                            "year=COALESCE(year, ?), "
-                            "authors=COALESCE(NULLIF(authors, ''), ?), "
-                            "journal=COALESCE(NULLIF(journal, ''), ?) WHERE id=?",
-                            (
-                                meta.get("doi"),
-                                meta.get("year"),
-                                meta.get("authors"),
-                                meta.get("journal"),
-                                pid,
-                            ),
-                        )
+                    else:
+                        cur.execute("UPDATE papers SET embedding_text=? WHERE id=?", (ta_ab, pid))
 
                     bibliography = meta.get("references")
                     cur.execute("UPDATE papers SET references_json=?, publication_source=?, article_type=?, "
@@ -818,6 +835,12 @@ def process_tar_files(
                     # ---------- END INGEST BODY ----------
 
                     conn.execute("RELEASE SAVEPOINT member_sp")
+                    if retired:
+                        loser, obsolete = retired
+                        retired_papers.add(loser)
+                        replaced_papers.add(loser)
+                        replaced_chunks.update(obsolete)
+                        revised_shard_papers.discard(loser)
                     if existing_row and not reuse_embedding:
                         # A saved ID alone cannot distinguish two revisions after restart.
                         replaced_papers.add(pid)
@@ -893,6 +916,7 @@ def process_tar_files(
         has_refresh_table = bool(conn.execute(
             "SELECT 1 FROM sqlite_master WHERE name='publication_refreshes'"
         ).fetchone())
+        merged_has_links = False
         ensure_in_index_columns(conn)
         ensure_paper_embedding_column(conn)
         paper_output_dir = (
@@ -918,6 +942,9 @@ def process_tar_files(
                 if has_files and main_db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
                     merged = main_db.cursor()
                     merged_has_types = "publication_source" in table_columns(main_db, "papers")
+                    merged_has_links = bool(merged.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='paper_citation_links'"
+                    ).fetchone())
             producer_id = chunk_seg_writer.shard_id
             receipt = merged_checkpoints(main_db, producer_id).get(producer_id)
             merged_sequence = (receipt or {}).get("segment_sequence", 0)

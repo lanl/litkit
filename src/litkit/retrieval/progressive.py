@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from litkit.db.handoff import readable_database
+from litkit.db.normalization import normalize_doi as _normalize_doi
 from litkit.db.normalization import normalize_for_search_py, register_search_normalizer
 from litkit.db.schema import (
     get_stage1_mode,
@@ -59,7 +60,6 @@ _VALID_FILTER_KEYS = frozenset(
 _EXACT_STOPWORDS = _STOPWORDS | {"or", "so", "if", "do", "no", "up", "out", "any", "all"}
 _EXACT_TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*")
 _QUOTED_PHRASE_RE = re.compile(r'"([^"]+)"')
-_DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
 _HANDLE_FRAGMENT_RE = re.compile(r"#(?:chunk:-?\d+|(?:chunk_id|p):\d+)$")
 _PMCID_PREFIX_RE = re.compile(r"^pmcid:\s*", re.IGNORECASE)
 _PMID_PREFIX_RE = re.compile(r"^pmid:\s*", re.IGNORECASE)
@@ -75,11 +75,6 @@ _HYBRID_PAPER_SHORTLIST = 500
 # ---------------------------------------------------------------------------
 # Citation Handles & Normalization Helpers
 # ---------------------------------------------------------------------------
-
-
-def _normalize_doi(value: str) -> str:
-    cleaned = _DOI_PREFIX_RE.sub("", (value or "").strip()).strip()
-    return cleaned.lower()
 
 
 def _normalize_pmcid(value: str) -> str:
