@@ -1614,3 +1614,25 @@ def test_queued_partial_and_bridge_merge_in_either_order(tmp_path, bridge_shard,
                     index = faiss_load(path)
                     assert faiss.vector_to_array(index.id_map).tolist() == [row_id]
                     np.testing.assert_allclose(index.reconstruct(row_id), FakeEmbedder().encode([title])[0], atol=3e-4)
+
+
+def test_two_queued_dois_cannot_fill_a_linked_papers_missing_doi(tmp_path):
+    paired = Build(tmp_path, tmp_path / "paired.tar", shard_id=0)
+    queued = Build(tmp_path, tmp_path / "queued.tar", shard_id=1)
+    write_tar(paired.tar, {
+        "pmid.xml": jats(title="First", pmid="123"),
+        "linked.xml": jats(title="Linked", pmid="123", pmcid="PMC42"),
+    })
+    members = {}
+    for n, ids in enumerate(({"pmid": "123"}, {"pmcid": "PMC42"})):
+        members[f"{n}.xml"] = jats(title=f"Historical {n}", **ids).replace(
+            "<article-meta>", f'<article-meta><article-id pub-id-type="doi">10.1/d{n}</article-id>'
+        )
+    write_tar(queued.tar, members)
+    paired.run()
+    queued.run()
+    with closing(init_db(tmp_path / "litkit.sqlite3")) as db:
+        with pytest.raises(ValueError, match="Conflicting citation metadata for PMID 123, PMCID PMC42"):
+            merge_shard_databases(db, segment_dir=paired.segments)
+        assert db.execute("SELECT title,doi FROM papers").fetchall() == [("Linked", None)]
+        assert queued.db.is_file()

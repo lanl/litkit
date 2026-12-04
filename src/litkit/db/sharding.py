@@ -226,7 +226,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
     c_cols_bare = optional_chunk_columns(conn, shard, alias="")
     inserted = 0
     revisions = conn.execute(f"""
-        SELECT m.history_only, m.new_alias, dest.pmid, dest.pmcid, dest.doi, p.doc_id, m.main_pid, p.id, dest.doc_id, p.pmid, p.pmcid, p.title, p.abstract,
+        SELECT m.history_only, m.new_alias, p.doc_id, m.main_pid, p.id, dest.doc_id, p.pmid, p.pmcid, p.title, p.abstract,
                {p_cols['source_path']}, {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']}, {p_cols['references_json']},
                COALESCE(p.embedding_text, (SELECT c.text FROM {shard}.chunks c
                           WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id DESC LIMIT 1))
@@ -238,7 +238,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
         ORDER BY m.main_pid, (SELECT MAX(c.id) FROM {shard}.chunks c WHERE c.paper_id=p.id)
     """, (since,))
     for (
-        history_only, new_alias, known_pmid, known_pmcid, known_doi, source_doc,
+        history_only, new_alias, source_doc,
         main_id,
         local_id,
         doc_id,
@@ -254,8 +254,13 @@ def _merge_revised_papers(conn, shard, mapping, since):
         references_json,
         embedding_text,
     ) in revisions:
-        if (history_only or new_alias) and known_pmid and known_pmcid and not (pmid and pmcid):
-            if doi and known_doi and normalize_doi(doi) != normalize_doi(known_doi):
+        if (history_only or new_alias) and doi and not (pmid and pmcid):
+            # A preceding alias in this ordered batch may just have supplied
+            # the DOI. Check the current row before accepting another value.
+            known_pmid, known_pmcid, known_doi = conn.execute(
+                "SELECT pmid,pmcid,doi FROM papers WHERE id=?", (main_id,)
+            ).fetchone()
+            if known_pmid and known_pmcid and known_doi and normalize_doi(doi) != normalize_doi(known_doi):
                 raise ValueError(
                     f"Conflicting citation metadata for PMID {known_pmid}, PMCID {known_pmcid}: "
                     f"{source_doc} has DOI {doi}, while {doc_id} has DOI {known_doi}."
