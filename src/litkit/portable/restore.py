@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
-import sqlite3
 from contextlib import closing
 from pathlib import Path
 
@@ -16,9 +16,12 @@ from litkit.build.ingest_loop import iter_tar_articles
 from litkit.config.paths import WorkspacePaths
 from litkit.db.handoff import readable_database
 from litkit.db.schema import init_db, set_stage1_mode, set_workspace_meta
+from litkit.index.introspection import kind_and_core
+from litkit.index.io import faiss_load, write_index
 from litkit.ingest.ingest import _is_tar_path
+from litkit.ingest.publication_types import publication_source
 from litkit.portable import articles
-from litkit.portable.record import SOURCE_SCHEMA, file_hash
+from litkit.portable.record import SOURCE_SCHEMA, archive_checksum, archive_identity, file_hash
 from litkit.portable.release import digest, new_directory, read_manifest, remove_labels, safe_path
 
 
@@ -49,8 +52,10 @@ class Rebuild:
                 "missing_chunks",
                 "new_chunks",
                 "cached_papers",
+                "invalid_cached_papers",
             )
         }
+        db.execute("PRAGMA temp_store=FILE")
         db.executescript(
             """
             CREATE TEMP TABLE owners(pmid TEXT, pmcid TEXT, pid INTEGER PRIMARY KEY);
@@ -106,24 +111,29 @@ class Rebuild:
             self.next_paper += 1
             self.db.execute("INSERT INTO owners VALUES(?,?,?)", (pmid, pmcid, pid))
         if match and match[0] == pid:
-            return pid, 3 if match[1] == match[2] else 2 if not match[1] else 0
+            return pid, 4 if match[1] == match[2] else 2 if not match[1] else 0
         return pid, 1
 
-    def ingest(self, name, member, uri, size, mtime, meta, settings, *, cached_pid=None):
+    def ingest(
+        self, name, member, uri, size, mtime, meta, settings, content_sha, *, cached_pid=None
+    ):
         if cached_pid is None:
             pid, priority = self.resolve(name, member, meta)
         else:
-            pid, priority = cached_pid, 3
+            pid, priority = cached_pid, 4
         self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", (uri, size, mtime, pid))
         previous = self.db.execute("SELECT priority FROM picked WHERE pid=?", (pid,)).fetchone()
-        if priority == 0 or (previous and previous[0] > priority):
-            return
         old = self.mapping.execute(
-            "SELECT doc_id,metadata,digest FROM articles WHERE id=?", (pid,)
+            "SELECT doc_id,metadata,digest,current_file FROM articles WHERE id=?", (pid,)
         ).fetchone()
         # Legacy archives can have aliases and no current-member marker. Prefer a digest-verified edition.
-        if priority == 2 and old and articles.verified_article(self.mapping, pid, meta, settings):
-            priority = 3
+        if priority in (0, 2) and old:
+            if articles.verified_article(self.mapping, pid, meta, settings):
+                priority = 3
+            elif priority == 0:
+                return
+        if previous and previous[0] > priority:
+            return
         if previous and previous[0] == priority:
             if old and articles.verified_article(self.mapping, pid, meta, settings):
                 return
@@ -164,6 +174,8 @@ class Rebuild:
                 )
             ),
         )
+        metadata.update(articles.status_fields(meta, content_sha, old[3] if old else None, prior))
+        metadata["publication_source"] = publication_source(uri, content_sha)
         cols = ",".join(metadata)
         self.db.execute(
             f"INSERT INTO papers({cols}) VALUES({','.join('?' for _ in metadata)})",
@@ -217,10 +229,10 @@ class Rebuild:
                 config = configs[0]
             else:
                 config = record["settings"]
-            checksum = file_hash(path)
+            identity = archive_identity(path)
+            checksum, size = archive_checksum(path, expected=identity)
             if record and checksum != record["sha256"]:
                 self.report["changed_sources"].append(name)
-            size = path.stat().st_size
             self.db.execute(
                 "INSERT INTO build_sources VALUES(?,?,?,?)",
                 (str(path), checksum, size, json.dumps(config, sort_keys=True)),
@@ -236,17 +248,32 @@ class Rebuild:
                     member.mtime,
                     meta,
                     config,
+                    member.content_sha256,
                 )
+            if archive_identity(path) != identity:
+                raise ValueError(f"Source changed while rebuilding {name}")
 
     def read_cache(self, cache, root):
-        for pid, value in self.mapping.execute("SELECT id,metadata FROM articles"):
+        folder = articles.cache_path(cache, self.manifest, 0).parent
+        for path in folder.glob("*.xml"):
+            if not path.stem.isascii() or not path.stem.isdigit() or len(path.stem) > 18:
+                continue
+            pid = int(path.stem)
+            row = self.mapping.execute(
+                "SELECT metadata FROM articles WHERE id=?", (pid,)
+            ).fetchone()
+            if row is None:
+                continue
+            value = row[0]
             if self.db.execute("SELECT 1 FROM picked WHERE pid=?", (pid,)).fetchone():
                 continue
-            path = articles.cache_path(cache, self.manifest, pid)
-            if not path.is_file():
-                continue
             config = articles.settings_for_article(self.mapping, pid, self.settings)
-            meta = articles.parse_cached(path.read_bytes(), json.loads(value), config)
+            try:
+                raw = path.read_bytes()
+                meta = articles.parse_cached(raw, json.loads(value), config)
+            except (ValueError, OSError):
+                self.report["invalid_cached_papers"].append(pid)
+                continue
             if not articles.verified_article(
                 self.mapping, pid, meta, config
             ) or not articles.license_allowed(meta, self.manifest):
@@ -257,7 +284,9 @@ class Rebuild:
                 (pid,),
             ).fetchone()
             uri = f"tar://{safe_path(root,name)}!/{member}"
-            self.ingest(name, member, uri, 0, 0, meta, config, cached_pid=pid)
+            self.ingest(
+                name, member, uri, 0, 0, meta, config, hashlib.sha256(raw).digest(), cached_pid=pid
+            )
             self.report["cached_papers"].append(pid)
             record = next(s for s in self.manifest["sources"] if s["name"] == name)
             self.db.execute(
@@ -307,10 +336,18 @@ class Rebuild:
             if table not in self.manifest["indices"]:
                 continue
             source, target = release / f"{table}.faiss", paths.indices_dir / f"{table}.faiss"
+            shutil.copyfile(source, target)
+            if file_hash(target) != self.manifest["checksums"][source.name]:
+                raise ValueError(f"Release checksum mismatch for {source.name}")
+            index = faiss_load(target)
+            actual = {"kind": kind_and_core(index)[0], "dimension": index.d, "count": index.ntotal}
+            if actual != self.manifest["indices"][table] or not isinstance(
+                index, faiss.IndexIDMap2
+            ):
+                raise ValueError(f"Release index metadata disagrees with {source.name}")
             if not (missing or changed or new):
-                shutil.copyfile(source, target)
+                del index
                 continue
-            index = faiss.read_index(str(source))
             discard = missing + changed
             remove_labels(index, discard)
             if index.ntotal != self.manifest["indices"][table]["count"] - len(discard):
@@ -333,7 +370,8 @@ class Rebuild:
                     faiss.normalize_L2(vectors)
                     index.add_with_ids(vectors, np.asarray(ids, dtype=np.int64))
                 self.db.execute(f"UPDATE {table} SET in_index=1 WHERE in_index=0")
-            faiss.write_index(index, str(target))
+            write_index(index, target)
+            del index
 
 
 def rebuild_from_vectors(release, sources, workspace, *, cache=None):

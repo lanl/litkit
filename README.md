@@ -263,8 +263,7 @@ recorded model snapshots in the Hugging Face cache (`--hf-home`).
 
 To retrieve passages before downloading the bulk archives, run
 `litkit search-vectors RELEASE "query" --mode semantic --limit 10 --cache DIR`.
-LitKit searches the chunk index, fetches the matching PMC articles from Europe
-PMC, and returns only passages matching their recorded text hashes. The JSON
+LitKit searches the chunk index, fetches matching full text from Europe PMC or the abstract record by PMID from PubMed, and returns only passages matching their recorded text hashes. The JSON
 output includes identifiers and titles for unavailable or changed passages.
 Hybrid mode reranks the fetched candidates using lexical and semantic ranks.
 Queries require the recorded chunk embedding model. Subsequent queries reuse

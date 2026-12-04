@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import io
 import os
-import re
 import tempfile
 from pathlib import Path
 
+from lxml import etree
+
 from litkit.build.helpers import article_passages, paper_input
-from litkit.ingest.ingest import parse_xml_fileobj
+from litkit.ingest.ingest import _parse_tree
+from litkit.ingest.publication_types import publication_fields, publication_source
 from litkit.portable.release import digest
 
 
@@ -67,13 +69,35 @@ def cache_path(root, manifest, pid):
 
 
 def parse_cached(raw, metadata, settings):
-    meta = parse_xml_fileobj(io.BytesIO(raw), **parser_options(settings))
-    pmcid = metadata.get("pmcid")
-    if not re.fullmatch(r"PMC[0-9]+", pmcid or ""):
-        raise ValueError("No fetchable PMCID")
-    if meta is None or meta.get("pmcid") != pmcid:
-        raise ValueError(f"Fetched article identity differs from {pmcid}")
+    parser = etree.XMLParser(
+        resolve_entities=False, load_dtd=False, no_network=True, huge_tree=True
+    )
+    try:
+        tree = etree.parse(io.BytesIO(raw), parser)
+    except (ValueError, etree.XMLSyntaxError) as error:
+        raise ValueError("Incomplete or invalid article XML") from error
+    meta = _parse_tree(tree, "", **parser_options(settings))
+    if meta is None:
+        raise ValueError("Missing article record")
+    identifiers = [(metadata.get(k), meta.get(k)) for k in ("pmcid", "pmid")]
+    if not any(a and a == b for a, b in identifiers) or any(
+        a and b and a != b for a, b in identifiers
+    ):
+        raise ValueError("Fetched article identifiers differ from the release")
     return meta
+
+
+def status_fields(meta, content_sha, original_member, released):
+    """Carry a sidecar's status only when the exact publisher member can be verified."""
+    fingerprint = released.get("publication_source")
+    if (
+        original_member
+        and fingerprint
+        and publication_source(original_member, content_sha).hex() == fingerprint
+    ):
+        return {k: released.get(k) for k in ("article_type", "publication_types", "retracted")}
+    raw_type, types, retracted = publication_fields(meta, None)
+    return dict(article_type=raw_type, publication_types=types, retracted=retracted)
 
 
 def write_cache(path, raw):

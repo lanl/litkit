@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -11,16 +12,19 @@ from urllib.request import Request, urlopen
 
 from litkit.db.handoff import readable_database
 from litkit.portable import articles
-from litkit.portable.release import digest, read_manifest
 from litkit.portable.record import file_hash
+from litkit.portable.release import digest, read_manifest
 from litkit.retrieval.progressive import _score_exact_text, extract_exact_terms
 from litkit.retrieval.search import faiss_search
 
 
-def fetch_pmc(pmcid):
-    if not re.fullmatch(r"PMC[0-9]+", pmcid or ""):
-        raise ValueError("No fetchable PMCID")
-    url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
+def fetch_article(identifier):
+    if re.fullmatch(r"PMC[0-9]+", identifier):
+        url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{identifier}/fullTextXML"
+    elif re.fullmatch(r"[0-9]+", identifier):
+        url = f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id={identifier}&retmode=xml"
+    else:
+        raise ValueError("No fetchable PMCID or PMID")
     request = Request(url, headers={"User-Agent": "LitKit (https://github.com/lanl/litkit)"})
     with urlopen(request, timeout=30) as response:
         return response.read()
@@ -33,6 +37,8 @@ def verified_manifest(release, cache):
     try:
         prior = json.loads(record.read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
+        prior = {}
+    if not isinstance(prior, dict):
         prior = {}
     checked = {}
     for name, expected in manifest["checksums"].items():
@@ -76,15 +82,15 @@ def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=No
     with readable_database(release / "mapping.sqlite3") as mapping:
         for rank, (cid, score) in enumerate(zip(ids, scores, strict=True)):
             row = mapping.execute(
-                """SELECT p.paper_id,p.ord,p.digest,a.metadata FROM passages p
+                """SELECT p.paper_id,p.ord,p.digest,a.current_file,a.metadata FROM passages p
                 JOIN articles a ON a.id=p.paper_id WHERE p.id=?""",
                 (cid,),
             ).fetchone()
             if row is None:
                 raise ValueError(f"Unmapped chunk vector {cid}")
-            pid, ordinal, checksum, metadata = row
+            pid, ordinal, checksum, member, metadata = row
             hits = by_paper.setdefault(pid, [])
-            hits.append((rank, cid, ordinal, checksum, score, metadata))
+            hits.append((rank, cid, ordinal, checksum, score, member, metadata))
         available = []
         retry_after = 0.0
         for pid, hits in by_paper.items():
@@ -92,18 +98,42 @@ def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=No
             settings = articles.settings_for_article(mapping, pid, configs)
             path = articles.cache_path(cache, manifest, pid)
             try:
-                if path.is_file():
+                try:
                     raw = path.read_bytes()
-                else:
-                    if fetch is None:
-                        time.sleep(max(0, retry_after - time.monotonic()))
-                        retry_after = time.monotonic() + 0.35
-                    raw = (fetch or fetch_pmc)(metadata.get("pmcid"))
-                meta = articles.parse_cached(raw, metadata, settings)
+                    meta = articles.parse_cached(raw, metadata, settings)
+                except (FileNotFoundError, ValueError):
+                    identifiers = [metadata.get(k) for k in ("pmcid", "pmid")]
+                    # For a release built from a PubMed record, fetch the matching abstract first.
+                    if metadata.get("article_type") is None and metadata.get("publication_types"):
+                        identifiers.reverse()
+                    ids_to_fetch = [
+                        i for i in identifiers if re.fullmatch(r"(?:PMC)?[0-9]+", i or "")
+                    ]
+                    if not ids_to_fetch:
+                        raise ValueError("No fetchable PMCID or PMID") from None
+                    for index, identifier in enumerate(ids_to_fetch):
+                        if fetch is None:
+                            time.sleep(max(0, retry_after - time.monotonic()))
+                            retry_after = time.monotonic() + 0.35
+                        try:
+                            raw = (fetch or fetch_article)(identifier)
+                            meta = articles.parse_cached(raw, metadata, settings)
+                        except (OSError, ValueError):
+                            if index == len(ids_to_fetch) - 1:
+                                raise
+                            continue
+                        break
+                    if articles.license_allowed(meta, manifest):
+                        articles.write_cache(path, raw)
                 if not articles.license_allowed(meta, manifest):
                     raise ValueError("Article license differs from the selected release licenses")
-                if not path.exists():
-                    articles.write_cache(path, raw)
+                metadata.update(
+                    articles.status_fields(
+                        meta, hashlib.sha256(raw).digest(), hits[0][-2], metadata
+                    )
+                )
+                metadata.pop("publication_source", None)
+                metadata.update(license=meta.get("license"), license_url=meta.get("license_url"))
                 by_ord = {
                     o: (text, page, section)
                     for o, text, page, section, _ in articles.passages(meta, settings)
@@ -113,12 +143,13 @@ def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=No
                     {
                         "paper_id": pid,
                         "pmcid": metadata.get("pmcid"),
+                        "pmid": metadata.get("pmid"),
                         "title": metadata.get("title"),
                         "reason": str(error),
                     }
                 )
                 continue
-            for rank, cid, ordinal, expected, score, _ in hits:
+            for rank, cid, ordinal, expected, score, _, _ in hits:
                 passage = by_ord.get(ordinal)
                 if not passage or digest(passage[0]) != expected:
                     result["unavailable"].append(
@@ -127,6 +158,7 @@ def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=No
                             "chunk_id": cid,
                             "ord": ordinal,
                             "pmcid": metadata.get("pmcid"),
+                            "pmid": metadata.get("pmid"),
                             "title": metadata.get("title"),
                             "reason": "Passage text hash differs from the release",
                         }
