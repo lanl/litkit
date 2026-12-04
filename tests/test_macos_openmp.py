@@ -96,3 +96,19 @@ def test_macos_pins_thread_counts_before_native_imports(preset):
     else:
         expected = [str(preset.get(v)) for v in OPENMP_VARS]
     assert proc.stdout.split() == expected
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS wheels bundle separate runtimes")
+@pytest.mark.parametrize(
+    ("module", "getter"), [("faiss", "omp_get_max_threads"), ("torch", "get_num_threads")]
+)
+def test_litkit_caps_an_already_initialized_runtime(module, getter):
+    if importlib.util.find_spec(module) is None:
+        pytest.skip(f"{module} is unavailable")
+    code = f"import {module}; print({module}.{getter}()); import litkit; print({module}.{getter}())"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=_env(OMP_NUM_THREADS="4", MKL_NUM_THREADS="4", KMP_DUPLICATE_LIB_OK="TRUE"),
+        capture_output=True, text=True, timeout=60, check=True,
+    )
+    assert result.stdout.split() == ["4", "1"]

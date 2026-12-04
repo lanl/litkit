@@ -18,6 +18,12 @@ if _sys.platform == "darwin":
     _os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     _os.environ["OMP_NUM_THREADS"] = "1"
     _os.environ["MKL_NUM_THREADS"] = "1"
+    # Applications may have initialized a native runtime before importing LitKit.
+    # Environment changes alone have no effect on an already loaded runtime.
+    for _module, _setter in (("torch", "set_num_threads"), ("faiss", "omp_set_num_threads")):
+        _set_threads = getattr(_sys.modules.get(_module), _setter, None)
+        if _set_threads is not None:
+            _set_threads(1)
 
 import logging
 from importlib.metadata import PackageNotFoundError, version

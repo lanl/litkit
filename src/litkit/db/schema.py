@@ -349,15 +349,21 @@ def _eprint(msg: str = "", *, end: str = "\n") -> None:
 def _set_journal_mode(conn: sqlite3.Connection, mode: str, busy_timeout_ms: int) -> None:
     """SQLite can decline to invoke its busy handler when upgrading a read lock."""
     deadline = time.monotonic() + busy_timeout_ms / 1000
-    while True:
-        try:
-            conn.execute(f"PRAGMA journal_mode={mode}").fetchone()
-            return
-        except sqlite3.OperationalError as error:
-            remaining = deadline - time.monotonic()
-            if getattr(error, "sqlite_errorcode", 0) & 0xff != sqlite3.SQLITE_BUSY or remaining <= 0:
-                raise
-            time.sleep(min(0.025, remaining))
+    # Own the entire wait here. A new native busy wait on every retry would
+    # restart the full timeout if the competing process changes lock levels.
+    conn.execute("PRAGMA busy_timeout=0")
+    try:
+        while True:
+            try:
+                conn.execute(f"PRAGMA journal_mode={mode}").fetchone()
+                return
+            except sqlite3.OperationalError as error:
+                remaining = deadline - time.monotonic()
+                if (getattr(error, "sqlite_errorcode", 0) & 0xff) != sqlite3.SQLITE_BUSY or remaining <= 0:
+                    raise
+                time.sleep(min(0.025, remaining))
+    finally:
+        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
 
 
 def init_db(

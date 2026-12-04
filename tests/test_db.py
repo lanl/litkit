@@ -78,6 +78,27 @@ def test_concurrent_wal_initializers(tmp_path, existing):
             assert {"papers", "chunks", "files"} <= tables
 
 
+def test_busy_journal_switch_uses_one_deadline_and_restores_timeout(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    path = tmp_path / "busy.sqlite3"
+    with closing(init_db(path)) as owner, closing(sqlite3.connect(path)) as waiter:
+        owner.execute("BEGIN EXCLUSIVE")
+        clock = [0.0]
+        monkeypatch.setattr(schema.time, "monotonic", lambda: clock[0])
+
+        def advance(seconds):
+            assert waiter.execute("PRAGMA busy_timeout").fetchone() == (0,)
+            clock[0] += seconds
+
+        monkeypatch.setattr(schema.time, "sleep", advance)
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            schema._set_journal_mode(waiter, "WAL", 40)
+        assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        assert clock[0] == pytest.approx(0.04)
+        assert waiter.execute("PRAGMA busy_timeout").fetchone() == (40,)
+
+
 def test_unsupported_journal_mode_falls_back_to_truncate(tmp_path):
     c = init_db(tmp_path / "db.sqlite3", journal_mode="DELETE")
     assert c.execute("PRAGMA journal_mode").fetchone()[0] == "truncate"
