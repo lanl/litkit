@@ -14,6 +14,7 @@ internal versions are summarized under 0.3.33.
 - macOS builds and queries pin OpenMP and MKL to one thread before loading FAISS and torch, including when the shell requests more. (#53)
 - Lexical retrieval skips common words capitalized for emphasis, including ROLE, DOSE and LOW. (#39)
 - Reappearing papers retain one current metadata record, set of passages and FAISS vector across writer builds, updates and restarts. (#7)
+- A later archive linking a PMID and PMCID consolidates the paper records and their file history. Conflicting identifiers or DOIs are reported for review. (#42)
 
 ## [0.4.0] - 2026-12-03
 

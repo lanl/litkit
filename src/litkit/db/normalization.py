@@ -5,6 +5,14 @@ import sqlite3
 import unicodedata
 
 
+_DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
+
+
+def normalize_doi(value: str) -> str:
+    """Compare bare DOI identifiers with resolver URLs stored by older releases."""
+    return _DOI_PREFIX_RE.sub("", (value or "").strip()).strip().lower()
+
+
 def fold_search_dashes(text: str) -> str:
     """Fold dash variants after NFKC and remove discretionary hyphens."""
     for dash in "‐‒–—−":
