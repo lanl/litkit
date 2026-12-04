@@ -18,6 +18,7 @@ from litkit.db.handoff import readable_database
 from litkit.db.schema import init_db, set_stage1_mode, set_workspace_meta
 from litkit.index.io import faiss_load, write_index
 from litkit.ingest.ingest import _is_tar_path
+from litkit.ingest.pubmed_bulk import record_name
 from litkit.ingest.publication_types import publication_source
 from litkit.portable import articles
 from litkit.portable.record import SOURCE_SCHEMA, archive_checksum, archive_identity, file_hash
@@ -70,9 +71,11 @@ class Rebuild:
             CREATE UNIQUE INDEX temp.owner_pmid ON owners(pmid) WHERE pmid IS NOT NULL;
             CREATE UNIQUE INDEX temp.owner_pmcid ON owners(pmcid) WHERE pmcid IS NOT NULL;
             CREATE TEMP TABLE picked(pid INTEGER PRIMARY KEY, priority INTEGER, verified INTEGER,
-                                     uri TEXT, content_sha BLOB);
+                                     uri TEXT, content_sha BLOB, allowed INTEGER);
+            CREATE TEMP TABLE pubmed_fallbacks(source TEXT, member TEXT, uri TEXT, size INTEGER,
+                mtime INTEGER, metadata TEXT, sha BLOB, unchanged INTEGER);
             CREATE TEMP TABLE shared(pid INTEGER PRIMARY KEY, source TEXT, member TEXT, uri TEXT,
-                                     metadata TEXT, size INTEGER DEFAULT 0, mtime REAL DEFAULT 0);
+                                     metadata TEXT, size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, sha BLOB);
             CREATE INDEX temp.shared_location ON shared(source,member);
         """
         )
@@ -188,6 +191,7 @@ class Rebuild:
         *,
         cached_pid=None,
         unchanged=False,
+        deferred=False,
     ):
         if cached_pid is None:
             owner = self.resolve(name, member, meta, content_sha, unchanged)
@@ -200,17 +204,46 @@ class Rebuild:
                 "SELECT paper_id FROM files WHERE source=? AND member=?", (name, member)
             ).fetchone()
             register_file = file_owner is None or file_owner[0] == pid
-        if register_file:
-            registered = self.db.execute(
-                "INSERT OR IGNORE INTO files VALUES(?,?,?,?)", (uri, size, mtime, pid)
-            )
-        previous = self.db.execute(
-            "SELECT priority,verified,uri,content_sha FROM picked WHERE pid=?", (pid,)
-        ).fetchone()
         old = self.mapping.execute(
             "SELECT doc_id,metadata,digest,current_file FROM articles WHERE id=?", (pid,)
         ).fetchone()
+        allowed = articles.license_allowed(meta, self.manifest)
+        if not old and not allowed:
+            return
         prior = json.loads(old[1]) if old else {}
+        if (
+            old
+            and self.manifest["licenses"]
+            and allowed
+            and meta.get("text_source") == "pubmed"
+            and prior.get("text_source") != "pubmed"
+            and cached_pid is None
+            and not deferred
+        ):
+            # Decide which OA edition is current before using an independent abstract.
+            # SQLite holds only the overlapping citations from license-filtered releases.
+            self.db.execute(
+                "INSERT INTO pubmed_fallbacks VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    name,
+                    member,
+                    uri,
+                    size,
+                    mtime,
+                    json.dumps(meta, ensure_ascii=False),
+                    content_sha,
+                    unchanged,
+                ),
+            )
+            return
+        if register_file:
+            registered = self.db.execute(
+                "INSERT OR IGNORE INTO files(path,size,mtime,paper_id,content_sha256) VALUES(?,?,?,?,?)",
+                (uri, size, mtime, pid, content_sha),
+            )
+        previous = self.db.execute(
+            "SELECT priority,verified,uri,content_sha,allowed FROM picked WHERE pid=?", (pid,)
+        ).fetchone()
         exact = (
             old
             and old[3]
@@ -229,9 +262,45 @@ class Rebuild:
             verified = 0
         if priority in (0, 2) and verified:
             priority = 3
+        if not priority and meta.get("text_source") == "pubmed":
+            # A withdrawn or unavailable PMC member can still have a current PubMed abstract.
+            priority = 1
+        if allowed and meta.get("text_source") == "jats-full-text":
+            if not old:
+                priority = 2  # A new citation may arrive in both PubMed and PMC.
+            elif prior.get("text_source") == "pubmed":
+                priority = 5  # Newly available body passages enrich the released abstract.
+        previous_doc = None
+        if previous:
+            previous_doc = self.db.execute(
+                "SELECT doc_id,pmid,pmcid,text_source FROM papers WHERE id=?", (pid,)
+            ).fetchone()
+        if (
+            previous_doc
+            and allowed
+            and all(
+                not (previous_doc[i] and meta.get(k) and previous_doc[i] != meta[k])
+                for i, k in ((1, "pmid"), (2, "pmcid"))
+            )
+        ):
+            # A losing abstract may carry the only PMCID for the selected full text.
+            pmid = previous_doc[1] or meta.get("pmid")
+            pmcid = previous_doc[2] or meta.get("pmcid")
+            if (pmid or "", pmcid or "") != (previous_doc[1] or "", previous_doc[2] or ""):
+                self.db.execute("UPDATE papers SET pmid=?,pmcid=? WHERE id=?", (pmid, pmcid, pid))
+            prior.update(pmid=pmid, pmcid=pmcid)
         if not priority:
             return
         rank = (priority, verified)
+        # An excluded authoritative OA edition bars older copies of its full text.
+        # A separately permitted PubMed abstract may still represent the citation.
+        fallback = bool(
+            previous
+            and not previous[4]
+            and allowed
+            and meta.get("text_source") == "pubmed"
+            and rank < previous[:2]
+        )
         earlier_owner = None
         if register_file and not registered.rowcount:
             earlier_owner = self.db.execute(
@@ -247,7 +316,9 @@ class Rebuild:
             ):
                 return
         if previous:
-            if rank < previous[:2] or (rank == previous[:2] and previous[3] == content_sha):
+            if (rank < previous[:2] and not fallback) or (
+                rank == previous[:2] and previous[3] == content_sha
+            ):
                 return
             if rank == previous[:2] and previous[2] != uri and old:
                 if verified:
@@ -255,26 +326,27 @@ class Rebuild:
                 raise ValueError(f"Ambiguous source editions for paper {pid}: {uri}")
         # Repeated occurrences of the same member retain archive order when neither
         # the publisher fingerprint nor the release text can distinguish them.
-        self.db.execute(
-            "INSERT OR REPLACE INTO picked VALUES(?,?,?,?,?)",
-            (pid, priority, verified, uri, content_sha),
-        )
+        if not fallback:
+            self.db.execute(
+                "INSERT OR REPLACE INTO picked VALUES(?,?,?,?,?,?)",
+                (pid, priority, verified, uri, content_sha, allowed),
+            )
         if register_file:
-            self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", (uri, size, mtime, pid))
+            self.db.execute(
+                "INSERT OR REPLACE INTO files(path,size,mtime,paper_id,content_sha256) VALUES(?,?,?,?,?)",
+                (uri, size, mtime, pid, content_sha),
+            )
         else:
-            self.db.execute("UPDATE shared SET size=?,mtime=? WHERE pid=?", (size, mtime, pid))
+            self.db.execute(
+                "UPDATE shared SET size=?,mtime=?,sha=? WHERE pid=?",
+                (size, mtime, content_sha, pid),
+            )
         if earlier_owner:
             self.reassigned_file = True
-        previous_doc = None
         if previous:
-            previous_doc = self.db.execute(
-                "SELECT doc_id,pmid,pmcid FROM papers WHERE id=?", (pid,)
-            ).fetchone()
-            if not old and previous_doc:
-                prior.update(pmid=previous_doc[1], pmcid=previous_doc[2])
             self.db.execute("DELETE FROM chunks WHERE paper_id=?", (pid,))
             self.db.execute("DELETE FROM papers WHERE id=?", (pid,))
-        if not articles.license_allowed(meta, self.manifest):
+        if not allowed:
             return
         doc_id = old[0] if old else uri
         if previous_doc and not old:
@@ -292,7 +364,17 @@ class Rebuild:
         if unchanged or (exact and priority == 4):
             metadata.update(pmid=prior.get("pmid"), pmcid=prior.get("pmcid"))
         metadata.update(
-            {k: meta.get(k) for k in ("title", "abstract", "source_path", "license", "license_url")}
+            {
+                k: meta.get(k)
+                for k in (
+                    "title",
+                    "abstract",
+                    "source_path",
+                    "license",
+                    "license_url",
+                    "text_source",
+                )
+            }
         )
         references = meta.get("references")
         metadata.update(
@@ -373,13 +455,46 @@ class Rebuild:
                 "INSERT INTO build_sources VALUES(?,?,?,?)",
                 (str(path), checksum, size, json.dumps(config, sort_keys=True)),
             )
+
+            def legacy_member(member_name, source):
+                rows = self.mapping.execute(
+                    """SELECT f.original,a.current_file,json_extract(a.metadata,'$.publication_source')
+                       FROM files f JOIN articles a ON f.paper_id=a.id
+                       WHERE f.source=?1 AND f.member=?2 UNION ALL
+                       SELECT a.current_file,a.current_file,json_extract(a.metadata,'$.publication_source')
+                       FROM shared_editions e JOIN articles a ON a.id=e.paper_id
+                       WHERE e.source=?1 AND e.member=?2""",
+                    (name, member_name),
+                ).fetchall()
+                if not rows or unchanged:
+                    return bool(rows)
+                fingerprints = [
+                    (uri, fingerprint)
+                    for uri, current, fingerprint in rows
+                    if uri == current and fingerprint
+                ]
+                if not fingerprints:
+                    return False
+                # Repacking a tar preserves the original article and any status
+                # supplied by a sidecar exactly when its own bytes still match.
+                sha = hashlib.file_digest(source, "sha256").digest()
+                source.seek(0)
+                return any(
+                    publication_source(uri, sha).hex() == fingerprint
+                    for uri, fingerprint in fingerprints
+                )
+
             for member, meta in iter_tar_articles(
-                path, parse_workers=1, **articles.parser_options(config)
+                path,
+                parse_workers=1,
+                legacy_member=legacy_member,
+                **articles.parser_options(config),
             ):
+                key = record_name(member, meta)
                 self.ingest(
                     name,
-                    member.name,
-                    f"tar://{path}!/{member.name}",
+                    key,
+                    f"tar://{path}!/{key}",
                     member.size,
                     member.mtime,
                     meta,
@@ -389,6 +504,22 @@ class Rebuild:
                 )
             if archive_identity(path) != identity:
                 raise ValueError(f"Source changed while rebuilding {name}")
+        for name, member, uri, size, mtime, value, sha, unchanged in self.db.execute(
+            "SELECT * FROM pubmed_fallbacks ORDER BY rowid"
+        ):
+            self.ingest(
+                name,
+                member,
+                uri,
+                size,
+                mtime,
+                json.loads(value),
+                self.settings[name],
+                sha,
+                unchanged=unchanged,
+                deferred=True,
+            )
+        self.db.execute("DROP TABLE pubmed_fallbacks")
         if self.reassigned_file:
             # A repeated filename may have temporarily supplied an unrelated
             # article before we saw the verified edition. Retain its genuine aliases.
@@ -418,7 +549,9 @@ class Rebuild:
             if row is None:
                 continue
             metadata = json.loads(row[0])
-            if self.db.execute("SELECT 1 FROM picked WHERE pid=?", (pid,)).fetchone():
+            if self.db.execute(
+                "SELECT 1 FROM picked WHERE pid=? AND priority>=3", (pid,)
+            ).fetchone():
                 continue
             locations = articles.article_sources(self.mapping, pid)
             config = articles.settings_for_article(pid, locations, self.settings)
@@ -454,7 +587,7 @@ class Rebuild:
                 continue
             meta, content_sha = complete
             name, member = locations[0]
-            uri = f"tar://{safe_path(root,name)}!/{member}"
+            uri = f"tar://{safe_path(root, name)}!/{member}"
             self.ingest(name, member, uri, 0, 0, meta, config, content_sha, cached_pid=pid)
             self.report["cached_papers"].append(pid)
             record = self.sources[name]
@@ -473,7 +606,8 @@ class Rebuild:
         if self.has_shared_editions:
             # A cached paper can be the only available occurrence of a shared path.
             self.db.execute(
-                """INSERT OR IGNORE INTO files SELECT p.build_member,e.size,e.mtime,p.id FROM shared e
+                """INSERT OR IGNORE INTO files(path,size,mtime,paper_id,content_sha256)
+                   SELECT p.build_member,e.size,e.mtime,p.id,e.sha FROM shared e
                    JOIN papers p ON p.id=e.pid ORDER BY e.pid"""
             )
         for table, original in (("papers", "articles"), ("chunks", "passages")):

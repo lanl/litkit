@@ -36,19 +36,23 @@ def already_processed(
     Returns:
         True if file was already processed with same size/mtime
     """
+    checksum = getattr(st, "content_sha256", None)
+    hash_column = ", f.content_sha256" if checksum else ""
     if require_indexed:
         # A SQLite-only worker can register files without ever writing vectors.
-        cur.execute("""
-            SELECT f.size, f.mtime FROM files f JOIN papers p ON p.id=f.paper_id
+        cur.execute(f"""
+            SELECT f.size, f.mtime{hash_column} FROM files f JOIN papers p ON p.id=f.paper_id
             WHERE f.path=? AND p.in_index=1
               AND EXISTS (SELECT 1 FROM chunks c WHERE c.paper_id=p.id)
               AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.paper_id=p.id AND c.in_index IS NOT 1)
         """, (fpath,))
     else:
-        cur.execute("SELECT size, mtime FROM files WHERE path=?", (fpath,))
+        cur.execute(f"SELECT f.size, f.mtime{hash_column} FROM files f WHERE path=?", (fpath,))
     row = cur.fetchone()
     if row is None:
         return False
+    if checksum:
+        return row[2] == checksum
     size, mtime = row
     return size == st.st_size and abs(mtime - st.st_mtime) < 1e-6
 
@@ -67,6 +71,11 @@ def register_file(
         paper_id: Associated paper ID
         st: SimpleNamespace or os.stat() result with st_size and st_mtime
     """
+    checksum = getattr(st, "content_sha256", None)
+    if checksum:
+        cur.execute("INSERT OR REPLACE INTO files(path,size,mtime,paper_id,content_sha256) VALUES(?,?,?,?,?)",
+                    (fpath, st.st_size, st.st_mtime, paper_id, checksum))
+        return
     cur.execute(
         "INSERT OR REPLACE INTO files(path, size, mtime, paper_id) "
         "VALUES (?, ?, ?, ?)",

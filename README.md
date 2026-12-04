@@ -276,3 +276,19 @@ Hybrid mode reranks the fetched candidates using lexical and semantic ranks.
 Queries require the recorded chunk embedding model. Subsequent queries reuse
 the cached XML. Pass the same `--cache DIR` to a rebuild to recover verified
 articles that are missing from the bulk sources.
+
+### Building a combined PubMed and PMC corpus
+
+Put the NLM annual PubMed baseline files (`pubmed*.xml.gz`) and PMC OA JATS tar
+archives in the directory passed to `--tar-dir`, or list them in a tar
+manifest. LitKit streams each PubMed citation using its own PMID. Papers with
+an abstract and no PMCID are indexed and searchable. If a PMC article has the
+same PMID, the index retains the full text and its body passages whichever
+source is processed first. Many PubMed citations have no abstract from NLM.
+
+Use an unfiltered vector export to retain every indexed abstract. PubMed
+records often have no machine-readable license, so an export restricted to
+named Creative Commons licenses omits them. A receiver can restore from the
+same files or fetch matching abstracts by PMID during on-demand search.
+The baseline reader stops if it encounters a daily-update `DeleteCitation`
+notice. Deletion synchronization is separate from a fresh annual-baseline build.

@@ -93,7 +93,9 @@ def cache_path(root, manifest, pid):
 def cache_sources(path, metadata):
     """Return each fetchable identifier and its XML cache, plus any older shared cache."""
     identifiers = [metadata.get(key) for key in ("pmcid", "pmid")]
-    if metadata.get("article_type") is None and metadata.get("publication_types"):
+    if metadata.get("text_source") == "pubmed" or (
+        metadata.get("article_type") is None and metadata.get("publication_types")
+    ):
         identifiers.reverse()
     identifiers = [i for i in identifiers if re.fullmatch(r"(?:PMC)?[0-9]+", i or "")]
     if len(identifiers) < 2:

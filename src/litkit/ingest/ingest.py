@@ -40,13 +40,16 @@ Notes:
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import gzip
 import hashlib
 import io
 import logging
 import re
 import tarfile
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from pathlib import Path, PureWindowsPath
@@ -65,7 +68,7 @@ SMALL_FORMULA_MAX_CHARS = 300
 
 # Ingest XML and JATS/NXML files
 _XML_EXTS = (".nxml", ".xml")
-_TAR_EXTS = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
+_TAR_EXTS = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".xml.gz")
 
 _PAGE_LABEL_RE = re.compile(r"[1-9][0-9]{0,8}")
 _YEAR_RE = re.compile(r"\b(1\d{3}|2\d{3})\b")
@@ -114,6 +117,7 @@ class ArticleMeta(TypedDict):
     title: str
     abstract: str
     paragraphs: list[str]
+    text_source: NotRequired[str]
     source_path: NotRequired[str]
     license: NotRequired[str]
     license_url: NotRequired[str]
@@ -1139,6 +1143,7 @@ def parse_jats(
         "title": title or "",
         "abstract": abstract or "",
         "paragraphs": paras,
+        "text_source": "jats-full-text" if paras else "jats",
     }
     from litkit.portable.record import jats_license
 
@@ -1187,12 +1192,24 @@ def parse_pubmed(tree: etree._ElementTree) -> ArticleMeta:
     records = tree.xpath('(//*[local-name()="PubmedArticle"])[1]')
     article = records[0] if records else tree.getroot()
     xp = article.xpath
+    if _localname(article.tag) == "PubmedBookArticle" or (_localname(article.tag)=="PubmedArticleSet" and not records):
+        books = article.xpath("descendant-or-self::*[local-name()='PubmedBookArticle']")
+        if books:
+            xp = books[0].xpath
+            title = xp("string(.//*[local-name()='BookDocument']/*[local-name()='Book']/*[local-name()='BookTitle'])")
+            title = xp("string(.//*[local-name()='BookDocument']/*[local-name()='ArticleTitle'])") or title
+            abstract = " ".join(_txt(n) for n in xp(".//*[local-name()='BookDocument']/*[local-name()='Abstract']/*[local-name()='AbstractText']"))
+            return {"pmid": xp("string(.//*[local-name()='BookDocument']/*[local-name()='PMID'])").strip(),
+                    "pmcid": "", "title": title.strip(), "abstract": abstract.strip(), "paragraphs": [],
+                    "text_source": "pubmed"}
     pmid = xp('string(.//*[local-name()="MedlineCitation"]/*[local-name()="PMID"][1])').strip()
     title = xp('string(.//*[local-name()="Article"]/*[local-name()="ArticleTitle"][1])').strip()
     abs_nodes = xp(
         './/*[local-name()="Article"]/*[local-name()="Abstract"]/*[local-name()="AbstractText"]'
     )
-    abstract = " ".join([_txt(n) for n in abs_nodes]).strip()
+    if not abs_nodes:
+        abs_nodes = xp('.//*[local-name()="MedlineCitation"]/*[local-name()="OtherAbstract"]/*[local-name()="AbstractText"]')
+    abstract = " ".join(_txt(n) for n in abs_nodes).strip()
     # The article's own IDs only: PubmedData/ReferenceList/Reference/ArticleIdList
     # holds the DOIs of cited papers.
     doi = (
@@ -1243,7 +1260,8 @@ def parse_pubmed(tree: etree._ElementTree) -> ArticleMeta:
 
     meta: ArticleMeta = {
         "pmid": pmid,
-        "pmcid": "",
+        "pmcid": xp('string(.//*[local-name()="PubmedData"]/*[local-name()="ArticleIdList"]/*[local-name()="ArticleId"][@IdType="pmc"][1])').strip(),
+        "text_source": "pubmed",
         "title": title or "",
         "abstract": abstract or "",
         "paragraphs": [],
@@ -1518,6 +1536,10 @@ def iter_tar_xml_member_names(
     exts: Iterable[str] = _XML_EXTS,
 ) -> Iterator[str]:
     """Iterate member names inside a tar that look like XML, streaming safely."""
+    if str(tar_path).lower().endswith(".xml.gz"):
+        for record, _ in iter_tar_xml_streams(tar_path, exts):
+            yield record.name
+        return
     with _open_tar_safely(tar_path) as tf:
         if tf is not None:
             for member in _iter_xml_members(tf, exts):
@@ -1532,10 +1554,22 @@ def count_tar_xml_members(tar_path: str | Path, exts: Iterable[str] = _XML_EXTS)
 def iter_tar_xml_streams(
     tar_path: str | Path,
     exts: Iterable[str] = _XML_EXTS,
+    *,
+    legacy_member: Callable[[str, IO[bytes]], bool] | None = None,
 ) -> Iterator[tuple[tarfile.TarInfo, IO[bytes]]]:
+    from litkit.ingest.pubmed_bulk import member_records
+    if str(tar_path).lower().endswith(".xml.gz"):
+        path = Path(tar_path)
+        stat = path.stat()
+        source = SimpleNamespace(name=path.name[:-3],size=stat.st_size,mtime=stat.st_mtime)
+        with gzip.open(path,"rb") as stream:
+            yield from member_records(source,stream,distribution=True)
+        return
     with _open_tar_safely(tar_path) as tf:
         if tf is None:
             return
+        def open_legacy(info, source):
+            return tf.extractfile(info) if legacy_member and legacy_member(info.name, source) else None
         for member in _iter_xml_members(tf, exts):
             try:
                 stream = tf.extractfile(member)
@@ -1544,7 +1578,7 @@ def iter_tar_xml_streams(
                 continue
             if stream is not None:
                 with stream:
-                    yield member, stream
+                    yield from member_records(member, stream, open_legacy=open_legacy if legacy_member else None)
 
 
 # -------------------------------
@@ -1609,13 +1643,14 @@ def _parse_xml_bytes(
 
 class TarMemberMeta:
     """Minimal file metadata from a tar member, used for checkpointing."""
-    __slots__ = ("name", "size", "mtime", "content_sha256")
+    __slots__ = ("name", "size", "mtime", "content_sha256", "bulk_record")
 
-    def __init__(self, name: str, size: int, mtime: float, content_sha256: bytes | None = None):
+    def __init__(self, name: str, size: int, mtime: float, content_sha256: bytes | None = None, bulk_record: bool = False):
         self.name = name
         self.size = size
         self.mtime = mtime
         self.content_sha256 = content_sha256
+        self.bulk_record = bulk_record
 
 
 def parallel_iter_tar_articles(
@@ -1689,7 +1724,7 @@ def parallel_iter_tar_articles(
                     )
                 else:
                     future = pool.submit(_parse_xml_bytes, data, member.name)
-                pending[future] = TarMemberMeta(member.name, member.size, member.mtime, hashlib.sha256(data).digest())
+                pending[future] = TarMemberMeta(member.name, member.size, member.mtime, hashlib.sha256(data).digest(), getattr(member, "bulk_record", False))
 
             if not pending:
                 return

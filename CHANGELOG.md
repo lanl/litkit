@@ -7,6 +7,7 @@ internal versions are summarized under 0.3.33.
 ## [Unreleased]
 
 ### Added
+- Index individual PMID records in PubMed baseline XML gzip files and multi-record tar members. Abstract-only papers remain searchable alongside PMC OA full text. (#73)
 - Restore released FAISS files on CPU with verified passage IDs, or fetch matching PMC full text and PubMed abstracts on demand. (#65)
 - `litkit export-vectors` writes FAISS indexes, text hashes, source checksums, model revisions and per-paper attribution. Use `--license` to select licenses. (#65)
 - Paper and passage results report publication type and retraction status. Search with repeatable `--type` and `--exclude-type` filters. (#58)

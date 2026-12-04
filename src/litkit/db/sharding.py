@@ -18,6 +18,7 @@ from litkit.db.publication import unpublished_shards
 from litkit.db.queries import available_citation_ids, consolidate_owners, linked_owners, record_citation_link
 from litkit.db.normalization import normalize_doi
 from litkit.db.schema import (
+    table_columns,
     DEFAULT_STAGE1_MODE,
     ensure_in_index_columns,
     ensure_paper_embedding_column,
@@ -228,7 +229,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
     revisions = conn.execute(f"""
         SELECT m.history_only, m.new_alias, p.doc_id, m.main_pid, p.id, dest.doc_id, p.pmid, p.pmcid, p.title, p.abstract,
                {p_cols['source_path']}, {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']}, {p_cols['references_json']},
-               {p_cols['license']}, {p_cols['license_url']}, {p_cols['build_member']},
+               {p_cols['license']}, {p_cols['license_url']}, {p_cols['build_member']}, {p_cols['text_source']},
                {p_cols['publication_source']}, {p_cols['article_type']}, {p_cols['publication_types']}, {p_cols['retracted']},
                COALESCE(p.embedding_text, (SELECT c.text FROM {shard}.chunks c
                           WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id DESC LIMIT 1))
@@ -254,7 +255,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
         authors,
         journal,
         references_json,
-        license_name, license_url, build_member,
+        license_name, license_url, build_member, text_source,
         publication_source, article_type, publication_types, retracted,
         embedding_text,
     ) in revisions:
@@ -273,10 +274,12 @@ def _merge_revised_papers(conn, shard, mapping, since):
         if history_only:
             # Import any citation fields the bridge lacked but preserve its text,
             # passages, and bibliography. The files mapping below retains the archive.
-            conn.execute("""UPDATE papers SET doi=COALESCE(NULLIF(doi,''),?),
+            pmid, pmcid = available_citation_ids(doc_id, pmid, pmcid, conn)
+            conn.execute("""UPDATE papers SET pmid=coalesce(nullif(pmid,''),?),
+                pmcid=coalesce(nullif(pmcid,''),?), doi=COALESCE(NULLIF(doi,''),?),
                 year=COALESCE(year,?), authors=COALESCE(NULLIF(authors,''),?),
                 journal=COALESCE(NULLIF(journal,''),?) WHERE id=?""",
-                (doi, year, authors, journal, main_id))
+                (pmid, pmcid, doi, year, authors, journal, main_id))
             continue
         pmid, pmcid = available_citation_ids(doc_id, pmid, pmcid, conn)
         # Status belongs to the revision supplying the text. A legacy
@@ -286,7 +289,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
                 (SELECT text FROM chunks WHERE paper_id=:id AND ord=-1 ORDER BY id DESC LIMIT 1)
             ) IS :input THEN in_index ELSE 0 END,
                 title=:title, abstract=:abstract, source_path=:source, embedding_text=:input, references_json=:refs,
-                license=:license, license_url=:url, build_member=:member,
+                license=:license, license_url=:url, build_member=:member, text_source=:text_source,
                 publication_source=:publication_source, article_type=:article_type,
                 publication_types=:types, retracted=:retracted,
                 doi=COALESCE(NULLIF(:doi,''), doi),
@@ -295,7 +298,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
                 journal=COALESCE(NULLIF(:journal,''), journal),
                 pmid=COALESCE(NULLIF(pmid,''), :pmid), pmcid=COALESCE(NULLIF(pmcid,''), :pmcid) WHERE id=:id
         """, {"title": title, "abstract": abstract, "source": source_path, "input": embedding_text, "refs": references_json,
-              "license": license_name, "url": license_url, "member": build_member,
+              "license": license_name, "url": license_url, "member": build_member, "text_source": text_source,
               "publication_source": publication_source, "article_type": article_type, "types": publication_types, "retracted": retracted,
               "doi": doi, "year": year, "authors": authors, "journal": journal,
               "id": main_id, "pmid": pmid, "pmcid": pmcid})
@@ -410,11 +413,11 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 # Insert papers that don't already exist (by doc_id)
                 main_cur.execute(f"""
                     INSERT OR IGNORE INTO papers(
-                        doc_id, pmid, pmcid, doi, year, authors, journal, title, abstract, source_path, embedding_text, references_json, license, license_url, build_member, publication_source, article_type, publication_types, retracted, in_index
+                        doc_id, pmid, pmcid, doi, year, authors, journal, title, abstract, source_path, embedding_text, references_json, license, license_url, build_member, text_source, publication_source, article_type, publication_types, retracted, in_index
                     )
                     SELECT p.doc_id, p.pmid, p.pmcid, {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']},
                            p.title, p.abstract, {source_path}, {embedding_text}, {p_cols['references_json']},
-                           {p_cols['license']}, {p_cols['license_url']}, {p_cols['build_member']},
+                           {p_cols['license']}, {p_cols['license_url']}, {p_cols['build_member']}, {p_cols['text_source']},
                            {p_cols['publication_source']}, {p_cols['article_type']}, {p_cols['publication_types']}, {p_cols['retracted']}, 0
                     FROM {shard_alias}.papers p
                     WHERE p.doc_id IS NOT NULL
@@ -487,6 +490,19 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                                           WHERE NULLIF(pmid,'') IS NULL OR NULLIF(pmcid,'') IS NULL)
                         {unlinked}""")
 
+                # Keep richer OA content whichever producer is consumed first.
+                if p_cols["text_source"] != "NULL":
+                    main_cur.execute(f"""UPDATE {temp_map_table} AS m SET history_only=1
+                        FROM {shard_alias}.papers s JOIN papers d
+                        WHERE m.shard_pid=s.id AND m.main_pid=d.id AND s.text_source='pubmed'
+                        AND (d.text_source='jats-full-text' OR (d.text_source IS NULL AND EXISTS
+                            (SELECT 1 FROM chunks c WHERE c.paper_id=d.id AND c.ord>=0
+                             AND coalesce(c.section,'')!='Abstract')))""")
+                    main_cur.execute(f"""UPDATE {temp_map_table} AS m SET history_only=0
+                        FROM {shard_alias}.papers s JOIN papers d
+                        WHERE m.shard_pid=s.id AND m.main_pid=d.id
+                        AND s.text_source='jats-full-text' AND d.text_source='pubmed'""")
+
                 # Insert chunks with remapped paper_id
                 main_cur.execute("CREATE TABLE IF NOT EXISTS merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
                 main_cur.execute(f"""
@@ -524,9 +540,10 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 
                 # 3) BULK MERGE FILES
                 # Insert/replace files with remapped paper_id
+                hash_column = "sf.content_sha256" if "content_sha256" in table_columns(main_conn,"files",shard_alias) else "NULL"
                 main_cur.execute(f"""
-                    INSERT OR REPLACE INTO files(path, size, mtime, paper_id)
-                    SELECT sf.path, sf.size, sf.mtime, pm.main_pid
+                    INSERT OR REPLACE INTO files(path, size, mtime, paper_id, content_sha256)
+                    SELECT sf.path, sf.size, sf.mtime, pm.main_pid, {hash_column}
                     FROM {shard_alias}.files sf
                     JOIN {temp_map_table} pm ON pm.shard_pid = sf.paper_id
                 """)

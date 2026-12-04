@@ -39,6 +39,7 @@ PAPER_FIELDS = (
     "source_path",
     "license",
     "license_url",
+    "text_source",
     "article_type",
     "publication_types",
     "retracted",
@@ -89,7 +90,7 @@ def archive_candidates(uri, recorded):
         if pair[0] in recorded
         or pair[0]
         .lower()
-        .endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz"))
+        .endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".xml.gz"))
     ]
 
 
@@ -134,7 +135,9 @@ class LegacyArchives:
 
     def inspect(self, path, member):
         """Index names once on disk, including for multi-archive legacy workspaces."""
-        if path not in self.members:
+        logical = path.name.lower().endswith(".xml.gz") or bool(re.search(r"#pmid=[0-9]+$", member))
+        key = path, logical
+        if key not in self.members:
             if not self.members:
                 self.catalog.execute(
                     "CREATE TEMP TABLE archive_members (archive INTEGER, member TEXT, "
@@ -143,17 +146,26 @@ class LegacyArchives:
             number = len(self.members)
             identity = archive_identity(path)
             try:
-                with tarfile.open(path, "r|*") as handle:
+                if logical:
+                    from litkit.build.ingest_loop import iter_tar_articles
+                    from litkit.ingest.pubmed_bulk import record_name
+
                     self.catalog.executemany(
                         "INSERT OR IGNORE INTO archive_members VALUES (?,?)",
-                        ((number, info.name) for info in handle if info.isfile()),
+                        ((number, record_name(info, meta)) for info, meta in iter_tar_articles(path)),
                     )
+                else:
+                    with tarfile.open(path, "r|*") as handle:
+                        self.catalog.executemany(
+                            "INSERT OR IGNORE INTO archive_members VALUES (?,?)",
+                            ((number, info.name) for info in handle if info.isfile()),
+                        )
             except tarfile.TarError as error:
                 raise ValueError(
                     f"Cannot inspect candidate source archive {path}: {error}"
                 ) from error
-            self.members[path] = number, identity
-        number, identity = self.members[path]
+            self.members[key] = number, identity
+        number, identity = self.members[key]
         found = self.catalog.execute(
             "SELECT 1 FROM archive_members WHERE archive=? AND member=?", (number, member)
         ).fetchone()

@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS papers (
   -- Paper vector input when multiple versions share an ID
   embedding_text TEXT,
   references_json TEXT,
-  license TEXT, license_url TEXT, build_member TEXT,
+  license TEXT, license_url TEXT, build_member TEXT, text_source TEXT,
   publication_source BLOB,
   article_type TEXT,
   publication_types TEXT,
@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS files (
   path TEXT PRIMARY KEY,
   size INTEGER,
   mtime REAL,
+  content_sha256 BLOB,
   paper_id INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS papers_pmcid_uq ON papers(pmcid) WHERE pmcid <> '';
@@ -95,7 +96,7 @@ def optional_paper_columns(
     return {
         name: (f"{prefix}{name}" if name in cols else "NULL")
         for name in ("doc_id", "source_path", "doi", "year", "authors", "journal", "references_json",
-                     "license", "license_url", "build_member", "publication_source", "article_type", "publication_types", "retracted")
+                     "license", "license_url", "build_member", "text_source", "publication_source", "article_type", "publication_types", "retracted")
     }
 
 
@@ -254,7 +255,8 @@ def ensure_paper_embedding_column(conn: sqlite3.Connection) -> None:
 
 _ADDED_COLUMNS = (
     ("papers", "license", "TEXT"), ("papers", "license_url", "TEXT"),
-    ("papers", "build_member", "TEXT"),
+    ("papers", "build_member", "TEXT"), ("papers", "text_source", "TEXT"),
+    ("files", "content_sha256", "BLOB"),
     ("papers", "publication_source", "BLOB"),
     ("papers", "article_type", "TEXT"),
     ("papers", "publication_types", "TEXT"),
@@ -277,7 +279,7 @@ _ADDED_COLUMNS = (
 def _missing_columns(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
     cols = {
         table: {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-        for table in ("papers", "chunks")
+        for table in ("papers", "chunks", "files")
     }
     missing = [c for c in _ADDED_COLUMNS if c[1] not in cols[c[0]]]
     if "doc_id" not in cols["papers"]:

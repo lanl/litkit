@@ -188,6 +188,10 @@ def train_ivfpq_index(
         _env_cap = int(os.environ.get("LITKIT_TRAIN_PER_PAPER", "0"))
         if _env_cap > 0:
             train_per_paper = _env_cap
+        elif any(path.name.lower().endswith(".xml.gz") for path in tar_paths_list):
+            # The annual PubMed baseline has millions of citations. Use the large-corpus
+            # sampling budget without decompressing every file for a training estimate.
+            train_per_paper = 8
         else:
             est_papers = 0
             for _p in tar_paths_list:
@@ -198,8 +202,6 @@ def train_ivfpq_index(
             est_papers = max(1, est_papers)
             train_per_paper = max(8, min(64, math.ceil(train_samples / est_papers)))
         
-        target_papers = max(1, train_samples // max(1, train_per_paper))
-        papers_used = 0
         train_total = sum(int(x.shape[0]) for x in X_train_list)
         
         for tpath in tar_paths_list:
@@ -218,13 +220,14 @@ def train_ivfpq_index(
                         text for text, _ in pack_body(meta, chunk_target_chars, chunk_min_chars, chunk_overlap)
                     ]
 
-                    if chunks and papers_used < target_papers:
+                    if chunks:
                         sel = (
                             chunks
                             if len(chunks) <= train_per_paper
                             else rng.sample(chunks, train_per_paper)
                         )
-                        for ch in sel:
+                        remaining = train_samples - train_total - len(texts_buf)
+                        for ch in sel[:remaining]:
                             texts_buf.append(ch)
                             if len(texts_buf) >= batch_train_flush:
                                 Xb = _flush_train(texts_buf)
@@ -233,9 +236,8 @@ def train_ivfpq_index(
                                 texts_buf.clear()
                                 if train_total >= train_samples:
                                     break
-                        papers_used += 1
                     
-                    if papers_used >= target_papers or train_total >= train_samples:
+                    if train_total + len(texts_buf) >= train_samples:
                         break
                 finally:
                     try:
@@ -243,7 +245,7 @@ def train_ivfpq_index(
                     except Exception:
                         pass
             
-            if papers_used >= target_papers or train_total >= train_samples:
+            if train_total + len(texts_buf) >= train_samples:
                 break
     
     # Flush remaining buffer
