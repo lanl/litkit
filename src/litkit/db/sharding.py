@@ -391,9 +391,9 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 bridges = main_cur.execute(f"""
                     SELECT s.pmid,s.pmcid,{p_cols['doi'].replace('p.', 's.')}
                     FROM {shard_alias}.papers s
-                    JOIN papers a ON a.pmid=s.pmid AND a.pmid<>''
-                    JOIN papers b ON b.pmcid=s.pmcid AND b.pmcid<>''
-                    WHERE a.id<>b.id
+                    LEFT JOIN papers a ON a.pmid=s.pmid AND a.pmid<>''
+                    LEFT JOIN papers b ON b.pmcid=s.pmcid AND b.pmcid<>''
+                    WHERE s.pmid<>'' AND s.pmcid<>'' AND a.id IS NOT b.id
                 """).fetchall()
                 for pmid, pmcid, doi in bridges:
                     owners = linked_owners(main_cur, pmid, pmcid, doi)

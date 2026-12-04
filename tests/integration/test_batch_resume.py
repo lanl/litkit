@@ -1481,8 +1481,8 @@ def test_linked_identifiers_replace_buffered_rows_and_retry_after_failure(tmp_pa
             raise InjectedFailure
         fault.setattr("litkit.build.ingest_loop._stage_index", interrupt)
         with pytest.raises(InjectedFailure):
-            build.run()
-    papers, chunks, *_ = build.run()
+            build.run(paper_batch=10)
+    papers, chunks, *_ = build.run(paper_batch=10)
     with closing(init_db(build.db)) as db:
         assert db.execute("SELECT pmid,pmcid FROM papers").fetchall() == [("17", "PMC23")]
         assert db.execute("SELECT COUNT(*),COUNT(DISTINCT paper_id) FROM files").fetchone() == (3, 1)
@@ -1509,3 +1509,60 @@ def test_conflicting_dois_do_not_consolidate_existing_papers(tmp_path):
         assert db.execute("SELECT pmid,pmcid,doi FROM papers ORDER BY id").fetchall() == [
             ("17", "", "10.1/one"), ("", "PMC23", "10.1/two")]
         assert db.execute("SELECT COUNT(*) FROM files").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("merged_field", ["pmid", "pmcid"])
+def test_bridge_across_unmerged_and_published_owners_validates_queued_vectors(tmp_path, merged_field):
+    published = Build(tmp_path, tmp_path / "published.tar", shard_id=0)
+    pending = Build(tmp_path, tmp_path / "pending.tar", shard_id=1)
+    identifiers = {"pmid": "123", "pmcid": "PMC42"}
+    pending_field = "pmid" if merged_field == "pmcid" else "pmcid"
+    write_tar(published.tar, {"a.xml": jats(title="Published", **{merged_field: identifiers[merged_field]})})
+    write_tar(pending.tar, {"b.xml": jats(title="Pending", **{pending_field: identifiers[pending_field]})})
+    bridge = tmp_path / "bridge.tar"
+    article = jats(title="Latest", **identifiers).replace(
+        "<article-meta>", '<article-meta><article-id pub-id-type="doi">10.1/study</article-id>'
+    )
+    write_tar(bridge, {"linked.xml": article})
+    with closing(init_db(tmp_path / "litkit.sqlite3")) as db:
+        published.run()
+        # Leave both producers' old segments queued through consolidation.
+        merge_shard_databases(db, delete_after_merge=False, segment_dir=published.segments)
+        # Earlier releases preserved resolver URLs instead of bare DOI identifiers.
+        db.execute("UPDATE papers SET doi='https://doi.org/10.1/STUDY'")
+        db.commit()
+        pending.run()
+        pending.run(tar_paths=[bridge])
+        for _ in range(2):
+            merge_shard_databases(db, delete_after_merge=False, segment_dir=published.segments)
+            published.ingest_merged(db)
+            assert db.execute("SELECT title,pmid,pmcid FROM papers").fetchall() == [
+                ("Latest", "123", "PMC42")
+            ]
+            assert db.execute("SELECT COUNT(*),COUNT(DISTINCT paper_id) FROM files").fetchone() == (3, 1)
+            for table, path in (("papers", published.paper_path), ("chunks", published.chunk_path)):
+                [(row_id,)] = db.execute(f"SELECT id FROM {table}").fetchall()
+                index = faiss_load(path)
+                assert faiss.vector_to_array(index.id_map).tolist() == [row_id]
+                np.testing.assert_allclose(index.reconstruct(row_id), FakeEmbedder().encode(["Latest"])[0], atol=3e-4)
+        assert not list(published.segments.glob("*.unresolved.*"))
+
+
+@pytest.mark.parametrize("identifier_conflict", [True, False], ids=["pmcid", "doi"])
+def test_conflicting_independent_shards_preserve_source_for_adjudication(tmp_path, identifier_conflict):
+    first = Build(tmp_path, tmp_path / "a.tar", shard_id=0)
+    other = Build(tmp_path, tmp_path / "b.tar", shard_id=1)
+    for n, build in enumerate((first, other)):
+        pmcid = ("PMC42" if n == 0 else "PMC71") if identifier_conflict else ("" if n == 0 else "PMC71")
+        article = jats(title=f"Study {n}", pmid="123", pmcid=pmcid).replace(
+            "<article-meta>", f'<article-meta><article-id pub-id-type="doi">10.1/study{n}</article-id>'
+        )
+        write_tar(build.tar, {"study.xml": article})
+        build.run()
+    with closing(init_db(tmp_path / "litkit.sqlite3")) as db:
+        for _ in range(2):
+            with pytest.raises(ValueError, match="Conflicting citation metadata for PMID 123, PMCID PMC71"):
+                merge_shard_databases(db, segment_dir=first.segments)
+            assert db.execute("SELECT title,doi FROM papers").fetchall() == [("Study 0", "10.1/study0")]
+            assert db.execute("SELECT COUNT(*) FROM files").fetchone() == (1,)
+            assert other.db.is_file()

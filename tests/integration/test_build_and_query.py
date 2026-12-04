@@ -452,8 +452,8 @@ def test_update_refreshes_metadata_of_a_revised_member(isolated_env, tmp_path):
     assert body == [("Second version.",)]
 
 
-def test_update_of_revised_member_keeps_a_pmid_owned_by_another_paper(isolated_env, tmp_path):
-    """A revision that gains another row's PMID is ingested, and the PMID stays with its owner."""
+def test_update_of_revised_member_consolidates_a_previously_separate_pmid(isolated_env, tmp_path):
+    """A revision links the formerly PMID-only PubMed and PMCID-only records."""
     ws = isolated_env
     tars = tmp_path / "tars"
     tars.mkdir()
@@ -475,7 +475,7 @@ def test_update_of_revised_member_keeps_a_pmid_owned_by_another_paper(isolated_e
             "SELECT c.text FROM chunks c JOIN papers p ON p.id = c.paper_id "
             "WHERE p.pmcid = 'PMC777777' AND c.ord >= 0"
         ).fetchall()
-    assert papers == [("PMC article", "", "PMC777777"), ("PubMed record", "900005", "")]
+    assert papers == [("PMC article", "900005", "PMC777777")]
     assert body == [("REVISED body text.",)]
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sqlite3
 from typing import TYPE_CHECKING
+from litkit.db.normalization import normalize_doi
 from litkit.progress import eprint
 
 if TYPE_CHECKING:
@@ -73,27 +74,49 @@ def register_file(
     )
 
 
-def linked_owners(reader, pmid, pmcid, doi=None):
-    """Verify a supplied identifier pair before changing either established owner."""
-    if reader is None or not pmid or not pmcid:
+def linked_owners(reader, pmid, pmcid, doi=None, *, merged=None):
+    """Verify both ends of a supplied link, including owners in the consumer DB.
+
+    Return the PMCID and PMID owners to consolidate in the writable database.
+    A producer preserves the verified pair for the consumer even when one owner
+    is still in an unmerged shard.
+    """
+    if not pmid or not pmcid:
         return None
-    rows = reader.execute(
-        "SELECT id,doc_id,pmid,pmcid FROM papers WHERE (pmid=? AND pmid<>'') "
-        "OR (pmcid=? AND pmcid<>'')", (pmid, pmcid)
-    ).fetchall()
-    conflict = any((r[2] and r[2] != pmid) or (r[3] and r[3] != pmcid) for r in rows)
-    if len(rows) == 2 and "doi" in {r[1] for r in reader.execute("PRAGMA table_info(papers)")}:
-        dois = {str(value).strip().casefold() for (value,) in reader.execute(
-            "SELECT doi FROM papers WHERE id IN (?,?)", (rows[0][0], rows[1][0])
-        ) if value}
-        if doi:
-            dois.add(doi.strip().casefold())
-        conflict |= len(dois) > 1
-    if conflict:
+    local = []
+    records = []
+    matches = []
+    for source in (reader, merged):
+        if source is None:
+            continue
+        rows = source.execute(
+            "SELECT id,doc_id,pmid,pmcid FROM papers WHERE (pmid=? AND pmid<>'') "
+            "OR (pmcid=? AND pmcid<>'')", (pmid, pmcid),
+        ).fetchall()
+        if source is reader:
+            local = rows
+        records.extend(rows)
+        if rows:
+            matches.append((source, rows))
+
+    dois = {normalize_doi(doi)} if doi else set()
+    inconsistent_ids = any((r[2] and r[2] != pmid) or (r[3] and r[3] != pmcid) for r in records)
+    # A revision can correct a DOI already associated with this exact pair.
+    # Do not use inconsistent DOIs as evidence for a newly supplied link.
+    new_link = any(not r[2] or not r[3] for r in records)
+    if new_link:
+        for source, rows in matches:
+            if "doi" in {r[1] for r in source.execute("PRAGMA table_info(papers)")}:
+                ids = [row[0] for row in rows]
+                placeholders = ",".join("?" for _ in ids)
+                dois.update(normalize_doi(value) for value, in source.execute(
+                    f"SELECT doi FROM papers WHERE id IN ({placeholders})", ids,
+                ) if value)
+    if inconsistent_ids or (new_link and len(dois) > 1):
         raise ValueError(f"Conflicting citation metadata for PMID {pmid}, PMCID {pmcid}. "
-                         f"Review the existing paper records {rows!r}.")
-    if len(rows) == 2:
-        return tuple(sorted(rows, key=lambda r: r[3] != pmcid))
+                         f"Review the existing paper records {records!r} and DOIs {sorted(dois)!r}.")
+    if len(local) == 2:
+        return tuple(sorted(local, key=lambda r: r[3] != pmcid))
     return None
 
 

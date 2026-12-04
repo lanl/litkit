@@ -575,8 +575,8 @@ def process_tar_files(
 
                     # Content-addressed doc_id: use DB's canonical doc_id when reusing
                     # an existing paper row.
-                    local_link = linked_owners(cur, pmid, pmcid, meta.get("doi"))
-                    main_link = linked_owners(merged, pmid, pmcid, meta.get("doi"))
+                    supplied_link = bool(pmid and pmcid)
+                    local_link = linked_owners(cur, pmid, pmcid, meta.get("doi"), merged=merged)
                     retired = None
                     if local_link:
                         retired = consolidate_owners(cur, local_link,
@@ -614,7 +614,7 @@ def process_tar_files(
                     else:
                         canon_doc_id = canonical[0] if canonical and canonical[0] else f
                     shard_revision = embed_producer and (existing_row is not None or canonical is not None)
-                    if shard_revision and not (local_link or main_link):
+                    if shard_revision and not supplied_link:
                         pmid, pmcid = available_citation_ids(canon_doc_id, pmid, pmcid, cur, merged)
                     if not existing_row:
                         cur.execute(
@@ -674,7 +674,7 @@ def process_tar_files(
                         paper_texts_buf.append(ta_ab)
                         paper_doc_ids_buf.append(canon_doc_id)
                     if existing_row or shard_revision:
-                        if not shard_revision and not local_link:
+                        if not shard_revision and not supplied_link:
                             pmid, pmcid = available_citation_ids(canon_doc_id, pmid, pmcid, cur, merged)
                         cur.execute(
                             "UPDATE papers SET title=?, abstract=?, source_path=?, embedding_text=?, "
