@@ -178,9 +178,10 @@ def test_find_rare_terms_keeps_uppercase_acronyms():
     assert find_rare_terms("ALL vs AML outcomes", cfg) == ["all", "aml"]
     # Plural acronyms in the question are searched by their stem.
     assert find_rare_terms("Do TLRs sense RNA viruses?", cfg) == ["tlr", "rna"]
-    # Known limitation: a 3-4 letter word written in caps for emphasis in a mixed-case
-    # question cannot be told apart from an acronym, so it is searched (word-bounded).
-    assert find_rare_terms("What is the ROLE of HIV?", cfg) == ["role", "hiv"]
+    assert find_rare_terms("What is the ROLE of HIV?", cfg) == ["hiv"]
+    assert find_rare_terms("Is the DOSE of TNF critical?", cfg) == ["tnf"]
+    assert find_rare_terms("Can a diet LOW in salt help?", cfg) == []
+    assert query_terms("Does HIGH RISK ALL need ACE?") == ["all", "ace"]
     # Em dashes and superscripts do not create bogus rare terms that kill fallback.
     assert find_rare_terms(
         "What causes fibrosis\u2014specifically methyltransferase dysregulation?", cfg

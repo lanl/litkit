@@ -279,7 +279,9 @@ def _ingest_segments(conn, index, kind, candidates, paper_map, chunk_map, index_
                 # An ID still present has a vector for its current text already.
                 fresh = np.fromiter((i not in hnsw_ids for i in ids.tolist()), dtype=bool, count=len(ids))
                 new_ids, new_vectors = ids[fresh], vectors[fresh]
-            added, ids_added = add_with_ids_dedup(index, new_ids, new_vectors) if new_ids.size else (0, new_ids)
+            added, ids_added = add_with_ids_dedup(
+                index, new_ids, new_vectors, skip_dedup=hnsw_ids is not None
+            ) if new_ids.size else (0, new_ids)
             if hnsw_ids is not None:
                 hnsw_ids.update(ids_added)
             pending.append((claimed, disposition, ids))
