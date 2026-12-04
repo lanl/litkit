@@ -188,6 +188,10 @@ def train_ivfpq_index(
         _env_cap = int(os.environ.get("LITKIT_TRAIN_PER_PAPER", "0"))
         if _env_cap > 0:
             train_per_paper = _env_cap
+        elif any(path.name.lower().endswith(".xml.gz") for path in tar_paths_list):
+            # The annual PubMed baseline has millions of citations. Use the large-corpus
+            # sampling budget without decompressing every file for a training estimate.
+            train_per_paper = 8
         else:
             est_papers = 0
             for _p in tar_paths_list:

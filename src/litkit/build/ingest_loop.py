@@ -146,6 +146,7 @@ def iter_tar_articles(
                         size=int(getattr(tarinfo, "size", 0)),
                         mtime=float(getattr(tarinfo, "mtime", 0.0) or 0.0),
                         content_sha256=reader.digest(),
+                        bulk_record=getattr(tarinfo,"bulk_record",False),
                     )
                     yield member_meta, article_meta
             finally:
@@ -531,7 +532,7 @@ def process_tar_files(
         # Set LITKIT_TAR_PRESCAN=0 to skip counting members
         total_members = (
             count_tar_xml_members(tpath)
-            if os.environ.get("LITKIT_TAR_PRESCAN", "1") == "1"
+            if not tpath.name.lower().endswith(".xml.gz") and os.environ.get("LITKIT_TAR_PRESCAN", "1") == "1"
             else None
         )
 
@@ -613,7 +614,23 @@ def process_tar_files(
                 max_table_chars=max_table_chars,
             ):
                 f = f"tar://{tpath}!/{m.name}"
+                if getattr(m, "bulk_record", False):
+                    # The quick tar-header count omits siblings in an XML member.
+                    total_members = None
                 manifest_article = manifest_articles.get(m.name.removeprefix("./"))
+                st = SimpleNamespace(
+                    st_size=int(getattr(m, "size", 0)),
+                    content_sha256=m.content_sha256 if getattr(m,"bulk_record",False) else None,
+                    st_mtime=float(getattr(m, "mtime", 0.0) or 0.0),
+                )
+
+                if skipped < start_persisted and st.content_sha256:
+                    # Older checkpoints counted whole XML members. Validate each bulk PMID before
+                    # skipping its position, including when a distribution was revised or reordered.
+                    local = db_already_processed(cur, f, st)
+                    remote = merged_has_file_hash and db_already_processed(merged, f, st, require_indexed=True)
+                    if not (local or remote):
+                        start_persisted = processed_count = persisted_count = skipped
                 if skipped < start_persisted:
                     if manifest_article is not None and meta is not None:
                         refresh_known_member(f, m, meta, manifest_article)
@@ -623,11 +640,6 @@ def process_tar_files(
                     if skipped == start_persisted:
                         _render(force=True)  # render resume point
                     continue
-
-                st = SimpleNamespace(
-                    st_size=int(getattr(m, "size", 0)),
-                    st_mtime=float(getattr(m, "mtime", 0.0) or 0.0),
-                )
 
                 # ═══════════════════════════════════════════════════════════════════
                 # FAST PATH - No savepoint overhead for already-processed or unparsable
@@ -639,7 +651,7 @@ def process_tar_files(
                 # Fast path 1: already processed (vast majority in --update mode)
                 if not rebuilding_tar:
                     known = db_already_processed(cur, f, st)
-                    if not known and merged is not None and db_already_processed(merged, f, st, require_indexed=True):
+                    if not known and merged is not None and (not st.content_sha256 or merged_has_file_hash) and db_already_processed(merged, f, st, require_indexed=True):
                         known = not cur.execute("SELECT 1 FROM files WHERE path=?", (f,)).fetchone()
                     if known:
                         if manifest_article is not None and meta is not None:
@@ -749,8 +761,13 @@ def process_tar_files(
 
                     ta_ab = paper_input(meta)
                     old_ids = []
-                    reuse_embedding = False
-                    if existing_row:
+                    keep_full_text = bool(existing_row and meta.get("text_source") == "pubmed" and
+                        cur.execute("""SELECT 1 FROM papers p WHERE p.id=? AND
+                          (p.text_source='jats-full-text' OR (p.text_source IS NULL AND EXISTS
+                          (SELECT 1 FROM chunks c WHERE c.paper_id=p.id AND c.ord>=0
+                           AND coalesce(c.section,'')!='Abstract')))""",(pid,)).fetchone())
+                    reuse_embedding = keep_full_text
+                    if existing_row and not keep_full_text:
                         if previous_text is None:
                             prior = cur.execute(
                                 "SELECT text FROM chunks WHERE paper_id=? AND ord=-1 ORDER BY id DESC LIMIT 1",
@@ -787,63 +804,72 @@ def process_tar_files(
                             record_citation_link(cur, pid)
 
                     db_register_file(cur, str(f), pid, st)
-                    # Another shard may have installed a different version
-                    # since this retained shard last embedded the paper.
-                    if paper_embedder is not None and (not reuse_embedding or shard_revision):
-                        paper_ids_buf.append(pid)
-                        paper_texts_buf.append(ta_ab)
-                        paper_doc_ids_buf.append(canon_doc_id)
-                    if existing_row or shard_revision:
-                        if not shard_revision and not supplied_link:
-                            pmid, pmcid = available_citation_ids(canon_doc_id, pmid, pmcid, cur, merged)
-                        cur.execute(
-                            "UPDATE papers SET title=?, abstract=?, source_path=?, embedding_text=?, "
-                            "doi=COALESCE(NULLIF(?, ''), doi), "
-                            "year=COALESCE(?, year), "
-                            "authors=COALESCE(NULLIF(?, ''), authors), "
-                            "journal=COALESCE(NULLIF(?, ''), journal), "
-                            "pmid=COALESCE(NULLIF(pmid,''),?), pmcid=COALESCE(NULLIF(pmcid,''),?) WHERE id=?",
-                            (
-                                meta["title"],
-                                meta["abstract"],
-                                meta.get("source_path"),
-                                ta_ab,
-                                meta.get("doi"),
-                                meta.get("year"),
-                                meta.get("authors"),
-                                meta.get("journal"),
-                                pmid,
-                                pmcid,
-                                pid,
-                            ),
-                        )
-                    else:
-                        cur.execute("UPDATE papers SET embedding_text=? WHERE id=?", (ta_ab, pid))
-
                     if provenance:
                         cur.execute("INSERT OR IGNORE INTO build_sources VALUES (?,?,?,?)", provenance)
-                    cur.execute("UPDATE papers SET license=?,license_url=?,build_member=? WHERE id=?",
-                                (meta.get("license"), meta.get("license_url"), f, pid))
-                    bibliography = meta.get("references")
-                    cur.execute("UPDATE papers SET references_json=?, publication_source=?, article_type=?, "
-                                "publication_types=?, retracted=? WHERE id=?", (
-                        json.dumps(bibliography, ensure_ascii=False) if bibliography is not None else None,
-                        publication_source(f, m.content_sha256), *publication_fields(meta, manifest_article), pid,
-                    ))
-                    if has_refresh_table:
-                        cur.execute("DELETE FROM publication_refreshes WHERE path=?", (f,))
-                    for ord_i, text_i, page, section, refs in article_passages(
-                        meta, ta_ab, chunk_target_chars, chunk_min_chars, chunk_overlap
-                    ):
-                        cur.execute(
-                            "INSERT INTO chunks(paper_id, ord, text, page, section, cited_refs) VALUES (?,?,?,?,?,?)",
-                            (pid, ord_i, text_i, page, section, json.dumps(refs) if refs else None),
-                        )
-                        cid = cur.lastrowid
-                        chunk_ids_buf.append(cid)
-                        chunk_texts_buf.append(text_i)
-                        chunk_paper_doc_ids_buf.append(canon_doc_id)
-                        chunk_ords_buf.append(ord_i)
+                    if keep_full_text:
+                        # PubMed-only records supplement the existing full text. Keep its
+                        # passages, source-bound license/status, and existing FAISS labels.
+                        cur.execute("""UPDATE papers SET pmid=coalesce(nullif(pmid,''),?),
+                            pmcid=coalesce(nullif(pmcid,''),?), doi=coalesce(nullif(doi,''),?),
+                            authors=coalesce(nullif(authors,''),?), journal=coalesce(nullif(journal,''),?),
+                            year=coalesce(year,?) WHERE id=?""",
+                            (pmid,pmcid,meta.get("doi"),meta.get("authors"),meta.get("journal"),meta.get("year"),pid))
+                    else:
+                        # Another shard may have installed a different version
+                        # since this retained shard last embedded the paper.
+                        if paper_embedder is not None and (not reuse_embedding or shard_revision):
+                            paper_ids_buf.append(pid)
+                            paper_texts_buf.append(ta_ab)
+                            paper_doc_ids_buf.append(canon_doc_id)
+                        if existing_row or shard_revision:
+                            if not shard_revision and not supplied_link:
+                                pmid, pmcid = available_citation_ids(canon_doc_id, pmid, pmcid, cur, merged)
+                            cur.execute(
+                                "UPDATE papers SET title=?, abstract=?, source_path=?, embedding_text=?, "
+                                "doi=COALESCE(NULLIF(?, ''), doi), "
+                                "year=COALESCE(?, year), "
+                                "authors=COALESCE(NULLIF(?, ''), authors), "
+                                "journal=COALESCE(NULLIF(?, ''), journal), "
+                                "pmid=COALESCE(NULLIF(pmid,''),?), pmcid=COALESCE(NULLIF(pmcid,''),?) WHERE id=?",
+                                (
+                                    meta["title"],
+                                    meta["abstract"],
+                                    meta.get("source_path"),
+                                    ta_ab,
+                                    meta.get("doi"),
+                                    meta.get("year"),
+                                    meta.get("authors"),
+                                    meta.get("journal"),
+                                    pmid,
+                                    pmcid,
+                                    pid,
+                                ),
+                            )
+                        else:
+                            cur.execute("UPDATE papers SET embedding_text=? WHERE id=?", (ta_ab, pid))
+
+                        cur.execute("UPDATE papers SET license=?,license_url=?,build_member=?,text_source=? WHERE id=?",
+                                    (meta.get("license"), meta.get("license_url"), f, meta.get("text_source"), pid))
+                        bibliography = meta.get("references")
+                        cur.execute("UPDATE papers SET references_json=?, publication_source=?, article_type=?, "
+                                    "publication_types=?, retracted=? WHERE id=?", (
+                            json.dumps(bibliography, ensure_ascii=False) if bibliography is not None else None,
+                            publication_source(f, m.content_sha256), *publication_fields(meta, manifest_article), pid,
+                        ))
+                        if has_refresh_table:
+                            cur.execute("DELETE FROM publication_refreshes WHERE path=?", (f,))
+                        for ord_i, text_i, page, section, refs in article_passages(
+                            meta, ta_ab, chunk_target_chars, chunk_min_chars, chunk_overlap
+                        ):
+                            cur.execute(
+                                "INSERT INTO chunks(paper_id, ord, text, page, section, cited_refs) VALUES (?,?,?,?,?,?)",
+                                (pid, ord_i, text_i, page, section, json.dumps(refs) if refs else None),
+                            )
+                            cid = cur.lastrowid
+                            chunk_ids_buf.append(cid)
+                            chunk_texts_buf.append(text_i)
+                            chunk_paper_doc_ids_buf.append(canon_doc_id)
+                            chunk_ords_buf.append(ord_i)
 
                     # ---------- END INGEST BODY ----------
 
@@ -924,6 +950,7 @@ def process_tar_files(
     )
     with owner_lock, ExitStack() as readers:
         merged = None
+        merged_has_file_hash = False
         merged_has_types = False
         merged_sequence = 0
         has_refresh_table = bool(conn.execute(
@@ -954,6 +981,7 @@ def process_tar_files(
                 has_files = main_db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='files'").fetchone()
                 if has_files and main_db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
                     merged = main_db.cursor()
+                    merged_has_file_hash = "content_sha256" in table_columns(main_db, "files")
                     merged_has_types = "publication_source" in table_columns(main_db, "papers")
                     merged_has_links = bool(merged.execute(
                         "SELECT 1 FROM sqlite_master WHERE name='paper_citation_links'"

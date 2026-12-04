@@ -104,7 +104,7 @@ def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=No
                 except (FileNotFoundError, ValueError):
                     identifiers = [metadata.get(k) for k in ("pmcid", "pmid")]
                     # For a release built from a PubMed record, fetch the matching abstract first.
-                    if metadata.get("article_type") is None and metadata.get("publication_types"):
+                    if metadata.get("text_source") == "pubmed" or (metadata.get("article_type") is None and metadata.get("publication_types")):
                         identifiers.reverse()
                     ids_to_fetch = [
                         i for i in identifiers if re.fullmatch(r"(?:PMC)?[0-9]+", i or "")

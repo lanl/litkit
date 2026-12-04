@@ -2373,6 +2373,7 @@ def main():
                 any(p.glob("*.tar"))
                 or any(p.glob("*.tar.*"))  # catches .tar.gz, .tar.bz2, etc.
                 or any(p.glob("*.tgz"))
+                or any(p.glob("*.xml.gz"))
             )
         except Exception:
             return False
@@ -2437,7 +2438,7 @@ def main():
     if needs_corpus and args.tar_manifest is None and args.tar_dir is not None and not _has_tars(args.tar_dir):
         raise SystemExit(
             f"No tar shards found in {args.tar_dir}\n"
-            "Expected one of: *.tar, *.tar.gz, *.tar.*, or *.tgz.\n"
+            "Expected one of: *.tar, *.tar.gz, *.tar.*, *.tgz, or PubMed *.xml.gz.\n"
             "Specify a directory containing shards via --tar-dir or LITKIT_TAR_DIR, "
             "or pass a file with absolute shard paths via --tar-manifest.\n"
             f"Defaults: {ROOT.parent / 'litkit_input' / 'tar_shards'} or {WORKSPACE / 'tar_shards'}."

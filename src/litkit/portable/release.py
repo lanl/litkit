@@ -39,6 +39,7 @@ PAPER_FIELDS = (
     "source_path",
     "license",
     "license_url",
+    "text_source",
     "article_type",
     "publication_types",
     "retracted",
@@ -88,7 +89,7 @@ def archive_member(uri, recorded=(), source_root=None):
             for pair in candidates
             if pair[0]
             .lower()
-            .endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz"))
+            .endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".xml.gz"))
         ]
         if len(matches) > 1:
             located = []

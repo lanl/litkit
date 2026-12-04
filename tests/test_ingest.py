@@ -84,6 +84,7 @@ def test_parse_pubmed_record():
     assert meta == {
         "pmid": "900005",
         "pmcid": "",
+        "text_source": "pubmed",
         "title": "A PubMed record",
         "abstract": "Only an abstract.",
         "paragraphs": [],

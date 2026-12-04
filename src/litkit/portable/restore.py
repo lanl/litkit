@@ -121,7 +121,7 @@ class Rebuild:
             pid, priority = self.resolve(name, member, meta)
         else:
             pid, priority = cached_pid, 4
-        self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", (uri, size, mtime, pid))
+        self.db.execute("INSERT OR REPLACE INTO files(path,size,mtime,paper_id) VALUES(?,?,?,?)", (uri, size, mtime, pid))
         previous = self.db.execute("SELECT priority FROM picked WHERE pid=?", (pid,)).fetchone()
         old = self.mapping.execute(
             "SELECT doc_id,metadata,digest,current_file FROM articles WHERE id=?", (pid,)
@@ -157,7 +157,7 @@ class Rebuild:
             for k in ("pmid", "pmcid", "doi", "authors", "journal", "year")
         }
         metadata.update(
-            {k: meta.get(k) for k in ("title", "abstract", "source_path", "license", "license_url")}
+            {k: meta.get(k) for k in ("title", "abstract", "source_path", "license", "license_url", "text_source")}
         )
         references = meta.get("references")
         metadata.update(
