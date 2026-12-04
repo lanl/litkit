@@ -15,6 +15,7 @@ This module keeps LitKit fully usable on air-gapped machines by:
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -107,6 +108,45 @@ def _detect_arch(local_path: Path) -> str | None:
     return None
 
 
+def safe_weight_options(local_path: Path) -> dict[str, bool]:
+    """Require local safetensors weights when the operator requests that format."""
+    strict = os.environ.get("TRANSFORMERS_USE_SAFE_TENSORS", "").strip().lower()
+    if strict not in {"1", "true", "yes", "on"}:
+        return {}
+    if not (local_path / "model.safetensors").is_file():
+        index = local_path / "model.safetensors.index.json"
+        if not index.is_file():
+            raise FileNotFoundError(
+                f"Safe-only model loading requires safetensors weights in {local_path}."
+            )
+        from safetensors import SafetensorError, safe_open
+
+        record = json.loads(index.read_bytes())
+        if not isinstance(record, dict) or not isinstance(record.get("metadata"), dict):
+            raise ValueError(f"Invalid safetensors shard index at {index}.")
+        weights = record.get("weight_map")
+        if not isinstance(weights, dict) or not weights:
+            raise ValueError(f"Invalid safetensors shard index at {index}.")
+        shards: dict[str, set[str]] = {}
+        for tensor, name in weights.items():
+            if (
+                not tensor
+                or not isinstance(name, str)
+                or Path(name).name != name
+                or not name.endswith(".safetensors")
+            ):
+                raise ValueError(f"Invalid safetensors shard index at {index}.")
+            shards.setdefault(name, set()).add(tensor)
+        for name, expected in shards.items():
+            try:
+                with safe_open(local_path / name, framework="np") as tensors:
+                    if set(tensors.keys()) != expected:
+                        raise ValueError(f"Tensor names disagree with shard index at {index}.")
+            except (OSError, SafetensorError) as exc:
+                raise ValueError(f"Invalid safetensors shard index at {index}: {name}") from exc
+    return {"use_safetensors": True}
+
+
 def load_auto_or_fallback(local_path: Path, device: str = "cpu") -> tuple[object, object]:
     """Load (tokenizer, model) from a local snapshot directory.
 
@@ -135,13 +175,14 @@ def load_auto_or_fallback(local_path: Path, device: str = "cpu") -> tuple[object
         RobertaTokenizerFast,
     )
 
+    weight_options = safe_weight_options(local_path)
     # 1) Auto* locally
     try:
         tok = AutoTokenizer.from_pretrained(
             str(local_path), local_files_only=True, trust_remote_code=False
         )
         model = AutoModel.from_pretrained(
-            str(local_path), local_files_only=True, trust_remote_code=False
+            str(local_path), local_files_only=True, trust_remote_code=False, **weight_options
         ).to(device)
         model.eval()
         return tok, model
@@ -158,9 +199,9 @@ def load_auto_or_fallback(local_path: Path, device: str = "cpu") -> tuple[object
             tok = BertTokenizerFast(tokenizer_file=str(tok_json))
         else:
             tok = BertTokenizerFast(vocab_file=str(local_path / "vocab.txt"))
-        model = BertModel.from_pretrained(str(local_path), config=cfg, local_files_only=True).to(
-            device
-        )
+        model = BertModel.from_pretrained(
+            str(local_path), config=cfg, local_files_only=True, **weight_options
+        ).to(device)
         model.eval()
         return tok, model
 
@@ -174,18 +215,18 @@ def load_auto_or_fallback(local_path: Path, device: str = "cpu") -> tuple[object
                 vocab_file=str(local_path / "vocab.json"),
                 merges_file=str(local_path / "merges.txt"),
             )
-        model = RobertaModel.from_pretrained(str(local_path), config=cfg, local_files_only=True).to(
-            device
-        )
+        model = RobertaModel.from_pretrained(
+            str(local_path), config=cfg, local_files_only=True, **weight_options
+        ).to(device)
         model.eval()
         return tok, model
 
     if arch == "mpnet":
         cfg = MPNetConfig.from_pretrained(str(local_path), local_files_only=True)
         tok = MPNetTokenizerFast.from_pretrained(str(local_path), local_files_only=True)
-        model = MPNetModel.from_pretrained(str(local_path), config=cfg, local_files_only=True).to(
-            device
-        )
+        model = MPNetModel.from_pretrained(
+            str(local_path), config=cfg, local_files_only=True, **weight_options
+        ).to(device)
         model.eval()
         return tok, model
 
@@ -203,4 +244,5 @@ __all__ = [
     "local_snapshot_dir",
     "find_any",
     "load_auto_or_fallback",
+    "safe_weight_options",
 ]
