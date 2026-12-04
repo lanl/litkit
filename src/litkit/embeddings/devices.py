@@ -68,7 +68,7 @@ def configure_threads(default: str | None = None) -> dict[str, str]:
     NB: This function must be called before importing faiss.
     
     Platform-specific behavior:
-    - macOS: Sets OMP_NUM_THREADS=1 and MKL_NUM_THREADS=1 by default, as
+    - macOS: Uses OMP_NUM_THREADS=1 and MKL_NUM_THREADS=1, as
       importing litkit does: torch and faiss-cpu each load their own OpenMP
       runtime, and with more than one thread a process running both segfaults or
       hangs (#16). FAISS reads OMP_NUM_THREADS; FAISS_NUM_THREADS has no effect.

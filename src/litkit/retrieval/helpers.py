@@ -26,6 +26,9 @@ _STOPWORDS = {
 }
 # "all" is deliberately absent: as "ALL" it is acute lymphoblastic leukemia.
 
+# Common emphasis in short scientific queries. Preserve ambiguous biomedical
+# terms such as ALL and ACE, which are legitimate search terms.
+_EMPHASIS_WORDS = {"ROLE", "DOSE", "LOW", "HIGH", "RATE", "RISK", "TYPE", "TIME"}
 _ACRONYM_MAX_LEN = 4
 _ALPHA_WORD_RE = re.compile(r"[A-Za-z]+")
 # Lowercase plural "s" on an all-caps token ("TLRs", "RCTs", "CD4s").
@@ -197,7 +200,7 @@ def _acronym_stem(token: str) -> str | None:
     stem = token
     if len(token) > 3 and token.endswith("s") and not token[:-2].isdigit():
         stem = token[:-1]
-    if 3 <= len(stem) <= _ACRONYM_MAX_LEN and stem.isascii() and stem.isupper():
+    if 3 <= len(stem) <= _ACRONYM_MAX_LEN and stem.isascii() and stem.isupper() and stem not in _EMPHASIS_WORDS:
         return stem
     return None
 
