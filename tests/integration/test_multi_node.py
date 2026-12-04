@@ -719,7 +719,8 @@ def test_consumer_detects_duplicate_labels_and_rejects_a_stale_body(tmp_path, is
     _ok(_one_shard_producer(ws, extras, segments))
     failed = litkit(ws, *consume)
     assert failed.returncode != 0 and "--reconcile-only" in failed.stderr
-    assert 1 not in faiss.vector_to_array(faiss.read_index(str(path)).id_map)
+    reopened = faiss.read_index(str(path))
+    assert faiss.vector_to_array(reopened.id_map).tolist() == [2]
     with sqlite3.connect(ws / "sqlite" / "litkit.sqlite3") as db:
         assert db.execute("SELECT in_index FROM chunks WHERE ord=0").fetchone() == (0,)
     _ok(litkit(ws, "--faiss-writer", "--reconcile-only", *INDEXES))
