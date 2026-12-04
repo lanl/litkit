@@ -274,10 +274,12 @@ def _merge_revised_papers(conn, shard, mapping, since):
         if history_only:
             # Import any citation fields the bridge lacked but preserve its text,
             # passages, and bibliography. The files mapping below retains the archive.
-            conn.execute("""UPDATE papers SET doi=COALESCE(NULLIF(doi,''),?),
+            pmid, pmcid = available_citation_ids(doc_id, pmid, pmcid, conn)
+            conn.execute("""UPDATE papers SET pmid=coalesce(nullif(pmid,''),?),
+                pmcid=coalesce(nullif(pmcid,''),?), doi=COALESCE(NULLIF(doi,''),?),
                 year=COALESCE(year,?), authors=COALESCE(NULLIF(authors,''),?),
                 journal=COALESCE(NULLIF(journal,''),?) WHERE id=?""",
-                (doi, year, authors, journal, main_id))
+                (pmid, pmcid, doi, year, authors, journal, main_id))
             continue
         pmid, pmcid = available_citation_ids(doc_id, pmid, pmcid, conn)
         # Status belongs to the revision supplying the text. A legacy

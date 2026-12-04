@@ -4,6 +4,8 @@ import gzip
 import sqlite3
 from contextlib import closing
 
+import faiss
+import numpy as np
 import pytest
 from lxml import etree
 from test_batch_resume import Build
@@ -98,6 +100,20 @@ def test_bulk_abstracts_survive_mixed_build_release_and_both_search_modes(
     )
     assert not any(rebuild_from_vectors(release, sources, restored).values())
     assert paper_rows(restored) == (papers, chunks)
+    _ok(
+        litkit(
+            restored,
+            "--build-only",
+            "--faiss-writer",
+            "--tar-dir",
+            str(sources),
+            "--chunks-index",
+            "flat",
+            "--papers-index",
+            "flat",
+        )
+    )
+    assert paper_rows(restored) == (papers, chunks)
     assert (
         A[2]
         in _ok(
@@ -147,13 +163,24 @@ def test_independent_producers_keep_abstract_only_papers_and_oa_bodies(tmp_path,
     from litkit.db.sharding import merge_shard_databases
 
     abstract = tmp_path / "records.xml.gz"
-    abstract.write_bytes(gzip.compress(bulk(A, B)))
-    full = write_tar(tmp_path / "full.tar", {"full.xml": FULL})
+    records = etree.fromstring(bulk(A, B))
+    references = etree.SubElement(etree.SubElement(records[1], "PubmedData"), "ArticleIdList")
+    etree.SubElement(references, "ArticleId", IdType="pmc").text = "PMC811"
+    abstract.write_bytes(gzip.compress(etree.tostring(records)))
+    full = write_tar(
+        tmp_path / "full.tar",
+        {
+            "full.xml": jats(
+                pmid="711", title="Full text", paragraphs=["A distinctive full body passage."]
+            )
+        },
+    )
     for shard, archive in ((pubmed_shard, abstract), (1 - pubmed_shard, full)):
         producer = Build(tmp_path, archive, shard_id=shard)
         producer.run()
     with closing(init_db(tmp_path / "litkit.sqlite3")) as db:
         merge_shard_databases(db, segment_dir=producer.segments)
+        assert db.execute("SELECT pmcid FROM papers WHERE pmid='711'").fetchone() == ("PMC811",)
         assert db.execute("SELECT pmid,text_source FROM papers ORDER BY pmid").fetchall() == [
             ("710", "pubmed"),
             ("711", "jats-full-text"),
@@ -161,3 +188,202 @@ def test_independent_producers_keep_abstract_only_papers_and_oa_bodies(tmp_path,
         assert db.execute(
             "SELECT count(*) FROM chunks WHERE text LIKE '%distinctive full body%'"
         ).fetchone() == (1,)
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_compound_checkpoint_cannot_skip_a_replacement_singleton(tmp_path, workers):
+    archive = tmp_path / "set.tar"
+    write_tar(archive, {"batch.xml": bulk(A, B).decode()})
+    producer = Build(tmp_path / "producer", archive)
+    producer.run(parse_workers=workers)
+    third = ("713", "Replacement singleton", "A new abstract.")
+    write_tar(archive, {"batch.xml": bulk(third).decode()})
+    producer.run(parse_workers=workers)
+    with closing(sqlite3.connect(producer.db)) as db:
+        assert db.execute("SELECT abstract FROM papers WHERE pmid='713'").fetchone() == (third[2],)
+    assert producer.run(parse_workers=workers)[2:] == (0, 0)
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_interrupted_bulk_distribution_restores_every_vector(tmp_path, workers):
+    archive = tmp_path / "baseline.xml.gz"
+    archive.write_bytes(
+        gzip.compress(bulk(*[(str(i), f"Paper {i}", f"Abstract {i}.") for i in range(1, 14)]))
+    )
+    interrupted = Build(tmp_path / "resume", archive)
+    clean = Build(tmp_path / "clean", archive)
+
+    class InterruptOnLast(FakeEmbedder):
+        def encode(self, texts, **kwargs):
+            if any("Paper 13" in text for text in texts):
+                raise RuntimeError("interrupted bulk build")
+            return super().encode(texts, **kwargs)
+
+    options = dict(paper_batch=1, parse_workers=workers)
+    with pytest.raises(RuntimeError, match="interrupted bulk build"):
+        interrupted.run(paper_embedder=InterruptOnLast(), **options)
+    assert 0 < interrupted.progress() < 13
+    interrupted.run(**options)
+    clean.run(**options)
+    for (ids, vectors), (expected_ids, expected_vectors) in zip(
+        interrupted.consume(), clean.consume(), strict=True
+    ):
+        assert ids == expected_ids
+        np.testing.assert_array_equal(vectors, expected_vectors)
+
+
+def test_abstract_only_training_fills_the_requested_vector_budget(tmp_path):
+    from litkit.build.training import train_ivfpq_index
+    from litkit.concurrent.locking import FileLock
+
+    path = tmp_path / "baseline.xml.gz"
+    path.write_bytes(
+        gzip.compress(bulk(*[(str(i), "Title", f"Abstract {i}.") for i in range(1, 101)]))
+    )
+    embedder = FakeEmbedder()
+    train_ivfpq_index(
+        chunk_dim=32,
+        chunk_embedder=embedder,
+        tar_dir=tmp_path,
+        tar_manifest=None,
+        train_samples=64,
+        batch_train_flush=25,
+        ivf_nlist=1,
+        pq_m=4,
+        nprobe=1,
+        chunk_index_path=tmp_path / "chunks.faiss",
+        chunk_trained_flag=tmp_path / "chunks.trained.json",
+        faiss_lock_path=tmp_path / "faiss.writer.lock",
+        db_lock_path=tmp_path / "db.writer.lock",
+        FileLock=FileLock,
+        is_faiss_writer=False,
+    )
+    assert sum(map(len, embedder.calls)) == 64
+
+
+@pytest.mark.parametrize("pubmed_first", [False, True])
+@pytest.mark.parametrize("published_abstract", [False, True])
+def test_restore_selects_new_full_text_and_keeps_pubmed_identifiers(
+    tmp_path, monkeypatch, pubmed_first, published_abstract
+):
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    baseline = sources / ("a.xml.gz" if pubmed_first else "z.xml.gz")
+    records = etree.fromstring(bulk(A, B))
+    ids = etree.SubElement(etree.SubElement(records[1], "PubmedData"), "ArticleIdList")
+    etree.SubElement(ids, "ArticleId", IdType="pmc").text = "PMC811"
+    baseline.write_bytes(gzip.compress(etree.tostring(records) if published_abstract else bulk(A)))
+    ws, release, remote = (tmp_path / name for name in ("ws", "release", "remote"))
+    _ok(
+        litkit(
+            ws,
+            "--build-only",
+            "--faiss-writer",
+            "--tar-dir",
+            str(sources),
+            "--chunks-index",
+            "flat",
+            "--papers-index",
+            "flat",
+        )
+    )
+    export_vectors(ws, release, settings=MODELS)
+    baseline.write_bytes(gzip.compress(etree.tostring(records)))
+    full = jats(pmid=B[0], title="OA article", abstract=B[2], paragraphs=["Full body passage."])
+    write_tar(sources / ("z.tar" if pubmed_first else "a.tar"), {"oa.xml": full})
+    monkeypatch.setattr(articles, "load_model", lambda *_: FakeEmbedder())
+    report = rebuild_from_vectors(release, sources, remote)
+    assert len(report["new_papers"]) == (0 if published_abstract else 1)
+    with closing(sqlite3.connect(remote / "sqlite/litkit.sqlite3")) as db:
+        assert db.execute(
+            "SELECT pmid,pmcid,title,text_source FROM papers ORDER BY pmid"
+        ).fetchall() == [
+            (A[0], "", A[1], "pubmed"),
+            (B[0], "PMC811", "OA article", "jats-full-text"),
+        ]
+        assert db.execute(
+            "SELECT c.text FROM chunks c JOIN papers p ON p.id=c.paper_id WHERE p.pmid=? AND c.text LIKE '%Full body%'",
+            (B[0],),
+        ).fetchall() == [("Full body passage.",)]
+        assert db.execute(
+            "SELECT count(*) FROM files f JOIN papers p ON p.id=f.paper_id WHERE p.pmid=?", (B[0],)
+        ).fetchone() == (2,)
+        for table in ("papers", "chunks"):
+            index = faiss.read_index(str(remote / "indices" / f"{table}.faiss"))
+            assert sorted(faiss.vector_to_array(index.id_map)) == [
+                row[0] for row in db.execute(f"SELECT id FROM {table} ORDER BY id")
+            ]
+
+
+@pytest.mark.parametrize("pubmed_first", [False, True])
+def test_filtered_restore_keeps_new_abstract_when_full_text_license_is_excluded(
+    tmp_path, monkeypatch, pubmed_first
+):
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    archive = sources / "corpus.tar"
+    write_tar(archive, {"baseline.xml": bulk(A).decode()})
+    ws, release, remote = (tmp_path / name for name in ("ws", "release", "remote"))
+    _ok(
+        litkit(
+            ws,
+            "--build-only",
+            "--faiss-writer",
+            "--tar-dir",
+            str(sources),
+            "--chunks-index",
+            "flat",
+            "--papers-index",
+            "flat",
+        )
+    )
+    export_vectors(ws, release, settings=MODELS, licenses=["unknown"])
+    permissions = '<permissions><license xlink:href="https://creativecommons.org/licenses/by/4.0/"/></permissions>'
+    full = FULL.replace("</article-meta>", permissions + "</article-meta>")
+    files = [("baseline.xml", bulk(A, B).decode()), ("oa.xml", full)]
+    write_tar(archive, files if pubmed_first else files[::-1])
+    monkeypatch.setattr(articles, "load_model", lambda *_: FakeEmbedder())
+    report = rebuild_from_vectors(release, sources, remote)
+    assert len(report["new_papers"]) == 1
+    with closing(sqlite3.connect(remote / "sqlite/litkit.sqlite3")) as db:
+        assert db.execute(
+            "SELECT pmid,abstract,text_source FROM papers ORDER BY pmid"
+        ).fetchall() == [(A[0], A[2], "pubmed"), (B[0], B[2], "pubmed")]
+        assert not db.execute(
+            "SELECT 1 FROM chunks WHERE text LIKE '%distinctive full body%'"
+        ).fetchall()
+
+
+def test_restore_retains_pubmed_abstract_when_mapped_oa_file_is_withdrawn(tmp_path, monkeypatch):
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    (sources / "abstracts.xml.gz").write_bytes(gzip.compress(bulk(A, B)))
+    full = write_tar(sources / "full.tar", {"oa.xml": FULL})
+    workspace = tmp_path / "ws"
+    _ok(
+        litkit(
+            workspace,
+            "--build-only",
+            "--faiss-writer",
+            "--tar-dir",
+            str(sources),
+            "--chunks-index",
+            "flat",
+            "--papers-index",
+            "flat",
+        )
+    )
+    release = tmp_path / "release"
+    export_vectors(workspace, release, settings=MODELS)
+    full.unlink()
+    monkeypatch.setattr(articles, "load_model", lambda *_: FakeEmbedder())
+    restored = tmp_path / "restored"
+    report = rebuild_from_vectors(release, sources, restored)
+    assert not report["missing_papers"] and report["missing_sources"] == ["full.tar"]
+    with closing(sqlite3.connect(restored / "sqlite/litkit.sqlite3")) as db:
+        assert db.execute(
+            "SELECT abstract,text_source FROM papers WHERE pmid='711'"
+        ).fetchone() == (B[2], "pubmed")
+        assert not db.execute(
+            "SELECT 1 FROM chunks WHERE text LIKE '%distinctive full body%'"
+        ).fetchall()

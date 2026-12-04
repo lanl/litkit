@@ -34,6 +34,7 @@ from litkit.ingest.ingest import (
     parallel_iter_tar_articles,
     parse_xml_fileobj,
 )
+from litkit.ingest.pubmed_bulk import record_name
 from litkit.ingest.publication_types import publication_fields, publication_source
 from litkit.ingest import is_uncompressed_tar
 from litkit.index import (
@@ -613,7 +614,7 @@ def process_tar_files(
                 include_tables=include_tables,
                 max_table_chars=max_table_chars,
             ):
-                f = f"tar://{tpath}!/{m.name}"
+                f = f"tar://{tpath}!/{record_name(m,meta)}"
                 if getattr(m, "bulk_record", False):
                     # The quick tar-header count omits siblings in an XML member.
                     total_members = None

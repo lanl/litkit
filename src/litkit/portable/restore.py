@@ -18,6 +18,7 @@ from litkit.db.handoff import readable_database
 from litkit.db.schema import init_db, set_stage1_mode, set_workspace_meta
 from litkit.index.io import faiss_load, write_index
 from litkit.ingest.ingest import _is_tar_path
+from litkit.ingest.pubmed_bulk import record_name
 from litkit.ingest.publication_types import publication_source
 from litkit.portable import articles
 from litkit.portable.record import SOURCE_SCHEMA, archive_checksum, archive_identity, file_hash
@@ -129,12 +130,18 @@ class Rebuild:
             pid, priority = self.resolve(name, member, meta)
         else:
             pid, priority = cached_pid, 4
-        self.db.execute("INSERT OR REPLACE INTO files(path,size,mtime,paper_id) VALUES(?,?,?,?)", (uri, size, mtime, pid))
-        previous = self.db.execute(
-            "SELECT priority,verified,uri,content_sha FROM picked WHERE pid=?", (pid,)
-        ).fetchone()
         old = self.mapping.execute(
             "SELECT doc_id,metadata,digest,current_file FROM articles WHERE id=?", (pid,)
+        ).fetchone()
+        allowed = articles.license_allowed(meta, self.manifest)
+        if not old and not allowed:
+            return
+        self.db.execute(
+            "INSERT OR REPLACE INTO files(path,size,mtime,paper_id,content_sha256) VALUES(?,?,?,?,?)",
+            (uri, size, mtime, pid, content_sha),
+        )
+        previous = self.db.execute(
+            "SELECT priority,verified,uri,content_sha FROM picked WHERE pid=?", (pid,)
         ).fetchone()
         prior = json.loads(old[1]) if old else {}
         exact = (
@@ -151,6 +158,26 @@ class Rebuild:
             verified = 0
         if priority in (0, 2) and verified:
             priority = 3
+        if not priority and meta.get("text_source") == "pubmed":
+            # A withdrawn or unavailable PMC member can still have a current PubMed abstract.
+            priority = 1
+        if allowed and meta.get("text_source") == "jats-full-text":
+            if not old:
+                priority = 2  # A new citation may arrive in both PubMed and PMC.
+            elif prior.get("text_source") == "pubmed":
+                priority = 5  # Newly available body passages enrich the released abstract.
+        previous_doc = None
+        if previous:
+            previous_doc = self.db.execute(
+                "SELECT doc_id,pmid,pmcid FROM papers WHERE id=?", (pid,)
+            ).fetchone()
+        if previous_doc and allowed:
+            # A losing abstract may carry the only PMCID for the selected full text.
+            pmid = previous_doc[1] or meta.get("pmid")
+            pmcid = previous_doc[2] or meta.get("pmcid")
+            if (pmid or "", pmcid or "") != (previous_doc[1] or "", previous_doc[2] or ""):
+                self.db.execute("UPDATE papers SET pmid=?,pmcid=? WHERE id=?", (pmid, pmcid, pid))
+            prior.update(pmid=pmid, pmcid=pmcid)
         if not priority:
             return
         rank = (priority, verified)
@@ -167,16 +194,10 @@ class Rebuild:
             "INSERT OR REPLACE INTO picked VALUES(?,?,?,?,?)",
             (pid, priority, verified, uri, content_sha),
         )
-        previous_doc = None
         if previous:
-            previous_doc = self.db.execute(
-                "SELECT doc_id,pmid,pmcid FROM papers WHERE id=?", (pid,)
-            ).fetchone()
-            if not old and previous_doc:
-                prior.update(pmid=previous_doc[1], pmcid=previous_doc[2])
             self.db.execute("DELETE FROM chunks WHERE paper_id=?", (pid,))
             self.db.execute("DELETE FROM papers WHERE id=?", (pid,))
-        if not articles.license_allowed(meta, self.manifest):
+        if not allowed:
             return
         doc_id = old[0] if old else uri
         if previous_doc and not old:
@@ -192,7 +213,17 @@ class Rebuild:
             for k in ("pmid", "pmcid", "doi", "authors", "journal", "year")
         }
         metadata.update(
-            {k: meta.get(k) for k in ("title", "abstract", "source_path", "license", "license_url", "text_source")}
+            {
+                k: meta.get(k)
+                for k in (
+                    "title",
+                    "abstract",
+                    "source_path",
+                    "license",
+                    "license_url",
+                    "text_source",
+                )
+            }
         )
         references = meta.get("references")
         metadata.update(
@@ -275,10 +306,11 @@ class Rebuild:
             for member, meta in iter_tar_articles(
                 path, parse_workers=1, **articles.parser_options(config)
             ):
+                key = record_name(member, meta)
                 self.ingest(
                     name,
-                    member.name,
-                    f"tar://{path}!/{member.name}",
+                    key,
+                    f"tar://{path}!/{key}",
                     member.size,
                     member.mtime,
                     meta,
@@ -302,7 +334,9 @@ class Rebuild:
             if row is None:
                 continue
             value = row[0]
-            if self.db.execute("SELECT 1 FROM picked WHERE pid=?", (pid,)).fetchone():
+            if self.db.execute(
+                "SELECT 1 FROM picked WHERE pid=? AND priority>=3", (pid,)
+            ).fetchone():
                 continue
             config = articles.settings_for_article(self.mapping, pid, self.settings)
             try:
@@ -321,7 +355,7 @@ class Rebuild:
                 WHERE a.id=? ORDER BY (f.original=a.current_file) DESC,f.original LIMIT 1""",
                 (pid,),
             ).fetchone()
-            uri = f"tar://{safe_path(root,name)}!/{member}"
+            uri = f"tar://{safe_path(root, name)}!/{member}"
             self.ingest(
                 name, member, uri, 0, 0, meta, config, hashlib.sha256(raw).digest(), cached_pid=pid
             )

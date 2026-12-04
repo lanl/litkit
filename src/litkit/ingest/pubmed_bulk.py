@@ -85,7 +85,12 @@ def member_records(member, stream, *, distribution=False):
     second = next(records, None)
     if second is None and not distribution:
         stream.seek(0)
-        yield member, stream
+        yield (
+            SimpleNamespace(
+                name=member.name, size=member.size, mtime=member.mtime, bulk_record=True
+            ),
+            stream,
+        )
         return
     from itertools import chain
 
@@ -94,3 +99,12 @@ def member_records(member, stream, *, distribution=False):
             name=f"{member.name}#pmid={pmid}", size=len(data), mtime=member.mtime, bulk_record=True
         )
         yield item, io.BytesIO(data)
+
+
+def record_name(member, meta):
+    """Name the logical input consistently, including when a set changes its record count."""
+    if getattr(member, "bulk_record", False):
+        suffix = "#pmid=" + meta["pmid"]
+        if not member.name.endswith(suffix):
+            return member.name + suffix
+    return member.name

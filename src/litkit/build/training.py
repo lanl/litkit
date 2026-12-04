@@ -202,8 +202,6 @@ def train_ivfpq_index(
             est_papers = max(1, est_papers)
             train_per_paper = max(8, min(64, math.ceil(train_samples / est_papers)))
         
-        target_papers = max(1, train_samples // max(1, train_per_paper))
-        papers_used = 0
         train_total = sum(int(x.shape[0]) for x in X_train_list)
         
         for tpath in tar_paths_list:
@@ -222,13 +220,14 @@ def train_ivfpq_index(
                         text for text, _ in pack_body(meta, chunk_target_chars, chunk_min_chars, chunk_overlap)
                     ]
 
-                    if chunks and papers_used < target_papers:
+                    if chunks:
                         sel = (
                             chunks
                             if len(chunks) <= train_per_paper
                             else rng.sample(chunks, train_per_paper)
                         )
-                        for ch in sel:
+                        remaining = train_samples - train_total - len(texts_buf)
+                        for ch in sel[:remaining]:
                             texts_buf.append(ch)
                             if len(texts_buf) >= batch_train_flush:
                                 Xb = _flush_train(texts_buf)
@@ -237,9 +236,8 @@ def train_ivfpq_index(
                                 texts_buf.clear()
                                 if train_total >= train_samples:
                                     break
-                        papers_used += 1
                     
-                    if papers_used >= target_papers or train_total >= train_samples:
+                    if train_total + len(texts_buf) >= train_samples:
                         break
                 finally:
                     try:
@@ -247,7 +245,7 @@ def train_ivfpq_index(
                     except Exception:
                         pass
             
-            if papers_used >= target_papers or train_total >= train_samples:
+            if train_total + len(texts_buf) >= train_samples:
                 break
     
     # Flush remaining buffer
