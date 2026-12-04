@@ -6,6 +6,9 @@ internal versions are summarized under 0.3.33.
 
 ## [Unreleased]
 
+### Added
+- `litkit build-fts` indexes passage text for exact search. The optional index stays current through updates, rebuilds and shard merges. (#56)
+
 ## [0.4.0] - 2026-12-03
 
 ### Added

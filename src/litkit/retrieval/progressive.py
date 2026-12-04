@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from litkit.db.handoff import readable_database
-from litkit.db.normalization import normalize_for_search_py, register_search_normalizer
+from litkit.db.normalization import fts_terms, normalize_for_search_py, register_search_normalizer
 from litkit.db.schema import (
     get_stage1_mode,
     optional_chunk_columns,
@@ -295,60 +295,55 @@ def _score_exact_text(text: str, terms: Sequence[str], *, title: str = "") -> tu
 
 
 def build_chunks_fts(conn: sqlite3.Connection) -> int:
-    """Create or rebuild the optional external-content FTS5 index `chunks_fts`.
-
-    Uses `tokenize="unicode61 tokenchars '-_'"` so hyphenated and underscored
-    biochemical/physics identifiers (`SHP-2`, `k_off`, `IL-6`) stay intact.
-    Returns the number of indexed chunk rows.
-    """
-    cols = table_columns(conn, "chunks")
-    has_section = "section" in cols
-    if has_section:
-        conn.execute(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
-            "text, section, content='chunks', content_rowid='id', "
-            "tokenize=\"unicode61 tokenchars '-_'\")"
-        )
-    else:
-        conn.execute(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
-            "text, content='chunks', content_rowid='id', "
-            "tokenize=\"unicode61 tokenchars '-_'\")"
-        )
-    conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
-    count = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+    """Build a contentless posting list and transactionally maintain it on chunk writes."""
+    register_search_normalizer(conn)
+    conn.execute("SAVEPOINT litkit_build_fts")
+    try:
+        for event in ("insert", "update", "delete"):
+            conn.execute(f"DROP TRIGGER IF EXISTS litkit_fts_{event}")
+        # Replace earlier external-content indexes, which lacked change tracking.
+        conn.execute("DROP TABLE IF EXISTS chunks_fts")
+        conn.execute("""CREATE VIRTUAL TABLE chunks_fts USING fts5(
+            text, content='', tokenize="ascii tokenchars '_'")""")
+        conn.execute("INSERT INTO chunks_fts(rowid,text) SELECT id,litkit_fts_terms(text) FROM chunks")
+        insert = "INSERT INTO chunks_fts(rowid,text) VALUES (new.id,litkit_fts_terms(new.text));"
+        delete = """INSERT INTO chunks_fts(chunks_fts,rowid,text)
+                    VALUES ('delete',old.id,litkit_fts_terms(old.text));"""
+        conn.execute(f"CREATE TRIGGER litkit_fts_insert AFTER INSERT ON chunks BEGIN {insert} END")
+        conn.execute(f"CREATE TRIGGER litkit_fts_delete AFTER DELETE ON chunks BEGIN {delete} END")
+        conn.execute(f"""CREATE TRIGGER litkit_fts_update AFTER UPDATE OF id,text ON chunks
+            WHEN old.id != new.id OR old.text IS NOT new.text BEGIN {delete} {insert} END""")
+        conn.execute("CREATE TABLE IF NOT EXISTS workspace_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+        conn.execute("INSERT OR REPLACE INTO workspace_meta VALUES ('chunks_fts_version','1')")
+        count = conn.execute("SELECT count(*) FROM chunks").fetchone()[0]
+    except BaseException:
+        conn.execute("ROLLBACK TO litkit_build_fts")
+        raise
+    finally:
+        conn.execute("RELEASE litkit_build_fts")
     return count
 
 
 def _has_synced_chunks_fts(conn: sqlite3.Connection) -> bool:
-    """Return True if an FTS5 `chunks_fts` table exists and matches `chunks` row count."""
-    exists = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_fts'"
-    ).fetchone()
-    if not exists:
+    """Trust only the maintained schema, including on legacy read-only databases."""
+    from litkit.db.schema import get_workspace_meta
+
+    if get_workspace_meta(conn, "chunks_fts_version") != "1":
         return False
-    try:
-        fts_count = conn.execute("SELECT COUNT(*) FROM chunks_fts_docsize").fetchone()[0]
-        chunk_count = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-        return int(fts_count) == int(chunk_count) and int(chunk_count) > 0
-    except sqlite3.OperationalError:
-        return False
+    return conn.execute("""SELECT count(*) FROM sqlite_master WHERE
+        (type='table' AND name='chunks_fts') OR (type='trigger' AND tbl_name='chunks'
+        AND name IN ('litkit_fts_insert','litkit_fts_update','litkit_fts_delete'))""").fetchone()[0] == 4
 
 
 def _fts5_query_expr(terms: Sequence[str]) -> str:
-    clauses: list[str] = []
+    clauses = []
     for term in terms:
-        if not term:
-            continue
-        clauses.append('"' + term.replace('"', '""') + '"')
-        if "-" in term:
-            # FTS5 `unicode61 tokenchars '-_'` splits Unicode dash variants
-            # (e.g. SHP–2) into adjacent tokens, which a space-separated phrase
-            # matches before exact dash-folded regex verification.
-            spaced = " ".join(part for part in term.split("-") if part)
-            if spaced and spaced != term:
-                clauses.append('"' + spaced.replace('"', '""') + '"')
-    return " OR ".join(dict.fromkeys(clauses))
+        tokens = re.findall(r"[a-z0-9_]+", fts_terms(term))
+        if not tokens:
+            # A quoted punctuation-only term can match without any posting.
+            return ""
+        clauses.append('"' + " ".join(tokens) + '"')
+    return " OR ".join(clauses)
 
 
 # ---------------------------------------------------------------------------
@@ -1294,61 +1289,34 @@ def _exact_passage_search(
     scan_limit = max(limit * 20, 500)
     params["scan_limit"] = scan_limit
 
-    rows: list[tuple[Any, ...]] | None = None
+    match_exprs: list[str] = []
+    title_exprs: list[str] = []
+    for idx, term in enumerate(terms):
+        key = f"et_{idx}"
+        params[key] = term
+        match_exprs.append(f"litkit_exact_match(c.text, :{key})")
+        title_exprs.append(f"litkit_exact_match(COALESCE(p.title, ''), :{key})")
 
-    if _has_synced_chunks_fts(conn):
-        fts_expr = _fts5_query_expr(terms)
-        if fts_expr:
-            fts_params = dict(params)
-            fts_params["fts_q"] = fts_expr
-            extra_where = list(filter_clauses) + list(sec_clauses)
-            extra_sql = ("AND " + " AND ".join(extra_where)) if extra_where else ""
-            try:
-                fts_rows = conn.execute(
-                    f"""
-                    SELECT c.id, c.paper_id, c.text, p.title
-                    FROM chunks_fts
-                    JOIN chunks c ON c.id = chunks_fts.rowid
-                    JOIN papers p ON p.id = c.paper_id
-                    WHERE chunks_fts MATCH :fts_q {extra_sql}
-                    ORDER BY bm25(chunks_fts) ASC, c.id ASC
-                    LIMIT :scan_limit
-                    """,
-                    fts_params,
-                ).fetchall()
-                # If a hyphenated/non-ASCII term returned no FTS5 matches (e.g. Unicode
-                # dash variants such as SHP–2), fall through to Unicode-normalizing scan.
-                if fts_rows or not any("-" in t or not t.isascii() for t in terms):
-                    rows = fts_rows
-            except sqlite3.OperationalError:
-                rows = None
+    where_parts = list(filter_clauses) + list(sec_clauses)
+    if _has_synced_chunks_fts(conn) and (fts_query := _fts5_query_expr(terms)):
+        params["fts_query"] = fts_query
+        where_parts.append("c.id IN (SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH :fts_query)")
+    where_parts.append("(" + " OR ".join(match_exprs) + ")")
+    where_sql = "WHERE " + " AND ".join(where_parts)
+    score_sum_sql = " + ".join(match_exprs)
+    title_sum_sql = " + ".join(title_exprs)
 
-    if rows is None:
-        match_exprs: list[str] = []
-        title_exprs: list[str] = []
-        for idx, term in enumerate(terms):
-            key = f"et_{idx}"
-            params[key] = term
-            match_exprs.append(f"litkit_exact_match(c.text, :{key})")
-            title_exprs.append(f"litkit_exact_match(COALESCE(p.title, ''), :{key})")
-
-        where_parts = list(filter_clauses) + list(sec_clauses)
-        where_parts.append("(" + " OR ".join(match_exprs) + ")")
-        where_sql = "WHERE " + " AND ".join(where_parts)
-        score_sum_sql = " + ".join(match_exprs)
-        title_sum_sql = " + ".join(title_exprs)
-
-        rows = conn.execute(
-            f"""
-            SELECT c.id, c.paper_id, c.text, p.title
-            FROM chunks c
-            JOIN papers p ON p.id = c.paper_id
-            {where_sql}
-            ORDER BY ({score_sum_sql}) DESC, ({title_sum_sql}) DESC, c.id ASC
-            LIMIT :scan_limit
-            """,
-            params,
-        ).fetchall()
+    rows = conn.execute(
+        f"""
+        SELECT c.id, c.paper_id, c.text, p.title
+        FROM chunks c
+        JOIN papers p ON p.id = c.paper_id
+        {where_sql}
+        ORDER BY ({score_sum_sql}) DESC, ({title_sum_sql}) DESC, c.id ASC
+        LIMIT :scan_limit
+        """,
+        params,
+    ).fetchall()
 
     scored: list[tuple[int, float, int, int]] = []
     for cid, pid, text, title in rows:

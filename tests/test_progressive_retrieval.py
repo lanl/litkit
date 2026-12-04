@@ -820,3 +820,36 @@ def test_ambiguous_lookup_and_literal_hash_in_source(tmp_path, capsys):
         db.execute("UPDATE papers SET doc_id='replacement' WHERE id=?", (pid,))
         with pytest.raises(StaleHandleError):
             get_paper(saved, conn=db)
+
+
+def test_build_fts_command_tracks_replacements_and_rollback(tmp_path, monkeypatch, capsys):
+    import sys
+    from contextlib import closing
+    from litkit.cli import main
+    from litkit.db.connection import connect_db
+
+    db_path = _populate_rich_corpus(tmp_path)["db_path"]
+    monkeypatch.setattr(sys, "argv", ["litkit", "build-fts", "--workspace", str(tmp_path)])
+    main()
+    assert "Indexed 12 passages" in capsys.readouterr().out
+    with closing(connect_db(db_path)) as conn:
+        row_id, paper_id = conn.execute("SELECT id,paper_id FROM chunks LIMIT 1").fetchone()
+        conn.execute("UPDATE chunks SET text='βＧ１２Ｃγ test-one' WHERE id=?", (row_id,))
+        conn.commit()
+        def hits(query):
+            return {row["chunk_id"] for row in search_passages(query, mode="exact", conn=conn)}
+        assert row_id in hits("G12C")
+        assert row_id in hits("one")
+        conn.execute("DELETE FROM chunks WHERE id=?", (row_id,))
+        new_id = conn.execute(
+            "INSERT INTO chunks(paper_id,ord,text) VALUES (?,150,'othermarker')", (paper_id,)
+        ).lastrowid
+        assert row_id not in hits("G12C")
+        assert hits("othermarker") == {new_id}
+        conn.rollback()
+        assert row_id in hits("G12C")
+        assert hits("othermarker") == set()
+        # A stale same-count index from the earlier implementation must fall back.
+        conn.execute("DROP TRIGGER litkit_fts_update")
+        conn.execute("UPDATE chunks SET text='replacementmarker' WHERE id=?", (row_id,))
+        assert hits("replacementmarker") == {row_id}
