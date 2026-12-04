@@ -22,6 +22,7 @@ from litkit.db.schema import (
     optional_paper_columns,
 )
 from litkit.frontload.cap import cap_chunks_per_paper
+from litkit.ingest.publication_types import result_fields
 from litkit.index import faiss_load_cached, faiss_present_ids
 from litkit.retrieval.helpers import (
     avg_chunks_for_papers,
@@ -344,7 +345,7 @@ def get_chunks(conn, ids: list[int]) -> list[dict[str, Any]]:
         f"""SELECT c.id, c.paper_id, c.ord, c.text, p.title, p.pmid, p.pmcid,
                    {p_cols['source_path']}, {c_cols['page']},
                    {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']},
-                   {c_cols['section']}
+                   {c_cols['section']}, {p_cols['article_type']}, {p_cols['publication_types']}, {p_cols['retracted']}
             FROM chunks c JOIN papers p ON p.id=c.paper_id
             WHERE c.id IN ({marks})""",
         ids,
@@ -371,5 +372,6 @@ def get_chunks(conn, ids: list[int]) -> list[dict[str, Any]]:
             "authors": row[11],
             "journal": row[12],
             "section": row[13],
+            **result_fields(*row[14:17]),
         })
     return out

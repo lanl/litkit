@@ -1143,7 +1143,7 @@ def parse_jats(
     subjects = root.findall("{*}front/{*}article-meta/{*}article-categories//{*}subject")
     related = root.findall("{*}front/{*}article-meta/{*}related-article")
     labels = [raw_type, *(_txt(node) for node in subjects)]
-    if any(node.get("related-article-type") == "retraction-in" for node in related):
+    if any(node.get("related-article-type") in {"retraction-in", "retraction-forward"} for node in related):
         labels.append("retracted")
     meta["article_type"] = raw_type
     meta["publication_types"], meta["retracted"] = classify(labels)
@@ -1172,40 +1172,44 @@ def parse_jats(
 
 def parse_pubmed(tree: etree._ElementTree) -> ArticleMeta:
     """Parse PubMed XML (non-JATS) into a consistent structure."""
-    xp = tree.xpath
-    pmid = xp('string(//*[local-name()="PubmedArticle"]//*[local-name()="PMID"][1])').strip() or ""
-    title = xp('string(//*[local-name()="Article"]/*[local-name()="ArticleTitle"][1])').strip()
+    # A PubmedArticleSet can contain multiple independent citations. This API
+    # returns one record, so every field must be relative to the same record.
+    records = tree.xpath('(//*[local-name()="PubmedArticle"])[1]')
+    article = records[0] if records else tree.getroot()
+    xp = article.xpath
+    pmid = xp('string(.//*[local-name()="MedlineCitation"]/*[local-name()="PMID"][1])').strip()
+    title = xp('string(.//*[local-name()="Article"]/*[local-name()="ArticleTitle"][1])').strip()
     abs_nodes = xp(
-        '//*[local-name()="Article"]/*[local-name()="Abstract"]/*[local-name()="AbstractText"]'
+        './/*[local-name()="Article"]/*[local-name()="Abstract"]/*[local-name()="AbstractText"]'
     )
     abstract = " ".join([_txt(n) for n in abs_nodes]).strip()
     # The article's own IDs only: PubmedData/ReferenceList/Reference/ArticleIdList
     # holds the DOIs of cited papers.
     doi = (
         xp(
-            'string(//*[local-name()="PubmedData"]/*[local-name()="ArticleIdList"]'
+            'string(.//*[local-name()="PubmedData"]/*[local-name()="ArticleIdList"]'
             '/*[local-name()="ArticleId"][@IdType="doi"][1])'
         ).strip()
         or xp(
-            'string(//*[local-name()="Article"]/*[local-name()="ELocationID"][@EIdType="doi"][1])'
+            'string(.//*[local-name()="Article"]/*[local-name()="ELocationID"][@EIdType="doi"][1])'
         ).strip()
     )
     year_raw = (
-        xp('string(//*[local-name()="JournalIssue"]/*[local-name()="PubDate"]/*[local-name()="Year"][1])').strip()
+        xp('string(.//*[local-name()="JournalIssue"]/*[local-name()="PubDate"]/*[local-name()="Year"][1])').strip()
         or xp(
-            'string(//*[local-name()="JournalIssue"]/*[local-name()="PubDate"]/*[local-name()="MedlineDate"][1])'
+            'string(.//*[local-name()="JournalIssue"]/*[local-name()="PubDate"]/*[local-name()="MedlineDate"][1])'
         ).strip()
     )
     year = _parse_year_text(year_raw)
     journal = (
-        xp('string(//*[local-name()="Article"]/*[local-name()="Journal"]/*[local-name()="Title"][1])').strip()
+        xp('string(.//*[local-name()="Article"]/*[local-name()="Journal"]/*[local-name()="Title"][1])').strip()
         or xp(
-            'string(//*[local-name()="Article"]/*[local-name()="Journal"]/*[local-name()="ISOAbbreviation"][1])'
+            'string(.//*[local-name()="Article"]/*[local-name()="Journal"]/*[local-name()="ISOAbbreviation"][1])'
         ).strip()
-        or xp('string(//*[local-name()="MedlineJournalInfo"]/*[local-name()="MedlineTA"][1])').strip()
+        or xp('string(.//*[local-name()="MedlineJournalInfo"]/*[local-name()="MedlineTA"][1])').strip()
     )
     authors_list: list[str] = []
-    for author_el in xp('//*[local-name()="Article"]/*[local-name()="AuthorList"]/*[local-name()="Author"]'):
+    for author_el in xp('.//*[local-name()="Article"]/*[local-name()="AuthorList"]/*[local-name()="Author"]'):
         last = ""
         fore = ""
         initials = ""
@@ -1240,10 +1244,10 @@ def parse_pubmed(tree: etree._ElementTree) -> ArticleMeta:
         meta["year"] = year
     from litkit.ingest.publication_types import classify
 
-    types = xp('//*[local-name()="MedlineCitation"]/*[local-name()="Article"]'
+    types = xp('.//*[local-name()="MedlineCitation"]/*[local-name()="Article"]'
                '/*[local-name()="PublicationTypeList"]/*[local-name()="PublicationType"]')
     labels = [_txt(node) for node in types]
-    if xp('//*[local-name()="CommentsCorrections"][@RefType="RetractionIn"]'):
+    if xp('.//*[local-name()="CommentsCorrections"][@RefType="RetractionIn"]'):
         labels.append("retracted")
     meta["publication_types"], meta["retracted"] = classify(labels)
     if authors_list:

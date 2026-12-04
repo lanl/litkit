@@ -16,7 +16,6 @@ Design notes:
 
 from __future__ import annotations
 
-import json
 import warnings
 import math
 import re
@@ -44,6 +43,7 @@ from litkit.retrieval.evidence import (
     parse_evidence_handle,
     source_digest,
 )
+from litkit.ingest.publication_types import result_fields
 from litkit.retrieval.helpers import _STOPWORDS, escape_like
 
 if TYPE_CHECKING:
@@ -587,11 +587,6 @@ def _disambiguate_file_handles(conn: sqlite3.Connection, rows: list[dict[str, An
             row["citation_handle"] = handle
 
 
-def _type_fields(raw, types, retracted):
-    return {"article_type": raw, "types": json.loads(types) if types else [],
-            "retracted": bool(retracted) if retracted is not None else None}
-
-
 def _row_to_paper_dict(
     row: tuple[Any, ...],
     *,
@@ -612,7 +607,7 @@ def _row_to_paper_dict(
     return {
         "paper_id": paper_id,
         "doc_id": doc_id,
-        **_type_fields(*row[11:14]),
+        **result_fields(*row[11:14]),
         "pmcid": pmcid,
         "pmid": pmid,
         "doi": doi,
@@ -1268,7 +1263,7 @@ def _fetch_passages_by_ids(
                     match_types.get(chunk_id, "exact") if match_types is not None else "exact"
                 ),
                 "paper_title": title,
-                **_type_fields(*row[15:18]),
+                **result_fields(*row[15:18]),
                 "pmid": pmid,
                 "pmcid": pmcid,
                 "doi": doi,
@@ -1913,7 +1908,7 @@ def get_chunk_context(
             "year": year,
             "authors": authors,
             "journal": journal,
-            **_type_fields(*paper_row[11:14]),
+            **result_fields(*paper_row[11:14]),
             "source_path": paper["source_path"],
             "citation_handle": paper["citation_handle"],
             "target_ord": target_ord,

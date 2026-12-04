@@ -90,6 +90,8 @@ def pack_context(
             meta_parts.append(f"PMCID:{ch['pmcid']}")
         if ch.get("pmid") and not ch.get("pmcid"):
             meta_parts.append(f"PMID:{ch['pmid']}")
+        if ch.get("retracted"):
+            meta_parts.append("RETRACTED")
         meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
         
         # Format block: [i] Title (PMCID:xxx)\nText

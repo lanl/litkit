@@ -120,7 +120,9 @@ Paper and passage results include the raw JATS `article_type`, normalized `types
 and a `retracted` flag. A retraction notice has type `retraction`; the affected
 paper carries the flag. For archives from a text-fetch workspace, pass
 `--publication-manifest /path/to/.text-fetch/workspace.json` during ingest to
-include source publication types by exact archive member path. Rebuild existing
+include source publication types by exact archive member path. After a text-fetch
+metadata refresh, rerun the update with the same archive and manifest to refresh
+its publication status while reusing the existing embeddings. Rebuild existing
 workspaces to populate these fields for previously indexed papers.
 The same operations are available in Python as `litkit.retrieval.search_papers`,
 `search_passages`, `get_chunk_context` and `get_paper`.

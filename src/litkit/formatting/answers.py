@@ -173,6 +173,7 @@ def normalize_answer_and_build_refs(
                 "doi": ch.get("doi"),
                 "paper_title": ch.get("paper_title") or ch.get("title"),
                 "year": ch.get("year"),
+                "retracted": ch.get("retracted"),
             }
         )
     return normalized_answer, doc_refs
@@ -211,6 +212,9 @@ def render_references(doc_refs: list[dict[str, Any]]) -> str:
         title_and_year = f"{title} ({year})" if year else title
         if not title_and_year.endswith("."):
             title_and_year += "."
+
+        if d.get("retracted"):
+            title_and_year += " [RETRACTED]"
 
         id_parts: list[str] = []
         doi = (d.get("doi") or "").strip()

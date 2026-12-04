@@ -1,5 +1,6 @@
 """Publication categories shared by archive ingestion and retrieval filters."""
 
+import json
 import re
 
 PUBLICATION_TYPES = frozenset({
@@ -28,3 +29,29 @@ def classify(labels):
         if category in PUBLICATION_TYPES and category != "other":
             types.add(category)
     return sorted(types or {"other"}), retracted
+
+
+def publication_fields(meta, manifest_article):
+    """Return the stored raw type, normalized types and retraction flag."""
+    types = meta.get("publication_types", ["other"])
+    retracted = bool(meta.get("retracted"))
+    if manifest_article is not None:
+        evidence = manifest_article.get("source_types")
+        if meta.get("article_type") is not None and evidence is not None and "jats" not in evidence:
+            # text-fetch's PDF converter supplies a generic research-article
+            # wrapper even for technical reports. Only the publisher can assign
+            # its category. Preserve the wrapper's raw attribute for inspection.
+            types = []
+            retracted = False
+        types, marked = classify([*types, *manifest_article.get("publication_types", [])])
+        retracted = retracted or marked or manifest_article.get("retracted") is True
+    return meta.get("article_type"), json.dumps(types), int(retracted)
+
+
+def result_fields(raw, types, retracted):
+    """Represent SQL NULL as unknown for papers built with older schemas."""
+    return {
+        "article_type": raw,
+        "types": json.loads(types) if types else [],
+        "retracted": bool(retracted) if retracted is not None else None,
+    }

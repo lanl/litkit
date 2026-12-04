@@ -1506,3 +1506,59 @@ def test_publication_types_update_across_archives(tmp_path, producer):
                         search_passages("cohort", types="systematic-review", mode="exact", conn=db)[0]):
                 assert hit["retracted"] is bool(n)
                 assert hit["pmcid"] == "PMC42"
+
+
+@pytest.mark.parametrize("build_mode", ["writer", "retained-producer", "detached-producer"])
+def test_refresh_known_member_from_changed_text_fetch_manifest(tmp_path, build_mode):
+    import json
+    from litkit.retrieval import get_paper
+
+    producer = build_mode != "writer"
+    archive = tmp_path / "articles.tar"
+    build = Build(tmp_path / "sqlite", archive, producer=producer)
+    db_path = build.root / "litkit.sqlite3" if producer else build.db
+    member = "valid/report.xml"
+    write_tar(archive, {member: jats(pmcid="PMC42", title="Technical report")})
+    sidecar = tmp_path / "workspace.json"
+    with closing(init_db(db_path)) as db:
+        for i, (labels, types, retracted) in enumerate([
+            (["Technical Report"], ["other"], False),
+            (["Systematic Review", "Retracted Publication"], ["systematic-review"], True),
+            (["Review"], ["review"], False),
+        ]):
+            info = {"source_types": {"osti": labels}, "publication_types": labels, "retracted": retracted}
+            sidecar.write_text(json.dumps({"articles": {member: info}}))
+            counts = build.run(publication_manifest=sidecar)[2:]
+            if i:
+                assert counts == (0, 0)
+            if producer:
+                merge_shard_databases(db, delete_after_merge=build_mode == "detached-producer",
+                                      segment_dir=build.segments)
+                build.ingest_merged(db)
+            paper = get_paper("PMC42", conn=db)
+            assert paper["article_type"] == "research-article"  # synthetic GROBID XML wrapper
+            assert paper["types"] == types
+            assert paper["retracted"] is retracted
+            chunk_ids = [c["chunk_id"] for c in paper["chunks"]]
+            if i:
+                assert chunk_ids == original_ids
+            else:
+                original_ids = chunk_ids
+
+
+def test_unconsumed_manifest_change_can_be_reversed_on_a_detached_producer(tmp_path):
+    import json
+    from litkit.retrieval import get_paper
+
+    archive = write_tar(tmp_path / "a.tar", {"valid/x.xml": jats(pmcid="PMC42", title="Report")})
+    build = Build(tmp_path / "sqlite", archive)
+    sidecar = tmp_path / "workspace.json"
+    with closing(init_db(build.root / "litkit.sqlite3")) as main:
+        build.run()
+        merge_shard_databases(main, delete_after_merge=True, segment_dir=build.segments)
+        build.ingest_merged(main)
+        for flag in (True, False):
+            sidecar.write_text(json.dumps({"articles": {"valid/x.xml": {"retracted": flag}}}))
+            assert build.run(publication_manifest=sidecar)[2:] == (0, 0)
+        merge_shard_databases(main, delete_after_merge=True, segment_dir=build.segments)
+        assert get_paper("PMC42", conn=main)["retracted"] is False
