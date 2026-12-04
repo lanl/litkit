@@ -10,6 +10,8 @@ This module handles the consumer side of the producer-consumer workflow:
 
 from __future__ import annotations
 
+from collections import Counter
+
 import os
 import sqlite3
 import sys
@@ -168,6 +170,20 @@ def remove_obsolete_chunks(conn, index, path, faiss_lock, db_lock, lock_factory)
             conn.executemany("DELETE FROM obsolete_chunk_vectors WHERE id=?", ((i,) for i in ids))
 
 
+def mark_duplicate_paper_vectors(conn, index):
+    """A legacy graph can contain both the old and current input under one label."""
+    if not isinstance(index, faiss.IndexIDMap2):
+        return False
+    counts = Counter(map(int, faiss.vector_to_array(index.id_map)))
+    duplicates = [(i,) for i, count in counts.items() if count > 1]
+    if not duplicates:
+        return False
+    conn.execute("CREATE TABLE IF NOT EXISTS merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
+    conn.executemany("INSERT OR IGNORE INTO merged_paper_revisions VALUES (?)", duplicates)
+    conn.executemany("UPDATE papers SET in_index=0 WHERE id=?", duplicates)
+    return True
+
+
 def retire_stale_vectors(conn, index, kind, index_path, faiss_lock, db_lock, lock_factory):
     """Remove the vectors of revised rows that wait for a new one, in one pass per index.
 
@@ -294,6 +310,8 @@ def ingest_paper_segments(
     if FileLock is None:
         from litkit.concurrent.locking import FileLock as _FileLock
         FileLock = partial(_FileLock, db_lock_path=db_lock_path, faiss_lock_path=faiss_lock_path)
+    with (FileLock(db_lock_path) if db_lock_path else nullcontext()), conn:
+        mark_duplicate_paper_vectors(conn, paper_index)
     paper_index = retire_stale_vectors(conn, paper_index, "papers", paper_index_path, faiss_lock_path,
                                        db_lock_path, FileLock)
     candidates = _glob_segment_files(Path(outdir), "papers")

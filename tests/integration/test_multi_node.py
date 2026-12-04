@@ -684,6 +684,38 @@ def test_reconcile_repairs_worker_revision_and_legacy_graph(isolated_env, tmp_pa
             assert sorted(faiss.vector_to_array(saved.id_map)) == ids
 
 
+def test_consumer_detects_duplicate_labels_and_rejects_a_stale_body(tmp_path, isolated_env):
+    ws = isolated_env
+    tars = tmp_path / "incoming"
+    tars.mkdir()
+    segments = tmp_path / "segments"
+    fields = next(iter(CORPUS.values()))
+    write_tar(tars / "a.tar", {"a.xml": jats(**fields)})
+    _ok(litkit(ws, "--faiss-writer", "--init-indices-only", *INDEXES))
+    _ok(_one_shard_producer(ws, tars, segments))
+    old = next(segments.glob("chunk_seg_*.npz"))
+    saved = tmp_path / old.name
+    shutil.copyfile(old, saved)
+    consume = ["--faiss-writer", "--consume-only", "--embed-outdir", str(segments), *INDEXES]
+    _ok(litkit(ws, *consume))
+
+    path = ws / "indices" / "papers.faiss"
+    index = faiss.read_index(str(path))
+    index.add_with_ids(-index.reconstruct(1).reshape(1, -1), np.array([1], dtype="int64"))
+    faiss.write_index(index, str(path))
+    write_tar(tars / "b.tar", {"b.xml": jats(**dict(fields, paragraphs=["Replacement " * 40]))})
+    _ok(litkit(ws, "--update", "--tar-dir", str(tars), *INDEXES))
+    shutil.copyfile(saved, old)
+    (segments / "producer_0.done").touch()
+    failed = litkit(ws, *consume)
+    assert failed.returncode != 0 and "--reconcile-only" in failed.stderr
+    assert faiss.read_index(str(path)).ntotal == 0
+    with sqlite3.connect(ws / "sqlite" / "litkit.sqlite3") as db:
+        assert db.execute("SELECT in_index FROM chunks WHERE ord=0").fetchone() == (0,)
+    _ok(litkit(ws, "--faiss-writer", "--reconcile-only", *INDEXES))
+    assert _vectors_match_text(ws) == {"papers": [], "chunks": []}
+
+
 def _encoded(ws, *args):
     """Run the CLI and count the texts the fake embedders encode."""
     counting = """
