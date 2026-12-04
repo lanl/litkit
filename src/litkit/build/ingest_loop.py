@@ -52,7 +52,7 @@ from litkit.db import (
 from litkit.build.publication import BatchPublication
 from litkit.db.connection import batch_transaction, commit_transaction
 from litkit.db.handoff import completed_checkpoint, merged_checkpoints, readable_database
-from litkit.db.queries import available_citation_ids
+from litkit.db.queries import available_citation_ids, consolidate_owners, linked_owners
 from litkit.db.publication import read_publication
 from litkit.db.schema import ensure_in_index_columns, ensure_paper_embedding_column
 from litkit.db.sharding import producer_shard_lock
@@ -286,6 +286,7 @@ def process_tar_files(
 
     replaced_papers: set[int] = set()
     replaced_chunks: set[int] = set()
+    retired_papers: set[int] = set()
     revised_shard_papers: set[int] = set()
 
     def flush_batch(tar: str, members: int) -> None:
@@ -300,6 +301,10 @@ def process_tar_files(
         pids, texts, doc_ids = dedupe_papers_with_doc_ids(
             paper_ids_buf, paper_texts_buf, paper_doc_ids_buf, keep_last=True
         )
+        if retired_papers:
+            survivors = [(i, t, d) for i, t, d in zip(pids, texts, doc_ids, strict=True)
+                         if i not in retired_papers]
+            pids, texts, doc_ids = ([row[k] for row in survivors] for k in range(3))
         cids, passages, parents, ords = dedupe_chunks_with_doc_ids(
             chunk_ids_buf, chunk_texts_buf, chunk_paper_doc_ids_buf, chunk_ords_buf
         )
@@ -414,6 +419,7 @@ def process_tar_files(
             chunk_ords_buf,
         ):
             buf.clear()
+        retired_papers.clear()
         replaced_papers.clear()
         replaced_chunks.clear()
         revised_shard_papers.clear()
@@ -569,6 +575,12 @@ def process_tar_files(
 
                     # Content-addressed doc_id: use DB's canonical doc_id when reusing
                     # an existing paper row.
+                    local_link = linked_owners(cur, pmid, pmcid, meta.get("doi"))
+                    main_link = linked_owners(merged, pmid, pmcid, meta.get("doi"))
+                    retired = None
+                    if local_link:
+                        retired = consolidate_owners(cur, local_link,
+                                                     queue_vectors=not (faiss_writer or embed_producer))
                     existing_row = _find_paper(cur, pmcid, pmid, f)
                     canonical = None
                     if existing_row is None and merged is not None:
@@ -602,7 +614,7 @@ def process_tar_files(
                     else:
                         canon_doc_id = canonical[0] if canonical and canonical[0] else f
                     shard_revision = embed_producer and (existing_row is not None or canonical is not None)
-                    if shard_revision:
+                    if shard_revision and not (local_link or main_link):
                         pmid, pmcid = available_citation_ids(canon_doc_id, pmid, pmcid, cur, merged)
                     if not existing_row:
                         cur.execute(
@@ -637,7 +649,7 @@ def process_tar_files(
                                 (pid,),
                             ).fetchone()
                             previous_text = prior[0] if prior else None
-                        reuse_embedding = previous_text == ta_ab
+                        reuse_embedding = previous_text == ta_ab and retired is None
                         old_ids = [row[0] for row in cur.execute(
                             "SELECT id FROM chunks WHERE paper_id=?", (pid,)
                         )]
@@ -662,7 +674,7 @@ def process_tar_files(
                         paper_texts_buf.append(ta_ab)
                         paper_doc_ids_buf.append(canon_doc_id)
                     if existing_row or shard_revision:
-                        if not shard_revision:
+                        if not shard_revision and not local_link:
                             pmid, pmcid = available_citation_ids(canon_doc_id, pmid, pmcid, cur, merged)
                         cur.execute(
                             "UPDATE papers SET title=?, abstract=?, source_path=?, embedding_text=?, "
@@ -715,6 +727,12 @@ def process_tar_files(
                     # ---------- END INGEST BODY ----------
 
                     conn.execute("RELEASE SAVEPOINT member_sp")
+                    if retired:
+                        loser, obsolete = retired
+                        retired_papers.add(loser)
+                        replaced_papers.add(loser)
+                        replaced_chunks.update(obsolete)
+                        revised_shard_papers.discard(loser)
                     if existing_row and not reuse_embedding:
                         # A saved ID alone cannot distinguish two revisions after restart.
                         replaced_papers.add(pid)

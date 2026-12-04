@@ -73,6 +73,59 @@ def register_file(
     )
 
 
+def linked_owners(reader, pmid, pmcid, doi=None):
+    """Verify a supplied identifier pair before changing either established owner."""
+    if reader is None or not pmid or not pmcid:
+        return None
+    rows = reader.execute(
+        "SELECT id,doc_id,pmid,pmcid FROM papers WHERE (pmid=? AND pmid<>'') "
+        "OR (pmcid=? AND pmcid<>'')", (pmid, pmcid)
+    ).fetchall()
+    conflict = any((r[2] and r[2] != pmid) or (r[3] and r[3] != pmcid) for r in rows)
+    if len(rows) == 2 and "doi" in {r[1] for r in reader.execute("PRAGMA table_info(papers)")}:
+        dois = {str(value).strip().casefold() for (value,) in reader.execute(
+            "SELECT doi FROM papers WHERE id IN (?,?)", (rows[0][0], rows[1][0])
+        ) if value}
+        if doi:
+            dois.add(doi.strip().casefold())
+        conflict |= len(dois) > 1
+    if conflict:
+        raise ValueError(f"Conflicting citation metadata for PMID {pmid}, PMCID {pmcid}. "
+                         f"Review the existing paper records {rows!r}.")
+    if len(rows) == 2:
+        return tuple(sorted(rows, key=lambda r: r[3] != pmcid))
+    return None
+
+
+def consolidate_owners(cur, owners, *, queue_vectors):
+    """Move file history to the PMCID owner and retire the PMID-only revision."""
+    keep, drop = owners
+    winner, loser = keep[0], drop[0]
+    obsolete = [r[0] for r in cur.execute("SELECT id FROM chunks WHERE paper_id=?", (loser,))]
+    cur.execute("CREATE TABLE IF NOT EXISTS paper_doc_aliases (doc_id TEXT PRIMARY KEY, paper_id INTEGER NOT NULL)")
+    cur.execute("UPDATE paper_doc_aliases SET paper_id=? WHERE paper_id=?", (winner, loser))
+    if drop[1]:
+        cur.execute("INSERT OR REPLACE INTO paper_doc_aliases VALUES (?,?)", (drop[1], winner))
+    cur.execute("UPDATE files SET paper_id=? WHERE paper_id=?", (winner, loser))
+    if queue_vectors:
+        cur.execute("CREATE TABLE IF NOT EXISTS obsolete_paper_vectors (id INTEGER PRIMARY KEY)")
+        cur.execute("INSERT OR IGNORE INTO obsolete_paper_vectors VALUES (?)", (loser,))
+        cur.execute("CREATE TABLE IF NOT EXISTS obsolete_chunk_vectors (id INTEGER PRIMARY KEY)")
+        cur.executemany("INSERT OR IGNORE INTO obsolete_chunk_vectors VALUES (?)", ((i,) for i in obsolete))
+    for table in ("producer_revisions", "merged_paper_revisions"):
+        if cur.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+            cur.execute(f"DELETE FROM {table} WHERE paper_id=?", (loser,))
+    # Preserve citation metadata supplied by only one earlier archive. A newer
+    # verified revision can replace these values through the regular update path.
+    for column in ("doi", "year", "authors", "journal"):
+        cur.execute(f"UPDATE papers SET {column}=COALESCE(NULLIF({column},''), "
+                    f"(SELECT {column} FROM papers WHERE id=?)) WHERE id=?", (loser, winner))
+    cur.execute("DELETE FROM chunks WHERE paper_id=?", (loser,))
+    cur.execute("DELETE FROM papers WHERE id=?", (loser,))
+    cur.execute("UPDATE papers SET pmid=? WHERE id=?", (drop[2], winner))
+    return loser, obsolete
+
+
 def available_citation_ids(doc_id, pmid, pmcid, *readers):
     """Keep an established identifier with its owner when an archive links two records."""
     def available(column, value):
@@ -114,7 +167,10 @@ def preload_paper_id_map(conn: sqlite3.Connection) -> dict[str, int]:
     cur = conn.cursor()
     # A producer's original doc_id may be an alternate archive path after two
     # shards independently encounter the same PMID or PMCID. Canonical IDs win.
-    cur.execute("""
+    aliases = ""
+    if cur.execute("SELECT 1 FROM sqlite_master WHERE name='paper_doc_aliases'").fetchone():
+        aliases = "SELECT doc_id,paper_id FROM paper_doc_aliases UNION ALL "
+    cur.execute(aliases + """
         SELECT f.path, f.paper_id FROM files f JOIN papers p ON p.id=f.paper_id WHERE f.path<>p.doc_id
         UNION ALL SELECT doc_id, id FROM papers
     """)

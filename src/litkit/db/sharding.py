@@ -15,7 +15,7 @@ from litkit.concurrent.locking import FileLock
 from litkit.db.connection import commit_transaction, rollback_transaction
 from litkit.db.handoff import consumed_output, finish_handoff, merged_checkpoints, readable_database, staged_shards, verify_checkpoint_revision, verify_output_markers
 from litkit.db.publication import unpublished_shards
-from litkit.db.queries import available_citation_ids
+from litkit.db.queries import available_citation_ids, consolidate_owners, linked_owners
 from litkit.db.schema import (
     DEFAULT_STAGE1_MODE,
     ensure_in_index_columns,
@@ -386,6 +386,20 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                       )
                 """)
                 
+                # A newly supplied pair may bridge two previously independent
+                # main rows. This merge transaction also journals their vector IDs.
+                bridges = main_cur.execute(f"""
+                    SELECT s.pmid,s.pmcid,{p_cols['doi'].replace('p.', 's.')}
+                    FROM {shard_alias}.papers s
+                    JOIN papers a ON a.pmid=s.pmid AND a.pmid<>''
+                    JOIN papers b ON b.pmcid=s.pmcid AND b.pmcid<>''
+                    WHERE a.id<>b.id
+                """).fetchall()
+                for pmid, pmcid, doi in bridges:
+                    owners = linked_owners(main_cur, pmid, pmcid, doi)
+                    if owners:
+                        consolidate_owners(main_cur, owners, queue_vectors=True)
+
                 # 2) BULK MERGE CHUNKS
                 # Create temp table to map shard paper_id -> main paper_id
                 main_cur.execute(f"DROP TABLE IF EXISTS {temp_map_table}")
@@ -445,6 +459,12 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                     JOIN {temp_map_table} pm ON pm.shard_pid = sf.paper_id
                 """)
                 
+                if main_cur.execute(f"SELECT 1 FROM {shard_alias}.sqlite_master WHERE name='paper_doc_aliases'").fetchone():
+                    main_cur.execute("CREATE TABLE IF NOT EXISTS paper_doc_aliases (doc_id TEXT PRIMARY KEY, paper_id INTEGER NOT NULL)")
+                    main_cur.execute(f"""INSERT OR REPLACE INTO paper_doc_aliases
+                        SELECT a.doc_id, m.main_pid FROM {shard_alias}.paper_doc_aliases a
+                        JOIN {temp_map_table} m ON m.shard_pid=a.paper_id""")
+
                 # Drop temp table immediately after use
                 main_cur.execute(f"DROP TABLE IF EXISTS {temp_map_table}")
 

@@ -374,7 +374,7 @@ def test_producer_enriches_citation_ids_and_replaces_duplicate_ordinal(tmp_path,
 
 
 @pytest.mark.parametrize("retain", [False, True])
-def test_link_between_two_existing_papers_preserves_both_identifier_owners(
+def test_link_between_two_existing_papers_consolidates_identifier_owners(
     tmp_path, retain, capsys
 ):
     build = Build(tmp_path, tmp_path / "a.tar")
@@ -387,12 +387,13 @@ def test_link_between_two_existing_papers_preserves_both_identifier_owners(
             build.run(tar_paths=[tar])
             merge_shard_databases(db, delete_after_merge=not retain, segment_dir=build.segments)
             build.ingest_merged(db)
-        assert "PMID 123 is already assigned" in capsys.readouterr().err
+        assert "PMID 123 is already assigned" not in capsys.readouterr().err
         assert db.execute(
             "SELECT pmid, pmcid, title, in_index FROM papers ORDER BY id"
-        ).fetchall() == [("123", "", "Edition 0", 1), ("", "PMC42", "Edition 2", 1)]
+        ).fetchall() == [("123", "PMC42", "Edition 2", 1)]
         assert db.execute("SELECT COUNT(*) FROM files").fetchone() == (3,)
-        assert faiss_load(build.paper_path).ntotal == faiss_load(build.chunk_path).ntotal == 2
+        assert db.execute("SELECT COUNT(DISTINCT paper_id) FROM files").fetchone() == (1,)
+        assert faiss_load(build.paper_path).ntotal == faiss_load(build.chunk_path).ntotal == 1
 
 
 def test_throttled_backfill_embeds_each_row_once_and_recovers_unsaved_batches(
@@ -1465,3 +1466,46 @@ def test_resume_retries_interrupted_staging_cleanup(tmp_path, archive, monkeypat
     assert build.run()[2:] == (1, 2)
     assert not list(build.segments.glob(".litkit-batch-*"))
     assert [len(ids) for ids, _ in build.consume()] == [3, 6]
+
+
+def test_linked_identifiers_replace_buffered_rows_and_retry_after_failure(tmp_path, monkeypatch):
+    archive = tmp_path / "together.tar"
+    write_tar(archive, [
+        ("first.xml", jats(pmid="17", title="Earlier row")),
+        ("second.xml", jats(pmcid="PMC23", title="Independent row")),
+        ("both.xml", jats(pmid="17", pmcid="PMC23", title="Verified revision")),
+    ])
+    build = Build(tmp_path / "writer", archive, producer=False)
+    with monkeypatch.context() as fault:
+        def interrupt(*args, **kw):
+            raise InjectedFailure
+        fault.setattr("litkit.build.ingest_loop._stage_index", interrupt)
+        with pytest.raises(InjectedFailure):
+            build.run()
+    papers, chunks, *_ = build.run()
+    with closing(init_db(build.db)) as db:
+        assert db.execute("SELECT pmid,pmcid FROM papers").fetchall() == [("17", "PMC23")]
+        assert db.execute("SELECT COUNT(*),COUNT(DISTINCT paper_id) FROM files").fetchone() == (3, 1)
+        for table, index in [("papers", papers), ("chunks", chunks)]:
+            [(row_id,)] = db.execute(f"SELECT id FROM {table}").fetchall()
+            assert faiss.vector_to_array(index.id_map).tolist() == [row_id]
+            np.testing.assert_allclose(index.reconstruct(row_id), FakeEmbedder().encode(["Verified revision"])[0], atol=1e-6)
+
+
+def test_conflicting_dois_do_not_consolidate_existing_papers(tmp_path):
+    archive = tmp_path / "initial.tar"
+    def article(doi, **fields):
+        return jats(title=doi, **fields).replace(
+            "<article-meta>", f'<article-meta><article-id pub-id-type="doi">{doi}</article-id>')
+    write_tar(archive, {"a.xml": article("10.1/one", pmid="17"),
+                        "b.xml": article("10.1/two", pmcid="PMC23")})
+    build = Build(tmp_path / "writer", archive, producer=False)
+    build.run()
+    new = tmp_path / "bridge.tar"
+    write_tar(new, {"link.xml": article("10.1/two", pmid="17", pmcid="PMC23")})
+    with pytest.raises(ValueError, match="Conflicting citation metadata.*PMID 17, PMCID PMC23"):
+        build.run(tar_paths=[new], strict_ingest=True)
+    with closing(init_db(build.db)) as db:
+        assert db.execute("SELECT pmid,pmcid,doi FROM papers ORDER BY id").fetchall() == [
+            ("17", "", "10.1/one"), ("", "PMC23", "10.1/two")]
+        assert db.execute("SELECT COUNT(*) FROM files").fetchone() == (2,)

@@ -24,7 +24,7 @@ from litkit.index import (
     report_faiss_index,
 )
 from litkit.index.ids import copy_hnsw_without_ids
-from litkit.segments.ingest import mark_duplicate_paper_vectors, remove_obsolete_chunks
+from litkit.segments.ingest import mark_duplicate_paper_vectors, remove_obsolete_vectors
 from litkit.db import mark_in_index, flush_pending_marks
 from litkit.db.schema import get_stage1_mode, paper_embedding_input
 from litkit.progress import eprint
@@ -69,7 +69,11 @@ def backfill_unindexed_vectors(
     """
     cur = conn.cursor()
     paper_rows = f"SELECT p.id, {paper_embedding_input(conn)} FROM papers p"
-    remove_obsolete_chunks(conn, chunk_index, chunk_index_path, faiss_lock_path, db_lock_path, FileLock)
+    if paper_index is not None and paper_index_path is not None:
+        remove_obsolete_vectors(conn, paper_index, paper_index_path, faiss_lock_path, db_lock_path,
+                                FileLock, "obsolete_paper_vectors")
+    remove_obsolete_vectors(conn, chunk_index, chunk_index_path, faiss_lock_path, db_lock_path,
+                            FileLock, "obsolete_chunk_vectors")
     targets = []
     if paper_embedder is not None and paper_index is not None and paper_index_path is not None:
         targets.append(("papers", paper_rows, paper_index, paper_index_path, paper_embedder, paper_bs))
