@@ -92,15 +92,16 @@ def test_add_with_ids_dedup_adds_to_hnsw(unit_vectors):
     assert found.ravel().tolist() == [10, 20, 30]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#7: HNSW re-add duplicates")
 def test_add_with_ids_dedup_does_not_duplicate_in_hnsw(unit_vectors):
     X = unit_vectors(4, DIM)
     index = faiss.IndexIDMap2(hnsw_index(DIM))
     add_with_ids_dedup(index, [1, 2, 3], X[:3])
-    add_with_ids_dedup(index, [2], X[3:4])
-    if faiss_present_ids(index) != {1, 2, 3}:
-        raise RuntimeError(f"IDs changed: {faiss_present_ids(index)}")  # not the #7 symptom
+    added, ids = add_with_ids_dedup(index, [2, 2], X[2:4])
+    assert (added, ids.tolist()) == (1, [2])
+    assert faiss_present_ids(index) == {1, 2, 3}
     assert index.ntotal == 3
+    np.testing.assert_allclose(index.reconstruct(2), X[3], atol=1e-6)
+    np.testing.assert_allclose(index.reconstruct(3), X[2], atol=1e-6)
 
 
 def test_safe_remove_ids(unit_vectors, capsys):

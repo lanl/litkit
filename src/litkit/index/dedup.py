@@ -6,8 +6,8 @@ from __future__ import annotations
 import faiss
 import numpy as np
 
-from litkit.index.introspection import faiss_present_ids
-from litkit.index.ids import make_id_selector, safe_remove_ids
+from litkit.index.introspection import faiss_present_ids, kind_and_core
+from litkit.index.ids import copy_hnsw_without_ids, make_id_selector, safe_remove_ids
 
 
 def add_with_ids_dedup(
@@ -38,6 +38,8 @@ def add_with_ids_dedup(
     # Ensure float32 and contiguous
     X = np.ascontiguousarray(X.astype("float32"))
     
+    if X.ndim != 2 or X.shape != (len(ids), index.d):
+        raise ValueError("Vector shape must match the number of IDs and the FAISS dimension")
     # Normalize for inner product = cosine similarity
     faiss.normalize_L2(X)
     
@@ -48,6 +50,18 @@ def add_with_ids_dedup(
     if not isinstance(index, faiss.IndexIDMap2):
         index = faiss.IndexIDMap2(index)
     
+    if not skip_dedup:
+        last = {int(label): pos for pos, label in enumerate(ids_arr)}
+        if len(last) != len(ids_arr):
+            positions = list(last.values())
+            ids_arr, X = ids_arr[positions], X[positions]
+        if kind_and_core(index)[0] == "hnsw":
+            # HNSW cannot delete a node. Rebuild the graph only for replacements.
+            labels = faiss.rev_swig_ptr(index.id_map.data(), index.ntotal) if index.ntotal else []
+            if len(labels) and np.isin(labels, ids_arr).any():
+                copy_hnsw_without_ids(faiss.clone_index(index), index, set(last))
+            skip_dedup = True
+
     try:
         # Remove existing IDs first (dedup) unless explicitly skipped
         # skip_dedup=True is safe for --rebuild mode (index starts empty)
