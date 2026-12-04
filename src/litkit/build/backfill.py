@@ -9,6 +9,7 @@ Functions:
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -143,6 +144,15 @@ def reconcile_sqlite_flags_with_faiss(
         if present is None:
             resets.append(0)
             continue
+        if table == "papers" and len(present) < index.ntotal and isinstance(index, faiss.IndexIDMap2):
+            # Older builds could append another graph node with the same label.
+            # Re-embed the current SQLite input for every ambiguous label.
+            counts = Counter(map(int, faiss.vector_to_array(index.id_map)))
+            duplicates = [(i,) for i, count in counts.items() if count > 1]
+            cur.execute("CREATE TABLE IF NOT EXISTS merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
+            cur.executemany("INSERT OR IGNORE INTO merged_paper_revisions VALUES (?)", duplicates)
+            cur.executemany("UPDATE papers SET in_index=0 WHERE id=?", duplicates)
+            revised = True
         missing = [i for i, in cur.execute(f"SELECT id FROM {table} WHERE in_index=1") if i not in present]
         # After merging a revision, the numeric ID can still refer to the
         # previous vector. Only a saved replacement may mark these rows.

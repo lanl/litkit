@@ -645,6 +645,16 @@ def process_tar_files(
                         if not reuse_embedding:
                             cur.execute("UPDATE papers SET in_index=0 WHERE id=?", (pid,))
 
+                    if existing_row and not (embed_producer or faiss_writer):
+                        # The SQLite-only worker cannot publish FAISS changes. Record
+                        # retirements in the same transaction as their replacements.
+                        if not reuse_embedding:
+                            cur.execute("CREATE TABLE IF NOT EXISTS merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
+                            cur.execute("INSERT OR IGNORE INTO merged_paper_revisions VALUES (?)", (pid,))
+                        if old_ids:
+                            cur.execute("CREATE TABLE IF NOT EXISTS obsolete_chunk_vectors (id INTEGER PRIMARY KEY)")
+                            cur.executemany("INSERT OR IGNORE INTO obsolete_chunk_vectors VALUES (?)", ((i,) for i in old_ids))
+
                     db_register_file(cur, str(f), pid, st)
                     # Another shard may have installed a different version
                     # since this retained shard last embedded the paper.

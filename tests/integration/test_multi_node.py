@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 import faiss
+import numpy as np
 import pytest
 
 from conftest import CORPUS, downgrade_to_0_3_33, jats, write_tar
@@ -653,6 +654,34 @@ def test_writer_killed_before_its_throttled_save_keeps_a_revision_vector(
         "papers": [],
         "chunks": [],
     }
+
+
+@pytest.mark.parametrize("old_duplicate", [False, True])
+def test_reconcile_repairs_worker_revision_and_legacy_graph(isolated_env, tmp_path, old_duplicate):
+    ws = isolated_env
+    tars = tmp_path / "incoming"
+    tars.mkdir()
+    fields = next(iter(CORPUS.values()))
+    write_tar(tars / "a.tar", {"a.xml": jats(**fields)})
+    indexes = ["--chunks-index", "flat", "--papers-index", "hnsw"]
+    _ok(litkit(ws, "--rebuild", "--faiss-writer", "--tar-dir", str(tars), *indexes))
+    if old_duplicate:
+        path = ws / "indices" / "papers.faiss"
+        index = faiss.read_index(str(path))
+        # A pre-fix graph can contain a stale node under a current paper ID.
+        index.add_with_ids(-index.reconstruct(1).reshape(1, -1), np.array([1], dtype="int64"))
+        faiss.write_index(index, str(path))
+    else:
+        revision = dict(fields, title="Revised article", paragraphs=["Replacement passage " * 15])
+        write_tar(tars / "b.tar", {"b.xml": jats(**revision)})
+        _ok(litkit(ws, "--update", "--tar-dir", str(tars), *indexes))
+    _ok(litkit(ws, "--faiss-writer", "--reconcile-only", *indexes))
+    assert _vectors_match_text(ws) == {"papers": [], "chunks": []}
+    with sqlite3.connect(ws / "sqlite" / "litkit.sqlite3") as conn:
+        for table in ("papers", "chunks"):
+            ids = [r[0] for r in conn.execute(f"SELECT id FROM {table} ORDER BY id")]
+            saved = faiss.read_index(str(ws / "indices" / f"{table}.faiss"))
+            assert sorted(faiss.vector_to_array(saved.id_map)) == ids
 
 
 def _encoded(ws, *args):
