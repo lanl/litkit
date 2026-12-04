@@ -131,6 +131,9 @@ def test_fetched_passages_are_verified_cached_and_reused_in_full_rebuild(
     assert calls == ["PMC31"]
     empty = tmp_path / "missing"
     empty.mkdir()
+    # Existing caches predate the download checksums. A complete match against
+    # the release's paper and passage hashes still permits an offline restore.
+    next(cache.glob("*/*.sha256")).unlink()
     restored = tmp_path / "restored"
     monkeypatch.setattr(
         articles, "load_model", lambda *_: pytest.fail("a verified cached article loaded a model")
@@ -158,10 +161,25 @@ def test_on_demand_never_returns_drifted_text_or_excluded_license(
     for code in ("by", "by-nc"):
         response = licensed_article("PMC31", "Black coffee", code, "Replacement body.")
         result = search_vectors(
-            release, "coffee", limit=5, cache=tmp_path / code, fetch=lambda _, xml=response: xml.encode()
+            release,
+            "coffee",
+            limit=5,
+            cache=tmp_path / code,
+            fetch=lambda _, xml=response: xml.encode(),
         )
         assert all("Replacement" not in hit["text"] for hit in result["passages"])
         assert result["unavailable"] and len(result["passages"]) == (1 if code == "by" else 0)
+        if code == "by":
+            assert (
+                search_vectors(
+                    release,
+                    "coffee",
+                    limit=5,
+                    cache=tmp_path / code,
+                    fetch=lambda _: pytest.fail("Unmodified remote drift was fetched again"),
+                )
+                == result
+            )
 
 
 def test_restore_refuses_corrupt_release_without_publishing_workspace(tmp_path, portable_source):
@@ -177,8 +195,9 @@ def test_restore_refuses_corrupt_release_without_publishing_workspace(tmp_path, 
     assert not output.exists()
 
 
+@pytest.mark.parametrize("well_formed", [False, True])
 def test_corrupt_cached_xml_is_recovered_online_and_reported_offline(
-    tmp_path, portable_source, monkeypatch
+    tmp_path, portable_source, monkeypatch, well_formed
 ):
     from conftest import FakeEmbedder
     from litkit.portable import articles
@@ -204,7 +223,11 @@ def test_corrupt_cached_xml_is_recovered_online_and_reported_offline(
     options = dict(cache=cache, limit=10, fetch=fetch)
     original = search_vectors(release, "navigation", **options)
     bad = next(cache.glob("*/*.xml"))
-    bad.write_bytes(b"<article")
+    bad.write_bytes(
+        bad.read_bytes().replace(b"Private passage", b"Damaged passage")
+        if well_formed
+        else b"<article"
+    )
     empty = tmp_path / "empty"
     empty.mkdir()
     result = rebuild_from_vectors(release, empty, tmp_path / "restored", cache=cache)
@@ -244,6 +267,90 @@ def test_restore_uses_verified_surviving_alias(tmp_path, monkeypatch):
     )
     report = rebuild_from_vectors(release, sources, tmp_path / "restored")
     assert report["missing_sources"] == ["latest.tar"] and not report["missing_papers"]
+
+
+@pytest.mark.parametrize("metadata_only", [False, True])
+def test_repeated_member_name_restores_the_published_edition(tmp_path, monkeypatch, metadata_only):
+    from test_build_and_query import _ok, litkit
+
+    from litkit.portable import articles
+    from litkit.portable.restore import rebuild_from_vectors
+
+    sources, workspace = tmp_path / "sources", tmp_path / "original"
+    sources.mkdir()
+    title = "Published study"
+    first_title = title if metadata_only else "Earlier report"
+    first = licensed_article("PMC31", first_title, "by", "An observation.")
+    last = licensed_article("PMC31", title, "by-nc", "An observation.")
+    write_tar(sources / "papers.tar", [("same.xml", first), ("same.xml", last)])
+    _ok(
+        litkit(
+            workspace,
+            "--build-only",
+            "--faiss-writer",
+            "--tar-dir",
+            str(sources),
+            "--papers-index",
+            "flat",
+            "--chunks-index",
+            "flat",
+        )
+    )
+    release, restored = tmp_path / "release", tmp_path / "restored"
+    export_vectors(workspace, release, settings=MODELS)
+    monkeypatch.setattr(
+        articles, "load_model", lambda *_: pytest.fail("Matching archive needed embeddings")
+    )
+    assert not any(rebuild_from_vectors(release, sources, restored).values())
+    for ws in (workspace, restored):
+        with closing(sqlite3.connect(ws / "sqlite/litkit.sqlite3")) as db:
+            assert db.execute("SELECT title,license FROM papers").fetchall() == [
+                (title, "CC-BY-NC-4.0")
+            ]
+
+
+def test_on_demand_tries_other_identifier_after_valid_but_changed_xml(tmp_path, monkeypatch):
+    from test_build_and_query import _ok, litkit
+
+    from conftest import FakeEmbedder, jats, pubmed_xml
+    from litkit.portable import articles
+    from litkit.portable.search import search_vectors
+
+    sources, workspace = tmp_path / "sources", tmp_path / "original"
+    sources.mkdir()
+    # A JATS abstract-only record can also be reproduced from its PubMed citation.
+    title, abstract = "A current title", "Time series in cells."
+    original = jats(pmid="718", pmcid="PMC31", title=title, abstract=abstract)
+    write_tar(sources / "papers.tar", {"one.xml": original})
+    _ok(
+        litkit(
+            workspace,
+            "--build-only",
+            "--faiss-writer",
+            "--tar-dir",
+            str(sources),
+            "--papers-index",
+            "flat",
+            "--chunks-index",
+            "flat",
+        )
+    )
+    release = tmp_path / "release"
+    export_vectors(workspace, release, settings=MODELS)
+    monkeypatch.setattr(articles, "load_model", lambda *_: FakeEmbedder())
+    called = []
+
+    def fetch(identifier):
+        called.append(identifier)
+        if identifier == "PMC31":
+            return original.replace(title, "A different title").encode()
+        return pubmed_xml("718", title, abstract).encode()
+
+    options = dict(cache=tmp_path / "cache", fetch=fetch)
+    hits = search_vectors(release, "cells", **options)
+    assert {h["text"] for h in hits["passages"]} == {abstract, f"{title} {abstract}"}
+    assert not hits["unavailable"] and called == ["PMC31", "718"]
+    assert search_vectors(release, "cells", **options) == hits and len(called) == 2
 
 
 def test_pmids_without_pmc_full_text_can_be_fetched_and_cached(tmp_path, monkeypatch):
@@ -320,6 +427,7 @@ def test_fetched_text_reports_its_current_license_and_retraction(
 
 def test_restore_rejects_incorrect_index_dimensions(tmp_path, portable_source):
     import json
+
     from litkit.portable.restore import rebuild_from_vectors
 
     workspace, sources = portable_source
@@ -332,3 +440,20 @@ def test_restore_rejects_incorrect_index_dimensions(tmp_path, portable_source):
     with pytest.raises(ValueError, match="metadata disagrees"):
         rebuild_from_vectors(release, sources, restored)
     assert not restored.exists()
+
+
+def test_cached_search_validates_changed_index_metadata_before_returning_empty(
+    tmp_path, portable_source
+):
+    import json
+
+    from litkit.portable.search import search_vectors, verified_manifest
+
+    workspace, _ = portable_source
+    release, cache = tmp_path / "release", tmp_path / "cache"
+    manifest = export_vectors(workspace, release, settings=MODELS)
+    verified_manifest(release, cache)
+    manifest["indices"]["chunks"]["count"] = 0
+    (release / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="metadata disagrees with chunks.faiss"):
+        search_vectors(release, "sample", cache=cache)

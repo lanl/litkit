@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import tempfile
@@ -10,6 +11,7 @@ from pathlib import Path
 from lxml import etree
 
 from litkit.build.helpers import article_passages, paper_input
+from litkit.concurrent.locking import FileLock
 from litkit.ingest.ingest import _parse_tree
 from litkit.ingest.publication_types import publication_fields, publication_source
 from litkit.portable.release import digest
@@ -111,8 +113,35 @@ def write_cache(path, raw):
         temporary.unlink(missing_ok=True)
 
 
-def verified_article(mapping, pid, meta, settings):
+def write_cached_article(path, raw):
+    # Serialize both replacements. An interrupted write is detected by the
+    # checksum before the next reader accepts the XML.
+    with FileLock(path.parent / ".article-cache.lock"):
+        write_cache(path.with_suffix(".sha256"), hashlib.sha256(raw).hexdigest().encode("ascii"))
+        write_cache(path, raw)
+
+
+def read_cached_article(path, mapping, pid, metadata, settings):
+    raw = path.read_bytes()
+    try:
+        expected = path.with_suffix(".sha256").read_bytes()
+    except FileNotFoundError:
+        expected = None
+    if expected is not None and hashlib.sha256(raw).hexdigest().encode("ascii") != expected:
+        raise ValueError("Cached article checksum mismatch")
+    meta = parse_cached(raw, metadata, settings)
+    if expected is None and not verified_article(mapping, pid, meta, settings):
+        raise ValueError("Unverified legacy cached article")
+    return raw, meta
+
+
+def article_match(mapping, pid, meta, settings):
     expected = dict(mapping.execute("SELECT ord,digest FROM passages WHERE paper_id=?", (pid,)))
     actual = {ordinal: digest(text) for ordinal, text, *_ in passages(meta, settings)}
     paper_hash = mapping.execute("SELECT digest FROM articles WHERE id=?", (pid,)).fetchone()[0]
-    return paper_hash == digest(paper_input(meta)) and expected == actual
+    complete = paper_hash == digest(paper_input(meta)) and expected == actual
+    return complete, sum(actual.get(o) == h for o, h in expected.items())
+
+
+def verified_article(mapping, pid, meta, settings):
+    return article_match(mapping, pid, meta, settings)[0]
