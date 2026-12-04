@@ -1566,3 +1566,51 @@ def test_conflicting_independent_shards_preserve_source_for_adjudication(tmp_pat
             assert db.execute("SELECT title,doi FROM papers").fetchall() == [("Study 0", "10.1/study0")]
             assert db.execute("SELECT COUNT(*) FROM files").fetchone() == (1,)
             assert other.db.is_file()
+
+
+@pytest.mark.parametrize("bridge_shard", [0, 1])
+@pytest.mark.parametrize("conflict", [False, True], ids=["matching-doi", "conflicting-doi"])
+def test_queued_partial_and_bridge_merge_in_either_order(tmp_path, bridge_shard, conflict):
+    def article(title, doi, **identifiers):
+        return jats(title=title, **identifiers).replace(
+            "<article-meta>", f'<article-meta><article-id pub-id-type="doi">{doi}</article-id>'
+        )
+
+    bridge = Build(tmp_path, tmp_path / "one.tar", shard_id=bridge_shard)
+    partial = Build(tmp_path, tmp_path / "two.tar", shard_id=1 - bridge_shard)
+    write_tar(bridge.tar, {"pmid.xml": article("Original", "10.1/a", pmid="123")})
+    write_tar(partial.tar, {"pmc.xml": article("Older", "10.1/b" if conflict else "10.1/a", pmcid="PMC42")})
+    link = tmp_path / "three.tar"
+    write_tar(link, {"bridge.xml": article("Linked revision", "10.1/a", pmid="123", pmcid="PMC42")})
+    bridge.run()
+    partial.run()
+    bridge.run(tar_paths=[link])
+
+    with closing(init_db(tmp_path / "litkit.sqlite3")) as db:
+        if conflict:
+            for _ in range(2):
+                with pytest.raises(ValueError, match="Conflicting citation metadata for PMID 123, PMCID PMC42"):
+                    merge_shard_databases(db, segment_dir=bridge.segments)
+                # Previously published data is untouched and the conflicting
+                # shard remains available for adjudication after a retry.
+                title = "Linked revision" if bridge_shard == 0 else "Older"
+                assert db.execute("SELECT title FROM papers").fetchall() == [(title,)]
+            return
+        for title in ("Linked revision", "Newer partial"):
+            if title == "Newer partial":
+                update = tmp_path / "four.tar"
+                write_tar(update, {"revised.xml": article(title, "10.1/a", pmcid="PMC42")})
+                partial.run(tar_paths=[update])
+            for _ in range(2):
+                merge_shard_databases(db, delete_after_merge=False, segment_dir=bridge.segments)
+                bridge.ingest_merged(db)
+                assert db.execute("SELECT title,pmid,pmcid,doi FROM papers").fetchall() == [
+                    (title, "123", "PMC42", "10.1/a")
+                ]
+                assert db.execute("SELECT text FROM chunks").fetchall() == [(title,)]
+                assert db.execute("SELECT COUNT(DISTINCT paper_id) FROM files").fetchone() == (1,)
+                for table, path in (("papers", bridge.paper_path), ("chunks", bridge.chunk_path)):
+                    [(row_id,)] = db.execute(f"SELECT id FROM {table}").fetchall()
+                    index = faiss_load(path)
+                    assert faiss.vector_to_array(index.id_map).tolist() == [row_id]
+                    np.testing.assert_allclose(index.reconstruct(row_id), FakeEmbedder().encode([title])[0], atol=3e-4)

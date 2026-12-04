@@ -77,12 +77,12 @@ def register_file(
 def linked_owners(reader, pmid, pmcid, doi=None, *, merged=None):
     """Verify both ends of a supplied link, including owners in the consumer DB.
 
-    Return the PMCID and PMID owners to consolidate in the writable database.
+    Return matching local owners (PMCID first) and whether the pair adds a link.
     A producer preserves the verified pair for the consumer even when one owner
     is still in an unmerged shard.
     """
     if not pmid or not pmcid:
-        return None
+        return [], False
     local = []
     records = []
     matches = []
@@ -115,9 +115,13 @@ def linked_owners(reader, pmid, pmcid, doi=None, *, merged=None):
     if inconsistent_ids or (new_link and len(dois) > 1):
         raise ValueError(f"Conflicting citation metadata for PMID {pmid}, PMCID {pmcid}. "
                          f"Review the existing paper records {records!r} and DOIs {sorted(dois)!r}.")
-    if len(local) == 2:
-        return tuple(sorted(local, key=lambda r: r[3] != pmcid))
-    return None
+    return sorted(local, key=lambda r: r[3] != pmcid), new_link
+
+
+def record_citation_link(cur, pid):
+    """Record a verified link so older one-identifier shards remain historical."""
+    cur.execute("CREATE TABLE IF NOT EXISTS paper_citation_links (paper_id INTEGER PRIMARY KEY)")
+    cur.execute("INSERT OR IGNORE INTO paper_citation_links VALUES (?)", (pid,))
 
 
 def consolidate_owners(cur, owners, *, queue_vectors):
@@ -135,7 +139,7 @@ def consolidate_owners(cur, owners, *, queue_vectors):
         cur.execute("INSERT OR IGNORE INTO obsolete_paper_vectors VALUES (?)", (loser,))
         cur.execute("CREATE TABLE IF NOT EXISTS obsolete_chunk_vectors (id INTEGER PRIMARY KEY)")
         cur.executemany("INSERT OR IGNORE INTO obsolete_chunk_vectors VALUES (?)", ((i,) for i in obsolete))
-    for table in ("producer_revisions", "merged_paper_revisions"):
+    for table in ("producer_revisions", "merged_paper_revisions", "paper_citation_links"):
         if cur.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
             cur.execute(f"DELETE FROM {table} WHERE paper_id=?", (loser,))
     # Preserve citation metadata supplied by only one earlier archive. A newer
