@@ -14,6 +14,7 @@ import multiprocessing as mp
 import signal
 import threading
 from pathlib import Path
+from queue import Empty
 
 import numpy as np
 
@@ -80,9 +81,22 @@ class EmbeddingPool:
     @staticmethod
     def _worker_main(rank: int, device: str, model_path: str, q_in, q_out):
         # Import inside worker to avoid CUDA init in parent.
-        from sentence_transformers import SentenceTransformer
+        try:
+            from sentence_transformers import SentenceTransformer
 
-        model = SentenceTransformer(model_path, device=device)
+            from .hf_local import safe_weight_options
+
+            model = SentenceTransformer(
+                model_path,
+                device=device,
+                local_files_only=True,
+                model_kwargs=safe_weight_options(Path(model_path)),
+            )
+        except Exception as exc:
+            # A failed worker must answer its queued batches so the parent can finish.
+            while (task := q_in.get()) is not None:
+                q_out.put((task[0], RuntimeError(f"Failed to load {model_path}: {exc}"), device))
+            return
         
         while True:
             task = q_in.get()
@@ -118,6 +132,8 @@ class EmbeddingPool:
 
     def encode(self, texts: list[str], batch_size: int = 64) -> np.ndarray:
         """Distribute encode() across devices and return stacked results (float32)."""
+        if self._closed:
+            raise RuntimeError("Embedding pool is closed")
         if not texts:
             return np.zeros((0, 768), dtype="float32")
 
@@ -140,8 +156,18 @@ class EmbeddingPool:
         results: dict[int, np.ndarray | Exception] = {}
         devices_used: dict[str, int] = {}  # Track device utilization
         
-        for _ in submitted:
-            tid, payload, device = self.q_out.get()
+        while len(results) < len(submitted):
+            try:
+                tid, payload, device = self.q_out.get(timeout=0.5)
+            except Empty:
+                for worker_id in submitted:
+                    process = self.workers[worker_id]
+                    if worker_id not in results and process.exitcode is not None:
+                        self.close(force=True)
+                        raise RuntimeError(
+                            f"Embedding worker {worker_id} exited with code {process.exitcode}"
+                        )
+                continue
             results[tid] = payload
             # Track which devices actually processed batches
             if not isinstance(payload, Exception):

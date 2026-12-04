@@ -147,6 +147,7 @@ For the complete list, run `litkit --help`.
 | `LITKIT_TAR_DIR` | Default tar shard directory |
 | `HF_HOME` | HuggingFace model cache location |
 | `HF_HUB_OFFLINE=1` | Force offline mode |
+| `TRANSFORMERS_USE_SAFE_TENSORS=1` | Require local safetensors weights in both paper and passage embedding loaders, including pooled workers |
 | `LITKIT_QUIET=1` | Suppress output (like `--quiet`) |
 | `LITKIT_DEBUG=1` | Enable verbose debugging |
 
