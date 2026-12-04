@@ -705,11 +705,21 @@ def test_consumer_detects_duplicate_labels_and_rejects_a_stale_body(tmp_path, is
     faiss.write_index(index, str(path))
     write_tar(tars / "b.tar", {"b.xml": jats(**dict(fields, paragraphs=["Replacement " * 40]))})
     _ok(litkit(ws, "--update", "--tar-dir", str(tars), *INDEXES))
+    # Migrated databases can lack the recorded input for both revised and
+    # unchanged papers. Hashed segments must still be verifiable.
+    with sqlite3.connect(ws / "sqlite" / "litkit.sqlite3") as db:
+        db.execute("UPDATE papers SET embedding_text=NULL")
     shutil.copyfile(saved, old)
     (segments / "producer_0.done").touch()
+    # Supply an unrelated paper segment to exercise verification of all
+    # outstanding revisions as the consumer reads it.
+    extras = tmp_path / "other"
+    extras.mkdir()
+    write_tar(extras / "other.tar", {"other.xml": jats(title="Independent study")})
+    _ok(_one_shard_producer(ws, extras, segments))
     failed = litkit(ws, *consume)
     assert failed.returncode != 0 and "--reconcile-only" in failed.stderr
-    assert faiss.read_index(str(path)).ntotal == 0
+    assert 1 not in faiss.vector_to_array(faiss.read_index(str(path)).id_map)
     with sqlite3.connect(ws / "sqlite" / "litkit.sqlite3") as db:
         assert db.execute("SELECT in_index FROM chunks WHERE ord=0").fetchone() == (0,)
     _ok(litkit(ws, "--faiss-writer", "--reconcile-only", *INDEXES))

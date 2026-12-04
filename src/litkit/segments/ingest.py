@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from collections import Counter
 
+from litkit.db.schema import paper_embedding_input
+
 import os
 import sqlite3
 import sys
@@ -83,7 +85,7 @@ def _revised_inputs(conn, kind):
     """Only revised articles need a content check across producer shards."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='merged_paper_revisions'").fetchone():
         return {}, {}
-    fields = "p.id, p.id, NULL, p.embedding_text" if kind == "papers" else "c.id, p.id, c.ord, c.text"
+    fields = f"p.id, p.id, NULL, {paper_embedding_input(conn)}" if kind == "papers" else "c.id, p.id, c.ord, c.text"
     chunks = "" if kind == "papers" else "JOIN chunks c ON c.paper_id=p.id"
     rows = conn.execute(f"SELECT {fields} FROM merged_paper_revisions r "
                         f"JOIN papers p ON p.id=r.paper_id {chunks}")
@@ -310,8 +312,9 @@ def ingest_paper_segments(
     if FileLock is None:
         from litkit.concurrent.locking import FileLock as _FileLock
         FileLock = partial(_FileLock, db_lock_path=db_lock_path, faiss_lock_path=faiss_lock_path)
-    with (FileLock(db_lock_path) if db_lock_path else nullcontext()), conn:
-        mark_duplicate_paper_vectors(conn, paper_index)
+    with FileLock(db_lock_path) if db_lock_path else nullcontext():
+        if mark_duplicate_paper_vectors(conn, paper_index):
+            conn.commit()
     paper_index = retire_stale_vectors(conn, paper_index, "papers", paper_index_path, faiss_lock_path,
                                        db_lock_path, FileLock)
     candidates = _glob_segment_files(Path(outdir), "papers")

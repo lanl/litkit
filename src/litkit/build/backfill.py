@@ -26,7 +26,7 @@ from litkit.index import (
 from litkit.index.ids import copy_hnsw_without_ids
 from litkit.segments.ingest import mark_duplicate_paper_vectors, remove_obsolete_chunks
 from litkit.db import mark_in_index, flush_pending_marks
-from litkit.db.schema import get_stage1_mode, paper_embedding_column
+from litkit.db.schema import get_stage1_mode, paper_embedding_input
 from litkit.progress import eprint
 
 if TYPE_CHECKING:
@@ -68,12 +68,7 @@ def backfill_unindexed_vectors(
         chunk_bs: Batch size for chunk embedding
     """
     cur = conn.cursor()
-    recorded_text = paper_embedding_column(conn)
-    paper_rows = (
-        f"SELECT p.id, COALESCE({recorded_text}, ("
-        "SELECT c.text FROM chunks c WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id DESC LIMIT 1"
-        "), TRIM(COALESCE(p.title,'') || ' ' || COALESCE(p.abstract,''))) FROM papers p"
-    )
+    paper_rows = f"SELECT p.id, {paper_embedding_input(conn)} FROM papers p"
     remove_obsolete_chunks(conn, chunk_index, chunk_index_path, faiss_lock_path, db_lock_path, FileLock)
     targets = []
     if paper_embedder is not None and paper_index is not None and paper_index_path is not None:
