@@ -81,10 +81,11 @@ def archive_candidates(uri, recorded):
         (path[: m.start()], path[m.end() :]) for m in re.finditer("!/", path) if m.end() < len(path)
     ]
     # A directory or an XML member may itself contain the delimiter.
-    return [pair for pair in candidates if pair[0] in recorded] or [
+    return [
         pair
         for pair in candidates
-        if pair[0]
+        if pair[0] in recorded
+        or pair[0]
         .lower()
         .endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz"))
     ]
@@ -97,11 +98,14 @@ def publisher_path(name):
 class LegacyArchives:
     """Locate ambiguous legacy members once per archive and hash the same edition."""
 
-    def __init__(self, source_root):
+    def __init__(self, source_root, records, catalog):
         self.root = Path(source_root).resolve() if source_root is not None else None
+        self.records = records
+        self.catalog = catalog
         self.locations = {}
         self.members = {}
         self.resolved = {}
+        self.checksums = {}
 
     def locations_for(self, archive):
         if archive not in self.locations:
@@ -126,26 +130,59 @@ class LegacyArchives:
             self.locations[archive] = files
         return self.locations[archive]
 
+    def inspect(self, path, member):
+        """Index names once on disk, including for multi-archive legacy workspaces."""
+        if path not in self.members:
+            if not self.members:
+                self.catalog.execute(
+                    "CREATE TEMP TABLE archive_members (archive INTEGER, member TEXT, "
+                    "PRIMARY KEY(archive, member)) WITHOUT ROWID"
+                )
+            number = len(self.members)
+            identity = archive_identity(path)
+            try:
+                with tarfile.open(path, "r|*") as handle:
+                    self.catalog.executemany(
+                        "INSERT OR IGNORE INTO archive_members VALUES (?,?)",
+                        ((number, info.name) for info in handle if info.isfile()),
+                    )
+            except tarfile.TarError as error:
+                raise ValueError(
+                    f"Cannot inspect candidate source archive {path}: {error}"
+                ) from error
+            self.members[path] = number, identity
+        number, identity = self.members[path]
+        found = self.catalog.execute(
+            "SELECT 1 FROM archive_members WHERE archive=? AND member=?", (number, member)
+        ).fetchone()
+        return identity, found is not None
+
     def member(self, uri, candidates):
-        if len(candidates) == 1:
+        if len(candidates) == 1 and (candidates[0][0] in self.records or self.root is None):
             return candidates[0]
         matches = []
         for archive, member in candidates:
-            for local in self.locations_for(archive):
+            locations = self.locations_for(archive)
+            versions = self.records.get(archive, [])
+            if versions and not locations and Path(archive).is_file():
+                locations = [Path(archive)]
+            verified_record = False
+            for local in locations:
                 path = local.resolve()
-                if path not in self.members:
-                    identity = archive_identity(path)
-                    try:
-                        with tarfile.open(path, "r:*") as handle:
-                            names = {info.name for info in handle if info.isfile()}
-                    except tarfile.TarError as error:
-                        raise ValueError(
-                            f"Cannot inspect candidate source archive {local}: {error}"
-                        ) from error
-                    self.members[path] = identity, names
-                identity, names = self.members[path]
-                if member in names:
+                identity, found = self.inspect(path, member)
+                if versions:
+                    if path not in self.checksums:
+                        self.checksums[path] = archive_checksum(path, expected=identity)
+                    if self.checksums[path] not in {(sha, size) for sha, size, _ in versions}:
+                        continue
+                    verified_record = True
+                if found:
                     matches.append((archive, member, local, identity))
+            if versions and not verified_record:
+                raise ValueError(
+                    f"Cannot identify a unique source archive for {uri!r}: "
+                    f"supply the recorded edition of {archive!r}"
+                )
         if len(matches) != 1:
             raise ValueError(f"Cannot identify a unique source archive for {uri!r}")
         archive, member, local, identity = matches[0]
@@ -154,15 +191,9 @@ class LegacyArchives:
         return archive, member
 
     def relocated_name(self, archive, name):
-        if self.root is None:
-            return name
-        local = self.resolved[archive][0] if archive in self.resolved else None
-        if local is None and not (self.root / name).is_file():
-            files = self.locations_for(archive)
-            if len(files) > 1:
-                raise ValueError(f"Cannot identify a unique source archive for {archive!r}")
-            local = files[0] if files else None
-        return local.relative_to(self.root).as_posix() if local is not None else name
+        if self.root is not None:
+            return self.resolved[archive][0].relative_to(self.root).as_posix()
+        return name
 
     def checksum(self, archive, local):
         expected = self.resolved[archive][1] if archive in self.resolved else None
@@ -325,7 +356,7 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                     f"coalesce(nullif({fields['license']},''),'unknown') IN ({placeholders})"
                 )
             where = " WHERE " + predicate if allowed else ""
-            legacy = LegacyArchives(source_root)
+            legacy = LegacyArchives(source_root, records, catalog)
             originals, selected_sources = set(), set()
             for uri, selected in db.execute(
                 f"SELECT f.path,{predicate} FROM files f JOIN papers p ON p.id=f.paper_id", allowed

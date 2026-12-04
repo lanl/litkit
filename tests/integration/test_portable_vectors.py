@@ -343,6 +343,91 @@ def test_ambiguous_relocated_legacy_archive_is_diagnosed(tmp_path, relocated_leg
     assert [archive["name"] for archive in filtered["sources"]] == ["peer/b.tar"]
 
 
+@pytest.mark.parametrize("replace_recorded", [False, True])
+def test_recorded_archive_prefix_does_not_own_a_nested_legacy_member(
+    tmp_path, relocated_legacy_archives, replace_recorded
+):
+    from litkit.portable.record import SOURCE_SCHEMA
+
+    workspace, relocated, settings = relocated_legacy_archives
+    unrelated = write_tar(relocated / "outer.tar", {"other.xml": jats(title="Other article")})
+    with closing(sqlite3.connect(workspace / "sqlite/litkit.sqlite3")) as db:
+        db.execute(SOURCE_SCHEMA)
+        db.execute(
+            "INSERT INTO build_sources VALUES(?,?,?,?)",
+            (
+                (tmp_path / "old/outer.tar").as_posix(),
+                file_hash(unrelated),
+                unrelated.stat().st_size,
+                json.dumps(settings),
+            ),
+        )
+        db.commit()
+    name = "outer.tar!/branch/a.tar"
+    release = tmp_path / "release"
+    if replace_recorded:
+        write_tar(unrelated, {"other.xml": jats(title="A later archive version")})
+        with pytest.raises(ValueError, match="supply the recorded edition"):
+            export_vectors(
+                workspace, release, settings=settings, licenses=["CC-BY-4.0"], source_root=relocated
+            )
+        assert not release.exists()
+        return
+    manifest = export_vectors(
+        workspace, release, settings=settings, licenses=["CC-BY-4.0"], source_root=relocated
+    )
+    assert [(s["name"], s["sha256"]) for s in manifest["sources"]] == [
+        (name, file_hash(relocated / name))
+    ]
+    with closing(sqlite3.connect(release / "mapping.sqlite3")) as mapping:
+        assert mapping.execute("SELECT source,member FROM files").fetchall() == [(name, "one.xml")]
+
+
+@pytest.mark.parametrize("duplicate_member", [False, True])
+def test_relocated_legacy_archive_with_an_unrelated_basename(tmp_path, duplicate_member):
+    workspace, old = tmp_path / "workspace", tmp_path / "old"
+    year = old / "2025"
+    year.mkdir(parents=True)
+    xml = jats(pmcid="PMC123", title="Selected paper")
+    write_tar(year / "papers.tar", {"selected.xml": xml})
+    _ok(
+        litkit(
+            workspace,
+            "--build-only",
+            "--faiss-writer",
+            "--tar-dir",
+            str(year),
+            "--papers-index",
+            "flat",
+            "--chunks-index",
+            "flat",
+        )
+    )
+    with closing(sqlite3.connect(workspace / "sqlite/litkit.sqlite3")) as db:
+        settings = (
+            json.loads(db.execute("SELECT settings FROM build_sources").fetchone()[0]) | MODELS
+        )
+        db.execute("DROP TABLE build_sources")
+        db.commit()
+    relocated = old.rename(tmp_path / "newroot")
+    member = "selected.xml" if duplicate_member else "other.xml"
+    write_tar(relocated / "papers.tar", {member: jats(title="Different paper")})
+    release = tmp_path / "export"
+    if duplicate_member:
+        with pytest.raises(ValueError, match="Cannot identify a unique source archive"):
+            export_vectors(workspace, release, settings=settings, source_root=relocated)
+        assert not release.exists()
+    else:
+        manifest = export_vectors(workspace, release, settings=settings, source_root=relocated)
+        assert [(s["name"], s["sha256"]) for s in manifest["sources"]] == [
+            ("2025/papers.tar", file_hash(relocated / "2025/papers.tar"))
+        ]
+        with closing(sqlite3.connect(release / "mapping.sqlite3")) as mapping:
+            assert mapping.execute("SELECT source,member FROM files").fetchall() == [
+                ("2025/papers.tar", "selected.xml")
+            ]
+
+
 def test_release_reader_checks_manifest_before_using_files(tmp_path, portable_source):
     workspace, _ = portable_source
     bundle = tmp_path / "文献 release"
