@@ -237,3 +237,21 @@ the fields below. Substitute the actual model revisions and build options.
  "paper_model":{"name":"allenai/specter2_base","revision":"PAPER_COMMIT"},
  "chunk_model":{"name":"sentence-transformers/all-mpnet-base-v2","revision":"CHUNK_COMMIT"}}
 ```
+
+Restore the normal searchable workspace on CPU with
+`litkit rebuild-from-vectors RELEASE --sources ARCHIVE_DIR --workspace NEW_WORKSPACE`.
+Use the relative archive names in the manifest. The JSON report lists changed,
+new and missing sources, papers and chunk IDs. Matching text retains its
+original vector. When all rows match, the FAISS files are copied unchanged
+and no embedding model is loaded. Re-embedding changed or new inputs uses the
+recorded model snapshots in the Hugging Face cache (`--hf-home`).
+
+To retrieve passages before downloading the bulk archives, run
+`litkit search-vectors RELEASE "query" --mode semantic --limit 10 --cache DIR`.
+LitKit searches the chunk index, fetches the matching PMC articles from Europe
+PMC, and returns only passages matching their recorded text hashes. The JSON
+output includes identifiers and titles for unavailable or changed passages.
+Hybrid mode reranks the fetched candidates using lexical and semantic ranks.
+Queries require the recorded chunk embedding model. Subsequent queries reuse
+the cached XML. Pass the same `--cache DIR` to a rebuild to recover verified
+articles that are missing from the bulk sources.

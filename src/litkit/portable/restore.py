@@ -1,0 +1,360 @@
+"""Reconstruct a searchable workspace from a portable release and local source archives."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import faiss
+import numpy as np
+
+from litkit.build.helpers import paper_input
+from litkit.build.ingest_loop import iter_tar_articles
+from litkit.config.paths import WorkspacePaths
+from litkit.db.handoff import readable_database
+from litkit.db.schema import init_db, set_stage1_mode, set_workspace_meta
+from litkit.ingest.ingest import _is_tar_path
+from litkit.portable import articles
+from litkit.portable.record import SOURCE_SCHEMA, file_hash
+from litkit.portable.release import digest, new_directory, read_manifest, remove_labels, safe_path
+
+
+class Rebuild:
+    """Stage rows in SQLite before reconciling their FAISS labels. Memory scales by article."""
+
+    def __init__(self, db, mapping, manifest):
+        self.db = db
+        self.mapping = mapping
+        self.manifest = manifest
+        self.settings = {s["name"]: s["settings"] for s in manifest["sources"]}
+        self.next_paper = mapping.execute("SELECT COALESCE(MAX(id),0)+1 FROM articles").fetchone()[
+            0
+        ]
+        self.next_chunk = mapping.execute("SELECT COALESCE(MAX(id),0)+1 FROM passages").fetchone()[
+            0
+        ]
+        self.report = {
+            k: []
+            for k in (
+                "changed_sources",
+                "missing_sources",
+                "new_sources",
+                "changed_papers",
+                "missing_papers",
+                "new_papers",
+                "changed_chunks",
+                "missing_chunks",
+                "new_chunks",
+                "cached_papers",
+            )
+        }
+        db.executescript(
+            """
+            CREATE TEMP TABLE owners(pmid TEXT, pmcid TEXT, pid INTEGER PRIMARY KEY);
+            CREATE UNIQUE INDEX temp.owner_pmid ON owners(pmid) WHERE pmid IS NOT NULL;
+            CREATE UNIQUE INDEX temp.owner_pmcid ON owners(pmcid) WHERE pmcid IS NOT NULL;
+            CREATE TEMP TABLE picked(pid INTEGER PRIMARY KEY, priority INTEGER, name TEXT);
+        """
+        )
+        db.executemany(
+            "INSERT INTO owners VALUES(?,?,?)",
+            (
+                (meta.get("pmid") or None, meta.get("pmcid") or None, pid)
+                for pid, meta in (
+                    (pid, json.loads(value))
+                    for pid, value in mapping.execute("SELECT id,metadata FROM articles")
+                )
+            ),
+        )
+        db.execute(SOURCE_SCHEMA)
+
+    def resolve(self, name, member, meta):
+        """A citation ID follows a renamed member; a reused filename cannot steal another ID."""
+        match = self.mapping.execute(
+            """SELECT a.id,a.current_file,f.original FROM files f JOIN articles a ON a.id=f.paper_id
+               WHERE source=? AND member=?""",
+            (name, member),
+        ).fetchone()
+        pmid, pmcid = meta.get("pmid") or None, meta.get("pmcid") or None
+        owners = self.db.execute(
+            "SELECT pid,pmid,pmcid FROM owners WHERE pmid=? OR pmcid=?", (pmid, pmcid)
+        ).fetchall()
+        if len(owners) > 1:
+            raise ValueError(f"Conflicting citation owners for {name}!/{member}")
+        owner = owners[0] if owners else None
+        if match and not owner:
+            candidate = self.db.execute(
+                "SELECT pid,pmid,pmcid FROM owners WHERE pid=?", (match[0],)
+            ).fetchone()
+            if not any(
+                a and b and a != b for a, b in zip((pmid, pmcid), candidate[1:], strict=True)
+            ):
+                owner = candidate
+        if owner:
+            if any(a and b and a != b for a, b in zip((pmid, pmcid), owner[1:], strict=True)):
+                raise ValueError(f"Inconsistent citation identifiers for {name}!/{member}")
+            pid = owner[0]
+            self.db.execute(
+                "UPDATE owners SET pmid=COALESCE(pmid,?), pmcid=COALESCE(pmcid,?) WHERE pid=?",
+                (pmid, pmcid, pid),
+            )
+        else:
+            pid = self.next_paper
+            self.next_paper += 1
+            self.db.execute("INSERT INTO owners VALUES(?,?,?)", (pmid, pmcid, pid))
+        if match and match[0] == pid:
+            return pid, 3 if match[1] == match[2] else 2 if not match[1] else 0
+        return pid, 1
+
+    def ingest(self, name, member, uri, size, mtime, meta, settings, *, cached_pid=None):
+        if cached_pid is None:
+            pid, priority = self.resolve(name, member, meta)
+        else:
+            pid, priority = cached_pid, 3
+        self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", (uri, size, mtime, pid))
+        previous = self.db.execute("SELECT priority FROM picked WHERE pid=?", (pid,)).fetchone()
+        if priority == 0 or (previous and previous[0] > priority):
+            return
+        old = self.mapping.execute(
+            "SELECT doc_id,metadata,digest FROM articles WHERE id=?", (pid,)
+        ).fetchone()
+        # Legacy archives can have aliases and no current-member marker. Prefer a digest-verified edition.
+        if priority == 2 and old and articles.verified_article(self.mapping, pid, meta, settings):
+            priority = 3
+        if previous and previous[0] == priority:
+            if old and articles.verified_article(self.mapping, pid, meta, settings):
+                return
+            raise ValueError(f"Ambiguous source editions for paper {pid}: {uri}")
+        self.db.execute("INSERT OR REPLACE INTO picked VALUES(?,?,?)", (pid, priority, name))
+        if previous:
+            self.db.execute("DELETE FROM chunks WHERE paper_id=?", (pid,))
+            self.db.execute("DELETE FROM papers WHERE id=?", (pid,))
+        if not articles.license_allowed(meta, self.manifest):
+            return
+        prior = json.loads(old[1]) if old else {}
+        doc_id = old[0] if old else uri
+        if (
+            not old
+            and self.mapping.execute("SELECT 1 FROM articles WHERE doc_id=?", (uri,)).fetchone()
+        ):
+            doc_id = f"portable:{pid}:{uri}"
+        paper_text = paper_input(meta)
+        metadata = {
+            k: meta.get(k) or prior.get(k)
+            for k in ("pmid", "pmcid", "doi", "authors", "journal", "year")
+        }
+        metadata.update(
+            {k: meta.get(k) for k in ("title", "abstract", "source_path", "license", "license_url")}
+        )
+        references = meta.get("references")
+        metadata.update(
+            id=pid,
+            doc_id=doc_id,
+            build_member=uri,
+            embedding_text=paper_text,
+            references_json=(
+                json.dumps(references, ensure_ascii=False) if references is not None else None
+            ),
+            in_index=int(
+                bool(
+                    old and old[2] == digest(paper_text) and self.manifest["stage1_mode"] != "none"
+                )
+            ),
+        )
+        cols = ",".join(metadata)
+        self.db.execute(
+            f"INSERT INTO papers({cols}) VALUES({','.join('?' for _ in metadata)})",
+            tuple(metadata.values()),
+        )
+        expected = {
+            o: (i, h)
+            for i, o, h in self.mapping.execute(
+                "SELECT id,ord,digest FROM passages WHERE paper_id=?", (pid,)
+            )
+        }
+        for ordinal, text, page, section, refs in articles.passages(meta, settings):
+            if ordinal in expected:
+                cid, original_hash = expected[ordinal]
+            else:
+                cid, original_hash = self.next_chunk, None
+                self.next_chunk += 1
+            self.db.execute(
+                """INSERT INTO chunks(id,paper_id,ord,text,page,section,cited_refs,in_index)
+                               VALUES(?,?,?,?,?,?,?,?)""",
+                (
+                    cid,
+                    pid,
+                    ordinal,
+                    text,
+                    page,
+                    section,
+                    json.dumps(refs) if refs else None,
+                    int(original_hash == digest(text)),
+                ),
+            )
+
+    def read_sources(self, root):
+        records = {s["name"]: s for s in self.manifest["sources"]}
+        present = {
+            p.relative_to(root).as_posix()
+            for p in root.rglob("*")
+            if p.is_file() and _is_tar_path(p)
+        }
+        self.report["missing_sources"] = sorted(records.keys() - present)
+        if self.manifest["licenses"]:
+            present.intersection_update(records)
+        for name in sorted(present):
+            path = safe_path(root, name)
+            record = records.get(name)
+            if record is None:
+                configs = list(self.settings.values())
+                if not configs or any(c != configs[0] for c in configs[1:]):
+                    raise ValueError(f"Cannot infer build settings for new source {name}")
+                self.report["new_sources"].append(name)
+                config = configs[0]
+            else:
+                config = record["settings"]
+            checksum = file_hash(path)
+            if record and checksum != record["sha256"]:
+                self.report["changed_sources"].append(name)
+            size = path.stat().st_size
+            self.db.execute(
+                "INSERT INTO build_sources VALUES(?,?,?,?)",
+                (str(path), checksum, size, json.dumps(config, sort_keys=True)),
+            )
+            for member, meta in iter_tar_articles(
+                path, parse_workers=1, **articles.parser_options(config)
+            ):
+                self.ingest(
+                    name,
+                    member.name,
+                    f"tar://{path}!/{member.name}",
+                    member.size,
+                    member.mtime,
+                    meta,
+                    config,
+                )
+
+    def read_cache(self, cache, root):
+        for pid, value in self.mapping.execute("SELECT id,metadata FROM articles"):
+            if self.db.execute("SELECT 1 FROM picked WHERE pid=?", (pid,)).fetchone():
+                continue
+            path = articles.cache_path(cache, self.manifest, pid)
+            if not path.is_file():
+                continue
+            config = articles.settings_for_article(self.mapping, pid, self.settings)
+            meta = articles.parse_cached(path.read_bytes(), json.loads(value), config)
+            if not articles.verified_article(
+                self.mapping, pid, meta, config
+            ) or not articles.license_allowed(meta, self.manifest):
+                continue
+            name, member = self.mapping.execute(
+                """SELECT f.source,f.member FROM files f JOIN articles a ON a.id=f.paper_id
+                WHERE a.id=? ORDER BY (f.original=a.current_file) DESC,f.original LIMIT 1""",
+                (pid,),
+            ).fetchone()
+            uri = f"tar://{safe_path(root,name)}!/{member}"
+            self.ingest(name, member, uri, 0, 0, meta, config, cached_pid=pid)
+            self.report["cached_papers"].append(pid)
+            record = next(s for s in self.manifest["sources"] if s["name"] == name)
+            self.db.execute(
+                "INSERT OR IGNORE INTO build_sources VALUES(?,?,?,?)",
+                (
+                    str(safe_path(root, name)),
+                    record["sha256"],
+                    record["size"],
+                    json.dumps(config, sort_keys=True),
+                ),
+            )
+
+    def finish(self, release, paths):
+        self.db.execute("DELETE FROM files WHERE paper_id NOT IN (SELECT id FROM papers)")
+        for table, original in (("papers", "articles"), ("chunks", "passages")):
+            # Compare sorted streams in SQLite; no corpus-sized Python dictionaries.
+            missing = self.report["missing_" + table]
+            missing.extend(
+                r[0]
+                for r in self.db.execute(
+                    f"SELECT id FROM shipped.{original} EXCEPT SELECT id FROM {table}"
+                )
+            )
+            new = self.report["new_" + table]
+            new.extend(
+                r[0]
+                for r in self.db.execute(
+                    f"SELECT id FROM {table} EXCEPT SELECT id FROM shipped.{original}"
+                )
+            )
+            changed = self.report["changed_" + table]
+            if table == "papers":
+                changed.extend(
+                    pid
+                    for pid, text, h in self.db.execute(
+                        "SELECT p.id,p.embedding_text,a.digest FROM papers p JOIN shipped.articles a ON a.id=p.id"
+                    )
+                    if digest(text) != h
+                )
+            else:
+                changed.extend(
+                    r[0]
+                    for r in self.db.execute(
+                        "SELECT c.id FROM chunks c JOIN shipped.passages v ON v.id=c.id WHERE c.in_index=0"
+                    )
+                )
+            if table not in self.manifest["indices"]:
+                continue
+            source, target = release / f"{table}.faiss", paths.indices_dir / f"{table}.faiss"
+            if not (missing or changed or new):
+                shutil.copyfile(source, target)
+                continue
+            index = faiss.read_index(str(source))
+            discard = missing + changed
+            remove_labels(index, discard)
+            if index.ntotal != self.manifest["indices"][table]["count"] - len(discard):
+                raise ValueError(f"Could not remove obsolete {table} vectors")
+            if changed or new:
+                model = articles.load_model(
+                    table,
+                    self.manifest["stage1_mode"],
+                    articles.model_settings(self.manifest, table),
+                )
+                field = "embedding_text" if table == "papers" else "text"
+                cursor = self.db.execute(
+                    f"SELECT id,{field} FROM {table} WHERE in_index=0 ORDER BY id"
+                )
+                while rows := cursor.fetchmany(64):
+                    ids, texts = zip(*rows, strict=True)
+                    vectors = np.ascontiguousarray(model.encode(list(texts)), dtype=np.float32)
+                    if vectors.shape != (len(rows), index.d) or not np.isfinite(vectors).all():
+                        raise ValueError(f"Invalid {table} embedding shape or values")
+                    faiss.normalize_L2(vectors)
+                    index.add_with_ids(vectors, np.asarray(ids, dtype=np.int64))
+                self.db.execute(f"UPDATE {table} SET in_index=1 WHERE in_index=0")
+            faiss.write_index(index, str(target))
+
+
+def rebuild_from_vectors(release, sources, workspace, *, cache=None):
+    release, root = Path(release).resolve(), Path(sources).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Source directory does not exist: {root}")
+    manifest = read_manifest(release)
+    mapping_path = release / "mapping.sqlite3"
+    with new_directory(workspace) as stage, readable_database(mapping_path) as mapping:
+        paths = WorkspacePaths.from_env_or_default(workspace_override=stage)
+        paths.ensure_directories(quiet=True)
+        with closing(init_db(paths.db_path)) as db:
+            db.execute("ATTACH DATABASE ? AS shipped", (str(mapping_path),))
+            restore = Rebuild(db, mapping, manifest)
+            set_stage1_mode(db, manifest["stage1_mode"])
+            if manifest["sources"]:
+                models = {k: articles.model_settings(manifest, k) for k in manifest["indices"]}
+                set_workspace_meta(db, "vector_release_models", json.dumps(models))
+            restore.read_sources(root)
+            if cache is not None:
+                restore.read_cache(cache, root)
+            restore.finish(release, paths)
+            db.commit()
+    return restore.report

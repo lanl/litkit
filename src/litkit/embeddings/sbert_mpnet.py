@@ -40,7 +40,7 @@ class ChunkEmbedderSBERT:
     - If multiple CUDA devices requested, a background EmbeddingPool is used.
     """
 
-    def __init__(self, devices: list[str] | None = None, workers: int = 1):
+    def __init__(self, devices: list[str] | None = None, workers: int = 1, *, model_id: str = SBERT_ID, revision: str | None = None):
         from sentence_transformers import SentenceTransformer  # import lazily
 
         self.devices = list(devices) if devices else [detect_device()]
@@ -50,8 +50,8 @@ class ChunkEmbedderSBERT:
         if self.workers > 0 and len(self.devices) > self.workers:
             self.devices = self.devices[: self.workers]
 
-        self.model_id = SBERT_ID
-        model_path = local_snapshot_dir(SBERT_ID)  # must exist for offline runs
+        self.model_id = model_id
+        model_path = local_snapshot_dir(model_id, revision=revision) if revision else local_snapshot_dir(model_id)
 
         self.revision = model_path.name
 

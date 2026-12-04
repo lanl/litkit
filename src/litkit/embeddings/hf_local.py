@@ -51,7 +51,7 @@ def repo_root(repo_id: str, hf_home: str | Path | None = None) -> Path:
 
 
 def local_snapshot_dir(
-    repo_id: str, branch: str = "main", hf_home: str | Path | None = None
+    repo_id: str, branch: str = "main", hf_home: str | Path | None = None, *, revision: str | None = None
 ) -> Path:
     """Resolve a usable local snapshot directory for `repo_id`.
 
@@ -62,6 +62,13 @@ def local_snapshot_dir(
     """
     root = repo_root(repo_id, hf_home=hf_home)
     snaps = root / "snapshots"
+    if revision is not None:
+        if revision in {"", ".", ".."} or Path(revision).name != revision:
+            raise ValueError(f"Invalid snapshot revision {revision!r}")
+        snapshot = snaps / revision
+        if not snapshot.is_dir():
+            raise FileNotFoundError(f"Missing pinned snapshot {repo_id}@{revision} under {snaps}")
+        return snapshot
     ref = root / "refs" / branch
     if ref.exists():
         commit = ref.read_text().strip()
