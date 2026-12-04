@@ -22,6 +22,7 @@ from litkit.db.schema import DEFAULT_STAGE1_MODE, get_stage1_mode
 from litkit.retrieval.progressive import (
     VALID_PAPER_MODES,
     VALID_PASSAGE_MODES,
+    AmbiguousIdentifierError,
     get_chunk_context,
     get_paper,
     search_papers,
@@ -45,13 +46,29 @@ def emit_cli_error(
     *,
     as_json: bool,
     exit_code: int = 2,
+    details: dict[str, Any] | None = None,
 ) -> NoReturn:
     """Emit a plain or structured JSON error to stderr and exit with `exit_code`."""
     if as_json:
-        sys.stderr.write(json.dumps({"error": {"code": code, "message": message}}) + "\n")
+        error: dict[str, Any] = {"code": code, "message": message}
+        if details is not None:
+            error["details"] = details
+        sys.stderr.write(json.dumps({"error": error}) + "\n")
     else:
         sys.stderr.write(f"[error] {message}\n")
     sys.exit(exit_code)
+
+
+def _emit_ambiguous_error(
+    exc: AmbiguousIdentifierError, identifier: str, as_json: bool
+) -> NoReturn:
+    emit_cli_error(
+        "ambiguous_identifier",
+        str(exc),
+        as_json=as_json,
+        exit_code=5,
+        details={"identifier": identifier, "candidates": exc.candidates},
+    )
 
 
 def _json_dumps(payload: Any) -> str:
@@ -450,13 +467,16 @@ def _run_chunk_context(argv: list[str]) -> int:
         )
 
     pid: int | str = int(args.paper_id) if args.paper_id.isdigit() else args.paper_id
-    ctx = get_chunk_context(
-        pid,
-        args.ord,
-        window=args.window,
-        db_path=paths.db_path,
-        max_chars=args.max_chars,
-    )
+    try:
+        ctx = get_chunk_context(
+            pid,
+            args.ord,
+            window=args.window,
+            db_path=paths.db_path,
+            max_chars=args.max_chars,
+        )
+    except AmbiguousIdentifierError as exc:
+        _emit_ambiguous_error(exc, args.paper_id, args.json)
     if ctx is None:
         emit_cli_error(
             "not_found",
@@ -517,14 +537,17 @@ def _run_get_paper(argv: list[str]) -> int:
         )
 
     ident: int | str = int(args.identifier) if args.identifier.isdigit() else args.identifier
-    paper = get_paper(
-        ident,
-        sections=args.section,
-        include_tables=args.include_tables,
-        db_path=paths.db_path,
-        limit=args.limit,
-        max_chars=args.max_chars,
-    )
+    try:
+        paper = get_paper(
+            ident,
+            sections=args.section,
+            include_tables=args.include_tables,
+            db_path=paths.db_path,
+            limit=args.limit,
+            max_chars=args.max_chars,
+        )
+    except AmbiguousIdentifierError as exc:
+        _emit_ambiguous_error(exc, args.identifier, args.json)
     if paper is None:
         emit_cli_error(
             "not_found",

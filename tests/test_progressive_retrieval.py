@@ -13,6 +13,7 @@ from conftest import SCHEMA_0_3_33, FakeEmbedder
 from litkit.db import init_db
 from litkit.index import flat_ip_index
 from litkit.retrieval import (
+    AmbiguousIdentifierError,
     build_chunks_fts,
     extract_exact_terms,
     format_citation_handle,
@@ -713,3 +714,59 @@ def test_handles_resolve_to_their_own_paper_when_papers_share_a_doi(tmp_path):
         assert ctx["chunks"][0]["text"] == hit["text"]
         paper = get_paper(hit["citation_handle"], db_path=db_path)
         assert paper is not None and paper["paper_id"] == hit["paper_id"]
+
+
+def test_ambiguous_lookup_and_literal_hash_in_source(tmp_path, capsys):
+    from litkit.retrieval.cli_commands import maybe_dispatch_progressive_cli
+
+    workspace = tmp_path
+    db_path = workspace / "sqlite" / "litkit.sqlite3"
+    db_path.parent.mkdir()
+    conn = init_db(db_path)
+    for pid, path in enumerate(("a/notes#1.txt", "b/notes#1.txt"), start=1):
+        conn.execute(
+            "INSERT INTO papers(id, doc_id, doi, source_path) VALUES (?, ?, '10.1/shared', ?)",
+            (pid, path, path),
+        )
+        conn.execute("INSERT INTO chunks(paper_id, ord, text) VALUES (?, -1, ?)", (pid, path))
+    conn.commit()
+    conn.close()
+    ctx = get_chunk_context("file:b/notes#1.txt#chunk:-1", -1, db_path=db_path)
+    assert ctx["paper_id"] == 2 and ctx["chunks"][0]["text"] == "b/notes#1.txt"
+    for identifier in ("doi:10.1/shared", "file:notes#1.txt", "notes#1.txt"):
+        with pytest.raises(AmbiguousIdentifierError) as raised:
+            get_paper(identifier, db_path=db_path)
+        assert raised.value.candidates == ["paper:1", "paper:2"]
+    capsys.readouterr()  # Discard SQLite's initialization message from fixture setup.
+    for command in (["chunk-context", "file:notes#1.txt", "-1"], ["get-paper", "doi:10.1/shared"]):
+        with pytest.raises(SystemExit) as exited:
+            maybe_dispatch_progressive_cli([*command, "--workspace", str(workspace), "--json"])
+        assert exited.value.code == 5
+        out, err = capsys.readouterr()
+        assert out == ""
+        error = json.loads(err)["error"]
+        assert error["code"] == "ambiguous_identifier"
+        assert error["details"] == {"identifier": command[1], "candidates": ["paper:1", "paper:2"]}
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE papers SET source_path='reports/report.pdf'")
+    conn.execute("UPDATE chunks SET page=2")
+    conn.commit()
+    conn.close()
+    papers = search_papers(db_path=db_path)
+    assert {r["citation_handle"] for r in papers} == {"paper:1", "paper:2"}
+    hits = search_passages("notes", mode="exact", db_path=db_path)
+    assert len(hits) == 2
+    for hit in hits:
+        pid = hit["paper_id"]
+        assert hit["source_path"] == "reports/report.pdf" and hit["page"] == 2
+        assert hit["citation_handle"] == f"paper:{pid}#chunk:-1"
+        paper = get_paper(hit["citation_handle"], db_path=db_path)
+        assert paper["citation_handle"] == f"paper:{pid}"
+        assert paper["chunks"][0]["citation_handle"] == hit["citation_handle"]
+        ctx = get_chunk_context(hit["citation_handle"], -1, window=0, db_path=db_path)
+        assert ctx["citation_handle"] == f"paper:{pid}"
+        assert (
+            ctx["chunks"][0]["text"] == hit["text"]
+            and ctx["chunks"][0]["citation_handle"] == hit["citation_handle"]
+        )
