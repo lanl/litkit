@@ -1847,7 +1847,6 @@ def main():
     if sys.argv[1:2] == ["build-fts"]:
         from contextlib import closing
         from litkit.config.paths import WorkspacePaths
-        from litkit.concurrent.locking import LockManager
         from litkit.retrieval.progressive import build_chunks_fts
         import sqlite3
 
@@ -1856,11 +1855,15 @@ def main():
         paths = WorkspacePaths.from_env_or_default(workspace_override=parser.parse_args(sys.argv[2:]).workspace)
         if not paths.db_path.is_file():
             parser.error(f"Workspace database missing: {paths.db_path}")
-        with LockManager.from_paths(paths).db_lock(), closing(sqlite3.connect(
+        with closing(sqlite3.connect(
             paths.db_path.as_uri() + "?mode=rw", uri=True, timeout=120
         )) as conn:
             try:
+                # Ingest acquires its advisory lock after writing SQLite. Wait
+                # for SQLite alone here so a publishing writer can finish.
+                conn.execute("BEGIN IMMEDIATE")
                 count = build_chunks_fts(conn)
+                conn.commit()
             except sqlite3.Error as error:
                 parser.exit(1, f"Could not build passage index: {error}\n")
         print(f"Indexed {count} passages for exact search.")

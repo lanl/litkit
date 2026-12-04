@@ -35,7 +35,7 @@ def fts_terms(text: str | None) -> str:
     normalized = normalize_for_search_py(text or "")
     if normalized.isascii():
         return normalized
-    return _NON_ASCII.sub(lambda match: f" u{ord(match[0]):x} ", normalized)
+    return _NON_ASCII.sub(lambda match: " " if match[0].isspace() else f" u{ord(match[0]):x} ", normalized)
 
 
 def register_search_normalizer(conn: sqlite3.Connection) -> None:

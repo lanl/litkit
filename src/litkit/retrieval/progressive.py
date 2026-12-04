@@ -1298,7 +1298,7 @@ def _exact_passage_search(
         title_exprs.append(f"litkit_exact_match(COALESCE(p.title, ''), :{key})")
 
     where_parts = list(filter_clauses) + list(sec_clauses)
-    if _has_synced_chunks_fts(conn) and (fts_query := _fts5_query_expr(terms)):
+    if paper_ids is None and _has_synced_chunks_fts(conn) and (fts_query := _fts5_query_expr(terms)):
         params["fts_query"] = fts_query
         where_parts.append("c.id IN (SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH :fts_query)")
     where_parts.append("(" + " OR ".join(match_exprs) + ")")
