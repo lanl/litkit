@@ -32,6 +32,7 @@ class PaperEmbedderSpecter2(Embedder):
         self,
         model_id: str = SPECTER2_ID,
         device: str | None = None,
+        *, revision: str | None = None,
     ) -> None:
         # torch is imported here, not at module level, so that importing litkit
         # (retrieval, build, the CLI) doesn't load torch until a model is built.
@@ -39,7 +40,7 @@ class PaperEmbedderSpecter2(Embedder):
 
         self.model_id = model_id
         self.device = device or detect_device()
-        local_path = local_snapshot_dir(self.model_id)
+        local_path = local_snapshot_dir(model_id, revision=revision) if revision else local_snapshot_dir(model_id)
         self.revision = local_path.name
         self.tok, self.model = load_auto_or_fallback(local_path, device=self.device)
         self.model.eval()

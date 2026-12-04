@@ -104,3 +104,23 @@ def test_installed_cpu_build_and_search(tmp_path):
     assert b"[faiss] chunks: FLAT" in build.stderr
     output = run("--no-llm", "lunar rock basalt").stdout.decode("utf-8")
     assert "PMC101" in output and passage in output
+
+    # Reopen the exported vectors on CPU with a new workspace and a relocated corpus.
+    # Moving the model refs afterwards proves normal search uses the released revisions.
+    release, restored = tmp_path / "release", tmp_path / "receiver" / "workspace"
+    original_queries = [
+        run("search-passages", q, "--mode", "semantic", "--json").stdout
+        for q in ("lunar rock", "basalt")
+    ]
+    run("export-vectors", str(release))
+    moved = tmp_path / "receiver" / "archives"
+    moved.parent.mkdir()
+    corpus.rename(moved)
+    run("rebuild-from-vectors", str(release), "--sources", str(moved), "--workspace", str(restored))
+    for repo in (tmp_path / "hf" / "hub").iterdir():
+        if (repo / "snapshots").is_dir():
+            (repo / "refs").mkdir(exist_ok=True)
+            (repo / "refs" / "main").write_text("unavailable-revision")
+    for q, original in zip(("lunar rock", "basalt"), original_queries, strict=True):
+        assert run("search-passages", q, "--mode", "semantic", "--json",
+                   "--workspace", str(restored)).stdout == original

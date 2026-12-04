@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 from .base import Embedder  # protocol for type hints
@@ -10,7 +12,24 @@ from .sbert_mpnet import SBERT_ID, ChunkEmbedderSBERT
 from .specter2 import SPECTER2_ID, PaperEmbedderSpecter2
 
 
-def make_paper_embedder() -> tuple[Embedder, dict[str, Any]]:
+def _workspace_model(db_path, kind):
+    """A restored index must continue to use its release's embedding space."""
+    from litkit.config.paths import WorkspacePaths
+    from litkit.db.handoff import readable_database
+    from litkit.db.schema import get_workspace_meta
+
+    path = db_path if db_path is not None else WorkspacePaths.from_env_or_default().db_path
+    if not path.is_file():
+        return {}
+    with readable_database(path) as db:
+        record = get_workspace_meta(db, "vector_release_models")
+    if not record:
+        return {}
+    model = json.loads(record).get(kind)
+    return {"model_id": model["name"], "revision": model["revision"]} if model else {}
+
+
+def make_paper_embedder(*, db_path: Path | None = None) -> tuple[Embedder, dict[str, Any]]:
     """
     Instantiate the paper-level embedder (SPECTER2).
 
@@ -20,12 +39,12 @@ def make_paper_embedder() -> tuple[Embedder, dict[str, Any]]:
         embedder : object implementing Embedder.encode(list[str]) -> np.ndarray
         cfg      : dict with metadata (model id, dim, device info if available)
     """
-    e = PaperEmbedderSpecter2()  # Paper embedder handles its own device selection
+    e = PaperEmbedderSpecter2(**_workspace_model(db_path, "papers"))
     dim = getattr(e, "dim", 768)
     cfg = {
         "type": "paper",
         "impl": "PaperEmbedderSpecter2",
-        "model_id": SPECTER2_ID,  # informational only
+        "model_id": getattr(e, "model_id", SPECTER2_ID),
         "dim": int(dim),
         "device": getattr(e, "device", detect_device()),
     }
@@ -37,6 +56,7 @@ def make_chunk_embedder(
     *,
     workers: int = 1,
     force_devices: bool = False,
+    db_path: Path | None = None,
 ) -> tuple[Embedder, dict[str, Any]]:
     """
     Instantiate the chunk-level embedder (SBERT all-mpnet-base-v2).
@@ -59,12 +79,12 @@ def make_chunk_embedder(
 
     spec = ",".join(devices) if isinstance(devices, list) else (devices or "auto")
     dev_list = resolve_embed_devices(spec, force=force_devices)
-    e = ChunkEmbedderSBERT(devices=dev_list, workers=workers)
+    e = ChunkEmbedderSBERT(devices=dev_list, workers=workers, **_workspace_model(db_path, "chunks"))
     dim = getattr(e, "dim", 768)
     cfg = {
         "type": "chunk",
         "impl": "ChunkEmbedderSBERT",
-        "model_id": SBERT_ID,
+        "model_id": getattr(e, "model_id", SBERT_ID),
         "dim": int(dim),
         "devices": list(dev_list),
         "workers": int(workers),

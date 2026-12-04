@@ -170,8 +170,8 @@ def faiss_load(path: Path) -> faiss.Index:
 def faiss_load_cached(path: Path) -> faiss.Index:
     """Load a FAISS index with thread-local caching.
     
-    Caches indices by (path, mtime) to avoid repeated disk I/O during
-    search operations. Cache is invalidated when file is modified.
+    Cache by file identity, size and timestamps so an atomic replacement that
+    preserves modification time cannot reuse the previous index.
     
     Args:
         path: Path to the index file
@@ -186,8 +186,7 @@ def faiss_load_cached(path: Path) -> faiss.Index:
     except FileNotFoundError:
         return faiss_load(path)
     
-    mt_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
-    key = (str(p.resolve()), mt_ns)
+    key = (str(p.resolve()), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     
     cache = getattr(_TL_FAISS_CACHE, "faiss", None)
     if cache is None:

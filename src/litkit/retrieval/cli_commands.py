@@ -260,10 +260,10 @@ def _run_search_papers(argv: list[str]) -> int:
                 paper_embedder, _ = make_chunk_embedder(
                     devices=args.embed_devices,
                     workers=args.embed_workers,
-                    force_devices=args.force_embed_devices,
+                    force_devices=args.force_embed_devices, db_path=paths.db_path,
                 )
             else:
-                paper_embedder, _ = make_paper_embedder()
+                paper_embedder, _ = make_paper_embedder(db_path=paths.db_path)
 
     try:
         results = search_papers(
@@ -406,7 +406,7 @@ def _run_search_passages(argv: list[str]) -> int:
         chunk_embedder, _ = make_chunk_embedder(
             devices=args.embed_devices,
             workers=args.embed_workers,
-            force_devices=args.force_embed_devices,
+            force_devices=args.force_embed_devices, db_path=paths.db_path,
         )
         if stage1_mode != "none" and paths.paper_index_path.is_file():
             paper_index_path = paths.paper_index_path
@@ -414,7 +414,7 @@ def _run_search_passages(argv: list[str]) -> int:
                 if stage1_mode == "mpnet":
                     paper_embedder = chunk_embedder
                 else:
-                    paper_embedder, _ = make_paper_embedder()
+                    paper_embedder, _ = make_paper_embedder(db_path=paths.db_path)
 
     try:
         results = search_passages(

@@ -18,13 +18,13 @@ from conftest import FakeEmbedder  # noqa: E402
 DIM = int(os.environ.get("FAKE_EMBED_DIM", "32"))
 
 
-def _make_paper_embedder():
+def _make_paper_embedder(*, db_path=None):
     if os.environ.get("FAKE_FORBID_PAPER_EMBEDDER") == "1":
         raise AssertionError("make_paper_embedder() was called when forbidden")
     return FakeEmbedder(DIM), {"type": "paper", "impl": "fake", "dim": DIM}
 
 
-def _make_chunk_embedder(devices="auto", *, workers=1, force_devices=False):
+def _make_chunk_embedder(devices="auto", *, workers=1, force_devices=False, db_path=None):
     if os.environ.get("FAKE_FORBID_CHUNK_EMBEDDER") == "1":
         raise AssertionError("make_chunk_embedder() was called when forbidden")
     return FakeEmbedder(DIM), {"type": "chunk", "impl": "fake", "dim": DIM}

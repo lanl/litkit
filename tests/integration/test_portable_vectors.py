@@ -68,6 +68,7 @@ def test_export_copies_or_filters_vectors_and_does_not_ship_text(
     workspace, sources = portable_source
     bundle = tmp_path / "文献 release"
     manifest = export_vectors(workspace, bundle, licenses=licenses, settings=MODELS)
+    assert [s["name"] for s in manifest["sources"]] == ["papers.tar"]
     assert manifest["sources"][0]["sha256"] == file_hash(sources / "papers.tar")
     assert manifest["sources"][0]["settings"]["chunk_model"] == MODELS["chunk_model"]
     assert b"Private passage" not in (bundle / "mapping.sqlite3").read_bytes()

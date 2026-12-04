@@ -1845,7 +1845,7 @@ def main():
         sys.stderr.write("[env] Python >= 3.10 required.\n")
         sys.exit(2)
 
-    if sys.argv[1:2] == ["export-vectors"]:
+    if sys.argv[1:2] and sys.argv[1] in {"export-vectors", "rebuild-from-vectors", "search-vectors"}:
         from litkit.portable.cli import main as portable_main
         portable_main(sys.argv[1:])
         return
@@ -1908,6 +1908,8 @@ def main():
         description="An air-gapped HPC two-stage RAG pipeline for the PMC-OA corpus",
         epilog=(
             "  litkit export-vectors DIR   Export vectors and a text-free passage mapping\n"
+            "  litkit rebuild-from-vectors Restore a workspace from a vector release\n"
+            "  litkit search-vectors       Fetch verified passages from a vector release\n"
             "  litkit build-fts [--workspace DIR]  Index passage text for exact search\n"
             "Progressive retrieval subcommands (all support --json, --limit, --max-chars):\n"
             "  litkit search-papers [query]   Stage-1 / metadata search with filters\n"

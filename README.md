@@ -255,3 +255,24 @@ name. For example, `{"sources":{"old.tar":{"chunk_overlap":100}}}` fills that
 archive's missing overlap setting. Supply all unrecorded fields for legacy
 archives. Recorded settings must agree with the values supplied for that archive.
 Use `--source-root DIR` when the legacy archives have moved.
+
+Restore the normal searchable workspace on CPU with
+`litkit rebuild-from-vectors RELEASE --sources ARCHIVE_DIR --workspace NEW_WORKSPACE`.
+Use the relative archive names in the manifest. The JSON report lists changed,
+new and missing sources, papers and chunk IDs. Matching text retains its
+original vector. When all rows match, the FAISS files are copied unchanged
+and no embedding model is loaded. Re-embedding changed or new inputs uses the
+recorded model snapshots in the Hugging Face cache (`--hf-home`).
+
+To retrieve passages before downloading the bulk archives, run
+`litkit search-vectors RELEASE "query" --mode semantic --limit 10 --cache DIR`.
+LitKit searches the chunk index and checks each requested passage against its
+recorded text hash. It can recover an abstract from PubMed and body passages
+from Europe PMC for the same paper. Each hit includes the license and
+publication status of its source XML. Its `source_identifier` gives the PMCID
+or PMID used for the request, or `null` for an older cache with unknown origin.
+The JSON output includes identifiers and titles for unavailable or changed passages.
+Hybrid mode reranks the fetched candidates using lexical and semantic ranks.
+Queries require the recorded chunk embedding model. Subsequent queries reuse
+the cached XML. Pass the same `--cache DIR` to a rebuild to recover verified
+articles that are missing from the bulk sources.

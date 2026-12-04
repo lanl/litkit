@@ -481,11 +481,12 @@ def test_faiss_load_cached_reloads_after_file_changes(tmp_path, faiss_lock, unit
     index_io.clear_faiss_cache()
     assert index_io.faiss_load_cached(path).ntotal == 0
     assert index_io.faiss_load_cached(path) is index_io.faiss_load_cached(path)
+    original_mtime = path.stat().st_mtime_ns
     a.add(unit_vectors(3, DIM))
     with faiss_lock():
         index_io.faiss_save_force(a, path)
-    # The cache key is (path, mtime_ns); bump mtime in case both saves share a tick.
+    # A copied release can retain the previous file's modification time.
     st = path.stat()
-    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    os.utime(path, ns=(st.st_atime_ns, original_mtime))
     assert index_io.faiss_load_cached(path).ntotal == 3
     index_io.clear_faiss_cache()
