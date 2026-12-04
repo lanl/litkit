@@ -229,6 +229,53 @@ def test_compound_checkpoint_cannot_skip_a_replacement_singleton(tmp_path, worke
     assert producer.run(parse_workers=workers)[2:] == (0, 0)
 
 
+def copy_build_workspace(build, ws):
+    (ws / "sqlite").mkdir(parents=True)
+    (ws / "indices").mkdir()
+    shutil.copyfile(build.db, ws / "sqlite/litkit.sqlite3")
+    for name, index in (("papers", build.paper_path), ("chunks", build.chunk_path)):
+        shutil.copyfile(index, ws / "indices" / f"{name}.faiss")
+
+
+def test_repacked_legacy_pubmed_editions_sharing_one_member_keep_their_status(
+    tmp_path, monkeypatch
+):
+    from litkit.ingest import pubmed_bulk
+
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    first = write_tar(sources / "old.tar", {"a.xml": bulk(A).decode(), "b.xml": bulk(B).decode()})
+    build = Build(tmp_path / "build", first, producer=False)
+    revised_a = (A[0], "A second edition", "An updated abstract for A.")
+    revised_b = (B[0], "Revised B edition", "Different observations for B.")
+    editions = [("same.xml", bulk(rec).decode()) for rec in (revised_a, revised_b)]
+    revisions = write_tar(sources / "editions.tar", editions)
+    with monkeypatch.context() as old_reader:
+        old_reader.setattr(pubmed_bulk, "member_records", lambda m, s, **kw: [(m, s)])
+        build.run()
+        build.run(tar_paths=[revisions])
+    ws, release, remote = (tmp_path / name for name in ("workspace", "release", "remote"))
+    copy_build_workspace(build, ws)
+    with closing(sqlite3.connect(ws / "sqlite/litkit.sqlite3")) as db:
+        assert db.execute(
+            "SELECT count(*),count(DISTINCT build_member) FROM papers"
+        ).fetchone() == (2, 1)
+        db.execute("UPDATE papers SET retracted=1")
+        db.commit()
+    export_vectors(ws, release, settings=MODELS)
+    write_tar(revisions, [*editions, ("notes.txt", "Unrelated addition")])
+    monkeypatch.setattr(
+        articles, "load_model", lambda *_: pytest.fail("re-embedded unchanged papers")
+    )
+    report = rebuild_from_vectors(release, sources, remote)
+    assert report["changed_sources"] == ["editions.tar"]
+    assert not any(rows for key, rows in report.items() if key != "changed_sources")
+    with closing(sqlite3.connect(remote / "sqlite/litkit.sqlite3")) as db:
+        assert db.execute("SELECT pmid,title,retracted FROM papers ORDER BY pmid").fetchall() == [
+            (rec[0], rec[1], 1) for rec in (revised_a, revised_b)
+        ]
+
+
 @pytest.mark.parametrize("count", [1, 2])
 def test_unchanged_restore_reads_the_published_unsuffixed_pubmed_record(
     tmp_path, monkeypatch, count
@@ -246,11 +293,7 @@ def test_unchanged_restore_reads_the_published_unsuffixed_pubmed_record(
         old_reader.setattr(pubmed_bulk, "member_records", lambda m, s, **kw: [(m, s)])
         build.run()
     ws = tmp_path / "workspace"
-    (ws / "sqlite").mkdir(parents=True)
-    (ws / "indices").mkdir()
-    shutil.copyfile(build.db, ws / "sqlite/litkit.sqlite3")
-    for name, index in (("papers", build.paper_path), ("chunks", build.chunk_path)):
-        shutil.copyfile(index, ws / "indices" / f"{name}.faiss")
+    copy_build_workspace(build, ws)
     with closing(sqlite3.connect(ws / "sqlite/litkit.sqlite3")) as db:
         uri = f"tar://{path}!/set.xml"
         assert db.execute("SELECT pmid,build_member,publication_source FROM papers").fetchall() == [

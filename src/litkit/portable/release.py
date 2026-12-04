@@ -53,6 +53,8 @@ CREATE TABLE passages(id INTEGER PRIMARY KEY, paper_id INTEGER NOT NULL, ord INT
 CREATE TABLE files(source TEXT NOT NULL, member TEXT NOT NULL, paper_id INTEGER NOT NULL,
                    original TEXT NOT NULL, PRIMARY KEY(source, member));
 CREATE INDEX files_paper ON files(paper_id);
+CREATE TABLE shared_editions(paper_id INTEGER PRIMARY KEY, source TEXT NOT NULL, member TEXT NOT NULL);
+CREATE INDEX shared_members ON shared_editions(source,member);
 """
 
 
@@ -391,6 +393,19 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                     # Preserve the publisher's directory layout without requiring
                     # access to archives excluded by the license filter.
                     excluded_candidates.add(frozenset(archive for archive, _ in candidates))
+            # files.path has one owner, even when several papers were published
+            # from distinct occurrences of the same tar member name.
+            if "build_member" in cols:
+                for pid, uri in db.execute(
+                    f"""SELECT p.id,p.build_member FROM papers p LEFT JOIN files f ON f.path=p.build_member
+                        WHERE p.build_member IS NOT NULL AND f.paper_id IS NOT p.id AND {predicate}""",
+                    allowed,
+                ):
+                    archive, member_name = legacy.member(uri, archive_candidates(uri, records))
+                    selected_sources.add(archive)
+                    catalog.execute(
+                        "INSERT INTO shared_editions VALUES (?,?,?)", (pid, archive, member_name)
+                    )
             originals = set()
             for candidates in excluded_candidates:
                 # An excluded member may be another paper in the same known archive.
@@ -402,6 +417,13 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
             for archive in selected_sources - records.keys():
                 source_paths[archive] = legacy.relocated_name(archive, source_paths[archive])
             validate_archive_names(source_paths[archive] for archive in selected_sources)
+            for pid, archive in catalog.execute(
+                "SELECT paper_id,source FROM shared_editions ORDER BY paper_id"
+            ):
+                catalog.execute(
+                    "UPDATE shared_editions SET source=? WHERE paper_id=?",
+                    (source_paths[archive], pid),
+                )
             defaults, by_source = supplied_settings(settings, source_paths.values())
             for row in db.execute(
                 f"""SELECT p.id,{','.join(fields.values())}, {member},
@@ -465,7 +487,8 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                     (source_paths[original], member_name, pid, path),
                 )
             if catalog.execute(
-                "SELECT id FROM articles EXCEPT SELECT paper_id FROM files LIMIT 1"
+                "SELECT id FROM articles EXCEPT SELECT paper_id FROM files "
+                "EXCEPT SELECT paper_id FROM shared_editions LIMIT 1"
             ).fetchone():
                 raise ValueError("A selected paper lacks an archive member mapping")
             manifest = {
