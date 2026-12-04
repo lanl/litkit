@@ -387,3 +387,46 @@ def test_restore_retains_pubmed_abstract_when_mapped_oa_file_is_withdrawn(tmp_pa
         assert not db.execute(
             "SELECT 1 FROM chunks WHERE text LIKE '%distinctive full body%'"
         ).fetchall()
+
+
+@pytest.mark.parametrize("pubmed_first", [False, True])
+def test_changed_oa_license_preserves_permitted_pubmed_abstract(
+    tmp_path, monkeypatch, pubmed_first
+):
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    baseline = sources / ("a.xml.gz" if pubmed_first else "z.xml.gz")
+    baseline.write_bytes(gzip.compress(bulk(A, B)))
+    archive = sources / ("z.tar" if pubmed_first else "a.tar")
+
+    def licensed(code):
+        license_xml = f'<permissions><license xlink:href="https://creativecommons.org/licenses/{code}/4.0/"/></permissions>'
+        return FULL.replace("</article-meta>", license_xml + "</article-meta>")
+
+    write_tar(archive, {"oa.xml": licensed("by")})
+    ws, release, remote = (tmp_path / name for name in ("ws", "release", "remote"))
+    _ok(
+        litkit(
+            ws,
+            "--build-only",
+            "--faiss-writer",
+            "--tar-dir",
+            str(sources),
+            "--chunks-index",
+            "flat",
+            "--papers-index",
+            "flat",
+        )
+    )
+    export_vectors(ws, release, settings=MODELS, licenses=["CC-BY-4.0", "unknown"])
+    write_tar(archive, {"oa.xml": licensed("by-nc")})
+    monkeypatch.setattr(articles, "load_model", lambda *_: FakeEmbedder())
+    report = rebuild_from_vectors(release, sources, remote)
+    assert report["missing_papers"] == []
+    with closing(sqlite3.connect(remote / "sqlite/litkit.sqlite3")) as db:
+        assert db.execute(
+            "SELECT pmcid,abstract,text_source,license FROM papers WHERE pmid=?", (B[0],)
+        ).fetchone() == ("PMC811", B[2], "pubmed", None)
+        assert not db.execute(
+            "SELECT 1 FROM chunks WHERE text LIKE '%distinctive full body%'"
+        ).fetchall()

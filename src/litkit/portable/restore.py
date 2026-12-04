@@ -70,7 +70,7 @@ class Rebuild:
             CREATE UNIQUE INDEX temp.owner_pmid ON owners(pmid) WHERE pmid IS NOT NULL;
             CREATE UNIQUE INDEX temp.owner_pmcid ON owners(pmcid) WHERE pmcid IS NOT NULL;
             CREATE TEMP TABLE picked(pid INTEGER PRIMARY KEY, priority INTEGER, verified INTEGER,
-                                     uri TEXT, content_sha BLOB);
+                                     uri TEXT, content_sha BLOB, allowed INTEGER);
         """
         )
         db.executemany(
@@ -141,7 +141,7 @@ class Rebuild:
             (uri, size, mtime, pid, content_sha),
         )
         previous = self.db.execute(
-            "SELECT priority,verified,uri,content_sha FROM picked WHERE pid=?", (pid,)
+            "SELECT priority,verified,uri,content_sha,allowed FROM picked WHERE pid=?", (pid,)
         ).fetchone()
         prior = json.loads(old[1]) if old else {}
         exact = (
@@ -169,7 +169,7 @@ class Rebuild:
         previous_doc = None
         if previous:
             previous_doc = self.db.execute(
-                "SELECT doc_id,pmid,pmcid FROM papers WHERE id=?", (pid,)
+                "SELECT doc_id,pmid,pmcid,text_source FROM papers WHERE id=?", (pid,)
             ).fetchone()
         if previous_doc and allowed:
             # A losing abstract may carry the only PMCID for the selected full text.
@@ -181,8 +181,19 @@ class Rebuild:
         if not priority:
             return
         rank = (priority, verified)
+        # An excluded authoritative OA edition bars older copies of its full text.
+        # A separately permitted PubMed abstract may still represent the citation.
+        fallback = bool(
+            previous
+            and not previous[4]
+            and allowed
+            and meta.get("text_source") == "pubmed"
+            and rank < previous[:2]
+        )
         if previous:
-            if rank < previous[:2] or (rank == previous[:2] and previous[3] == content_sha):
+            if (rank < previous[:2] and not fallback) or (
+                rank == previous[:2] and previous[3] == content_sha
+            ):
                 return
             if rank == previous[:2] and previous[2] != uri and old:
                 if verified:
@@ -190,10 +201,18 @@ class Rebuild:
                 raise ValueError(f"Ambiguous source editions for paper {pid}: {uri}")
         # Repeated occurrences of the same member retain archive order when neither
         # the publisher fingerprint nor the release text can distinguish them.
-        self.db.execute(
-            "INSERT OR REPLACE INTO picked VALUES(?,?,?,?,?)",
-            (pid, priority, verified, uri, content_sha),
-        )
+        if not fallback:
+            self.db.execute(
+                "INSERT OR REPLACE INTO picked VALUES(?,?,?,?,?,?)",
+                (pid, priority, verified, uri, content_sha, allowed),
+            )
+        if (
+            not allowed
+            and previous_doc
+            and previous_doc[3] == "pubmed"
+            and meta.get("text_source") == "jats-full-text"
+        ):
+            return
         if previous:
             self.db.execute("DELETE FROM chunks WHERE paper_id=?", (pid,))
             self.db.execute("DELETE FROM papers WHERE id=?", (pid,))
