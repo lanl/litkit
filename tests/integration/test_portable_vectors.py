@@ -9,6 +9,7 @@ import pytest
 from test_build_and_query import _ok, litkit
 
 from conftest import downgrade_to_0_3_33, jats, write_tar
+from litkit.index.io import faiss_load
 from litkit.portable.record import file_hash
 from litkit.portable.release import archive_names, export_vectors, read_manifest
 
@@ -31,7 +32,7 @@ def licensed_article(pmcid, title, license_code, body):
 @pytest.fixture
 def portable_source(tmp_path):
     workspace = tmp_path / "original"
-    sources = tmp_path / "sources"
+    sources = tmp_path / "papers.tar!"
     sources.mkdir()
     write_tar(
         sources / "papers.tar",
@@ -65,7 +66,7 @@ def test_export_copies_or_filters_vectors_and_does_not_ship_text(
     tmp_path, portable_source, licenses
 ):
     workspace, sources = portable_source
-    bundle = tmp_path / "release"
+    bundle = tmp_path / "文献 release"
     manifest = export_vectors(workspace, bundle, licenses=licenses, settings=MODELS)
     assert manifest["sources"][0]["sha256"] == file_hash(sources / "papers.tar")
     assert manifest["sources"][0]["settings"]["chunk_model"] == MODELS["chunk_model"]
@@ -74,7 +75,7 @@ def test_export_copies_or_filters_vectors_and_does_not_ship_text(
     with closing(sqlite3.connect(bundle / "mapping.sqlite3")) as mapping:
         for table, kind in (("articles", "papers"), ("passages", "chunks")):
             ids = [r[0] for r in mapping.execute(f"SELECT id FROM {table} ORDER BY id")]
-            index = faiss.read_index(str(bundle / f"{kind}.faiss"))
+            index = faiss_load(bundle / f"{kind}.faiss")
             assert sorted(faiss.vector_to_array(index.id_map)) == ids
             if not licenses:
                 assert file_hash(bundle / f"{kind}.faiss") == file_hash(
@@ -128,7 +129,7 @@ def test_export_uses_only_selected_sources_and_reads_ali_license(tmp_path):
     excluded.unlink()
     settings = tmp_path / "settings.json"
     settings.write_text(json.dumps(MODELS))
-    bundle = tmp_path / "release"
+    bundle = tmp_path / "文献 release"
     proc = _ok(
         litkit(
             workspace,
@@ -217,7 +218,7 @@ def test_legacy_export_preserves_first_member_id_without_upgrading_workspace(
             db.execute(f"ALTER TABLE {table} DROP COLUMN in_index")
         db.commit()
     before = file_hash(db_path)
-    bundle = tmp_path / "release"
+    bundle = tmp_path / "文献 release"
     export_vectors(workspace, bundle, licenses=["unknown"], settings=config)
     with closing(sqlite3.connect(bundle / "mapping.sqlite3")) as mapping:
         assert mapping.execute("SELECT id,doc_id FROM articles ORDER BY id").fetchall() == ids
@@ -254,7 +255,7 @@ def test_archive_names_use_publisher_path_syntax():
 
 def test_release_reader_checks_manifest_before_using_files(tmp_path, portable_source):
     workspace, _ = portable_source
-    bundle = tmp_path / "release"
+    bundle = tmp_path / "文献 release"
     manifest = export_vectors(workspace, bundle, settings=MODELS)
     assert read_manifest(bundle) == manifest
     entry = manifest["sources"][0]
@@ -271,3 +272,13 @@ def test_release_reader_checks_manifest_before_using_files(tmp_path, portable_so
         (bundle / "manifest.json").write_text(json.dumps(manifest | changed))
         with pytest.raises(ValueError, match=diagnostic):
             read_manifest(bundle, verify=False)
+
+
+def test_archive_names_can_be_downloaded_on_windows(tmp_path):
+    from litkit.portable.release import safe_path
+
+    with pytest.raises(ValueError, match="collide"):
+        archive_names(["/data/Cohort.tar", "/data/cohort.tar"])
+    for name in ("studies/CON.tar", "bad?/papers.tar", "trailing./papers.tar"):
+        with pytest.raises(ValueError, match="Invalid release path"):
+            safe_path(tmp_path, name)

@@ -675,6 +675,12 @@ def test_progressive_apis_work_on_readonly_legacy_db_without_new_columns(tmp_pat
         assert papers[0]["year"] is None
 
         # Filtering on missing columns returns empty cleanly (no OperationalError)
+        with pytest.warns(UserWarning, match="lacks publication types"):
+            assert search_papers(types="review", conn=ro) == []
+        warnings = []
+        assert search_passages("KRAS", exclude_types="review", mode="exact", conn=ro,
+                               result_warnings=warnings) == []
+        assert len(warnings) == 1 and "publication types" in warnings[0]
         assert search_papers(filters={"year_from": 2020}, conn=ro) == []
         assert search_papers(filters={"author": "Smith"}, conn=ro) == []
         assert search_papers(filters={"doi": "10.1/a"}, conn=ro) == []

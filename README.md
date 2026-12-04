@@ -105,7 +105,7 @@ and `--workspace`; see `litkit <command> --help`.
 
 | Command | Description |
 |--------|-------------|
-| `litkit search-papers [QUERY]` | Rank papers, or list them by metadata (`--year-from`, `--year-to`, `--author`, `--journal`, `--doi`, `--pmcid`, `--pmid`) |
+| `litkit search-papers [QUERY]` | Rank papers, or list them by metadata (repeatable `--type` and `--exclude-type`, `--year-from`, `--year-to`, `--author`, `--journal`, `--doi`, `--pmcid`, `--pmid`) |
 | `litkit search-passages QUERY` | `--mode hybrid` (default), `semantic`, or `exact` token search (`G12C`, `SHP-2`, `k_off`); `--section Methods` |
 | `litkit chunk-context PAPER ORD` | Chunks `ORD - window .. ORD + window` of one paper (`--window`, default 2) |
 | `litkit get-paper PAPER` | Metadata, abstract and ordered chunks (`--section`, `--no-include-tables`) |
@@ -116,6 +116,14 @@ per million chunks) and `search-papers --mode lexical` every paper; their defaul
 modes match exact tokens only within the Stage 1 shortlist.
 A DOI or a filename shared by multiple records returns `ambiguous_identifier` with two candidate `paper:N` handles. Use the exact handle from search results, or inspect the candidates to choose a record.
 Save a passage’s `evidence_handle` to check its full source text on later reads. Its `evidence:v1:` prefix prevents legacy readers from silently opening an unchecked location. It combines the paper, ordinal and a 96-bit prefix of SHA-256. After a content change, `chunk-context` and `get-paper` return `stale_handle` (exit 5). If the original text moved to exactly one other ordinal in the paper, the error includes a replacement handle. The Python APIs raise `StaleHandleError`. A numeric paper ID also carries a fingerprint of its document metadata so a reassigned row cannot silently change sources. Existing location handles still refer to the current index.
+Paper and passage results include the raw JATS `article_type`, normalized `types`
+and a `retracted` flag. A retraction notice has type `retraction`; the affected
+paper carries the flag. For archives from a text-fetch workspace, pass
+`--publication-manifest /path/to/.text-fetch/workspace.json` during ingest to
+include source publication types by exact archive member path. After a text-fetch
+metadata refresh, rerun the update with the same archive and manifest to refresh
+its publication status while reusing the existing embeddings. Rebuild existing
+workspaces to populate these fields for previously indexed papers.
 The same operations are available in Python as `litkit.retrieval.search_papers`,
 `search_passages`, `get_chunk_context` and `get_paper`.
 

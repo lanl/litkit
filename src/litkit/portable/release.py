@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import tarfile
 from contextlib import closing, contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -22,6 +23,7 @@ from litkit.db.publication import read_publication
 from litkit.db.schema import get_stage1_mode, table_columns
 from litkit.index.ids import copy_hnsw_without_ids, make_id_selector, safe_remove_ids
 from litkit.index.introspection import kind_and_core
+from litkit.index.io import faiss_load, write_index
 from litkit.portable.record import archive_checksum, file_hash
 
 FORMAT_VERSION = 1
@@ -40,6 +42,7 @@ PAPER_FIELDS = (
     "article_type",
     "publication_types",
     "retracted",
+    "publication_source",
 )
 CATALOG = """
 CREATE TABLE articles(id INTEGER PRIMARY KEY, doc_id TEXT UNIQUE NOT NULL, metadata TEXT NOT NULL,
@@ -70,17 +73,41 @@ def new_directory(destination):
         stage.rename(destination)
 
 
-def archive_member(uri):
-    archive, separator, member = uri.removeprefix("tar://").partition("!/")
-    # The separator can also occur in a source directory or in the member name.
-    while "!/" in member and not archive.lower().endswith(
-        (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
-    ):
-        directory, separator, member = member.partition("!/")
-        archive += "!/" + directory
-    if not uri.startswith("tar://") or not separator or not member:
+def archive_member(uri, recorded=(), source_root=None):
+    if not uri.startswith("tar://"):
         raise ValueError(f"Cannot identify the source archive for {uri!r}")
-    return archive, member
+    path = uri.removeprefix("tar://")
+    candidates = [
+        (path[: m.start()], path[m.end() :]) for m in re.finditer("!/", path) if m.end() < len(path)
+    ]
+    # A directory or an XML member may itself contain the delimiter.
+    matches = [pair for pair in candidates if pair[0] in recorded]
+    if not matches:
+        matches = [
+            pair
+            for pair in candidates
+            if pair[0]
+            .lower()
+            .endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz"))
+        ]
+        if len(matches) > 1:
+            located = []
+            for archive, member in matches:
+                local = Path(archive)
+                if not local.is_file() and source_root:
+                    name = archive_names([*recorded, archive])[archive]
+                    local = safe_path(source_root, name)
+                if local.is_file():
+                    with tarfile.open(local, "r:*") as handle:
+                        try:
+                            handle.getmember(member)
+                        except KeyError:
+                            continue
+                    located.append((archive, member))
+            matches = located
+    if len(matches) != 1:
+        raise ValueError(f"Cannot identify a unique source archive for {uri!r}")
+    return matches[0]
 
 
 def archive_names(originals):
@@ -98,7 +125,7 @@ def archive_names(originals):
             volume = path.drive.strip("\\/").replace(":", "").replace("\\", "/")
             parts = (volume, *parts[1:])
         result[name] = PurePosixPath(*parts).as_posix()
-    if len(set(result.values())) != len(result):
+    if len({s.casefold() for s in result.values()}) != len(result):
         raise ValueError("Source archive names collide after conversion to portable paths")
     return result
 
@@ -112,6 +139,12 @@ def safe_path(root, relative):
         or "\\" in relative
         or PureWindowsPath(relative).drive
         or ".." in PurePosixPath(relative).parts
+        or any(
+            PureWindowsPath(part).is_reserved()
+            or part.endswith((" ", "."))
+            or re.search(r'[<>:"|?*\x00-\x1f]', part)
+            for part in PurePosixPath(relative).parts
+        )
     ):
         raise ValueError(f"Invalid release path {relative!r}")
     path = (Path(root) / relative).resolve()
@@ -140,7 +173,7 @@ def export_index(db, catalog, kind, source, target, *, filtered):
         )
     if selected == row_count:
         shutil.copyfile(source, target)
-    index = faiss.read_index(str(target if selected == row_count else source))
+    index = faiss_load(target if selected == row_count else source)
     if not isinstance(index, faiss.IndexIDMap2):
         raise ValueError(f"{kind} index has no external ID map")
     if index.id_map.size() != index.ntotal:
@@ -180,7 +213,7 @@ def export_index(db, catalog, kind, source, target, *, filtered):
         remove_labels(index, excluded)
         if index.ntotal != selected:
             raise ValueError(f"Could not remove all excluded {kind} vectors")
-        faiss.write_index(index, str(target))
+        write_index(index, target)
     return {"kind": kind_and_core(index)[0], "dimension": index.d, "count": index.ntotal}
 
 
@@ -204,6 +237,10 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
             catalog.executescript(CATALOG)
             cols = table_columns(db, "papers")
             fields = {k: f"p.{k}" if k in cols else "NULL" for k in PAPER_FIELDS}
+            if "publication_source" in cols:
+                fields["publication_source"] = (
+                    "CASE WHEN p.publication_source IS NOT NULL THEN lower(hex(p.publication_source)) END"
+                )
             if "doc_id" not in cols:
                 # Match the stable identifier assigned by the pre-0.3.34 migration.
                 db.execute(
@@ -214,7 +251,11 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                 fields["doc_id"] = "(SELECT path FROM first_files WHERE paper_id=p.id)"
             embedding = "p.embedding_text" if "embedding_text" in cols else "NULL"
             member = "p.build_member" if "build_member" in cols else "NULL"
-            db.create_function("source_archive", 1, lambda uri: archive_member(uri)[0])
+            records = {}
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='build_sources'").fetchone():
+                for path, sha, size, options in db.execute("SELECT * FROM build_sources"):
+                    records.setdefault(path, []).append((sha, size, json.loads(options)))
+            db.create_function("source_archive", 1, lambda uri: archive_member(uri, records, source_root)[0])
             source_paths = archive_names(
                 r[0]
                 for r in db.execute(
@@ -286,7 +327,7 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                 "SELECT f.path,f.paper_id FROM files f JOIN papers p ON p.id=f.paper_id" + where,
                 allowed,
             ):
-                original, member_name = archive_member(path)
+                original, member_name = archive_member(path, records, source_root)
                 selected_sources.add(original)
                 catalog.execute(
                     "INSERT INTO files VALUES (?,?,?,?)",
@@ -304,10 +345,6 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                 "indices": {},
                 "checksums": {},
             }
-            records = {}
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='build_sources'").fetchone():
-                for path, sha, size, options in db.execute("SELECT * FROM build_sources"):
-                    records.setdefault(path, []).append((sha, size, json.loads(options)))
             for original in sorted(selected_sources, key=source_paths.__getitem__):
                 name = source_paths[original]
                 supplied = defaults | by_source.get(name, {})
@@ -480,10 +517,11 @@ def read_manifest(release, *, verify=True):
             or item["size"] < 0
         ):
             raise ValueError("Invalid source archive checksum or size")
-        path = safe_path(release, item.get("name"))
-        if path in names:
+        safe_path(release, item.get("name"))
+        name = item["name"].casefold()
+        if name in names:
             raise ValueError(f"Duplicate source archive {item['name']!r}")
-        names.add(path)
+        names.add(name)
         validate_settings(item.get("settings"), data["stage1_mode"])
     validate_models(data["sources"], data["stage1_mode"])
     if verify:

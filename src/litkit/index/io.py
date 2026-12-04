@@ -53,14 +53,19 @@ def _assert_faiss_locked() -> None:
         )
 
 
-def _write_index_atomically(index: faiss.Index, path: Path) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
+def write_index(index: faiss.Index, path: Path) -> None:
+    """Write to a caller-owned file, including Unicode paths on Windows."""
     if os.name == "nt":
         # FAISS 1.8 uses narrow filenames on Windows. Python opens Unicode paths.
-        with tmp.open("wb") as stream:
+        with path.open("wb") as stream:
             faiss.write_index(index, faiss.PyCallbackIOWriter(stream.write))
     else:
-        faiss.write_index(index, str(tmp))
+        faiss.write_index(index, str(path))
+
+
+def _write_index_atomically(index: faiss.Index, path: Path) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    write_index(index, tmp)
 
     # fsync the temp file before rename for durability
     try:

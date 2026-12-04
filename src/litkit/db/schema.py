@@ -45,7 +45,11 @@ CREATE TABLE IF NOT EXISTS papers (
   -- Paper vector input when multiple versions share an ID
   embedding_text TEXT,
   references_json TEXT,
-  license TEXT, license_url TEXT, build_member TEXT
+  license TEXT, license_url TEXT, build_member TEXT,
+  publication_source BLOB,
+  article_type TEXT,
+  publication_types TEXT,
+  retracted INTEGER
 );
 CREATE TABLE IF NOT EXISTS chunks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -90,7 +94,8 @@ def optional_paper_columns(
     prefix = f"{alias}." if alias else ""
     return {
         name: (f"{prefix}{name}" if name in cols else "NULL")
-        for name in ("doc_id", "source_path", "doi", "year", "authors", "journal", "references_json", "license", "license_url", "build_member")
+        for name in ("doc_id", "source_path", "doi", "year", "authors", "journal", "references_json",
+                     "license", "license_url", "build_member", "publication_source", "article_type", "publication_types", "retracted")
     }
 
 
@@ -231,6 +236,16 @@ def paper_embedding_column(conn: sqlite3.Connection, schema: str = "main") -> st
     return "p.embedding_text" if "embedding_text" in columns else "NULL"
 
 
+def paper_embedding_input(conn: sqlite3.Connection) -> str:
+    """SQL for the exact paper input used to backfill or verify a legacy row."""
+    recorded = paper_embedding_column(conn)
+    return (
+        f"COALESCE(NULLIF({recorded}, ''), (SELECT NULLIF(c.text,'') FROM chunks c "
+        "WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id DESC LIMIT 1), "
+        "NULLIF(TRIM(COALESCE(p.title,'') || ' ' || COALESCE(p.abstract,'')),''), 'untitled')"
+    )
+
+
 def ensure_paper_embedding_column(conn: sqlite3.Connection) -> None:
     """Upgrade a writable connection opened on a database from an earlier release."""
     if paper_embedding_column(conn) == "NULL":
@@ -240,6 +255,10 @@ def ensure_paper_embedding_column(conn: sqlite3.Connection) -> None:
 _ADDED_COLUMNS = (
     ("papers", "license", "TEXT"), ("papers", "license_url", "TEXT"),
     ("papers", "build_member", "TEXT"),
+    ("papers", "publication_source", "BLOB"),
+    ("papers", "article_type", "TEXT"),
+    ("papers", "publication_types", "TEXT"),
+    ("papers", "retracted", "INTEGER"),
     ("papers", "references_json", "TEXT"),
     ("chunks", "cited_refs", "TEXT"),
     ("papers", "in_index", "INTEGER DEFAULT 0"),

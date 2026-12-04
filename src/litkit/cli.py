@@ -1608,6 +1608,7 @@ def _build_or_update_indices(args):
         chunk_min_chars=int(getattr(args, "chunk_min_chars", BODY_MIN_CHARS)),
         chunk_overlap=int(getattr(args, "chunk_overlap", CHUNK_OVERLAP_CHARS)),
         ckpt_shard_id=ckpt_shard_id,
+        publication_manifest=getattr(args, "publication_manifest", None),
         _producer_locked=args.embed_producer,
         parse_workers=args.parse_workers,
         include_tables=include_tables,
@@ -1958,6 +1959,7 @@ def main():
         "true",
         "yes",
     )
+    ap.add_argument("--publication-manifest", type=Path, help="text-fetch .text-fetch/workspace.json for the input archives")
     ap.add_argument(
         "--include-tables",
         action=argparse.BooleanOptionalAction,
