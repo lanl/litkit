@@ -318,6 +318,8 @@ def process_tar_files(
             return
         if embed_producer:
             publication.reserve()
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
         if local is not None:
             cur.execute("UPDATE papers SET article_type=?, publication_types=?, retracted=? WHERE id=?",
                         (*fields, local[0]))

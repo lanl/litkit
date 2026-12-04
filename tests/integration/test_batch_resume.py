@@ -1604,3 +1604,27 @@ def test_queued_manifest_refresh_cannot_replace_a_newer_archive_revision(tmp_pat
         merge_shard_databases(main, delete_after_merge=True, segment_dir=producer.segments)
         paper = get_paper("PMC41", conn=main)
         assert (paper["title"], paper["retracted"]) == ("Report B", False)
+
+
+def test_failed_manifest_publication_rolls_back_an_autocommit_connection(tmp_path, monkeypatch):
+    from litkit.build.publication import BatchPublication
+    from litkit.retrieval import get_paper
+
+    member = "valid/paper.xml"
+    archive = write_tar(tmp_path / "a.tar", {member: jats(pmcid="PMC41", title="Report")})
+    producer = Build(tmp_path / "sqlite", archive)
+    producer.run()
+    sidecar = tmp_path / "workspace.json"
+    sidecar.write_text('{"articles":{"valid/paper.xml":{"retracted":true}}}')
+
+    def interrupt(*args):
+        raise OSError("interrupted before publication")
+
+    with closing(sqlite3.connect(producer.db, autocommit=True)) as db:
+        with monkeypatch.context() as fault:
+            fault.setattr(BatchPublication, "publish", interrupt)
+            with pytest.raises(OSError, match="interrupted before publication"):
+                producer.run(conn=db, publication_manifest=sidecar)
+        assert get_paper("PMC41", conn=db)["retracted"] is False
+        assert producer.run(conn=db, publication_manifest=sidecar)[2:] == (0, 0)
+        assert get_paper("PMC41", conn=db)["retracted"] is True
