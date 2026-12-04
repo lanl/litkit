@@ -649,8 +649,7 @@ def test_writer_killed_before_its_throttled_save_keeps_a_revision_vector(
     assert "stopped before the final save" in stopped.stderr, stopped.stderr[-2000:]
     (ws / "sqlite" / "faiss_writer.guard").unlink(missing_ok=True)
     _ok(litkit(ws, "--faiss-writer", "--reconcile-only", *indexes))
-    # HNSW also keeps the old vector beside the new one (#7).
-    assert _vectors_match_text(ws, duplicates=papers_index == "hnsw") == {
+    assert _vectors_match_text(ws) == {
         "papers": [],
         "chunks": [],
     }

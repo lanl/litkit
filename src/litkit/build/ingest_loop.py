@@ -41,6 +41,8 @@ from litkit.index import (
     faiss_save,
     faiss_save_force,
 )
+from litkit.index.ids import copy_hnsw_without_ids
+from litkit.index.introspection import kind_and_core
 from litkit.db import (
     already_processed as db_already_processed,
     register_file as db_register_file,
@@ -151,7 +153,15 @@ def _stage_index(cur, table, index, path, ids, vectors, removed, *, rebuild):
     force = not index.ntotal or bool(removed)
     if removed:
         stale = removed if rebuild else removed.union(ids)
-        safe_remove_ids(index, make_id_selector(sorted(stale)))
+        if kind_and_core(index)[0] == "hnsw":
+            # A saved graph cannot remove nodes in place. Build a replacement
+            # only when a retired ID is already in the graph.
+            if not stale.isdisjoint(faiss.vector_to_array(index.id_map)):
+                replacement = faiss.clone_index(index)
+                copy_hnsw_without_ids(index, replacement, stale)
+                index = replacement
+        else:
+            safe_remove_ids(index, make_id_selector(sorted(stale)))
     added, ids_added = add_with_ids_dedup(index, ids, vectors, skip_dedup=rebuild or bool(removed))
     save = faiss_save_force if force else faiss_save
     if (added or removed) and save(index, path):
@@ -613,51 +623,37 @@ def process_tar_files(
                         )
                         pid = cur.lastrowid
 
-                    seen_this_path = (
-                        cur.execute("SELECT 1 FROM files WHERE path=?", (str(f),)).fetchone()
-                        is not None
-                    )
-                    old_ids = []
-                    if seen_this_path or (shard_revision and existing_row):
-                        old_ids = [row[0] for row in cur.execute(
-                            "SELECT id FROM chunks WHERE paper_id=?", (pid,)
-                        )]
-                        cur.execute("DELETE FROM chunks WHERE paper_id=?", (pid,))
-                        cur.execute("UPDATE papers SET in_index=0 WHERE id=?", (pid,))
-
-                    db_register_file(cur, str(f), pid, st)
-
                     ta = (meta["title"] or "").strip()
                     ab = (meta["abstract"] or "").strip()
                     ta_ab = (ta + " " + ab).strip() or (
                         meta["paragraphs"][0][:800] if meta["paragraphs"] else "untitled"
                     )
-                    # Rebuilds keep the first canonical paper embedding, including
-                    # when an alias arrives after its original batch was published.
-                    # Updates still embed revised text received under a new path.
+                    old_ids = []
                     reuse_embedding = False
                     if existing_row:
-                        if previous_text is None and not seen_this_path:
+                        if previous_text is None:
                             prior = cur.execute(
                                 "SELECT text FROM chunks WHERE paper_id=? AND ord=-1 ORDER BY id DESC LIMIT 1",
                                 (pid,),
                             ).fetchone()
                             previous_text = prior[0] if prior else None
-                        reuse_embedding = (not seen_this_path and previous_text is not None
-                                           and (rebuilding_tar or previous_text == ta_ab))
-                        cur.execute(
-                            "UPDATE papers SET embedding_text=? WHERE id=?",
-                            (previous_text if reuse_embedding else ta_ab, pid),
-                        )
+                        reuse_embedding = previous_text == ta_ab
+                        old_ids = [row[0] for row in cur.execute(
+                            "SELECT id FROM chunks WHERE paper_id=?", (pid,)
+                        )]
+                        cur.execute("DELETE FROM chunks WHERE paper_id=?", (pid,))
+                        if not reuse_embedding:
+                            cur.execute("UPDATE papers SET in_index=0 WHERE id=?", (pid,))
+
+                    db_register_file(cur, str(f), pid, st)
                     # Another shard may have installed a different version
                     # since this retained shard last embedded the paper.
                     if paper_embedder is not None and (not reuse_embedding or shard_revision):
                         paper_ids_buf.append(pid)
-                        paper_texts_buf.append(previous_text if reuse_embedding else ta_ab)
+                        paper_texts_buf.append(ta_ab)
                         paper_doc_ids_buf.append(canon_doc_id)
-                    if shard_revision or (existing_row and seen_this_path):
+                    if existing_row or shard_revision:
                         if not shard_revision:
-                            # A revised member may now carry an ID another row owns.
                             pmid, pmcid = available_citation_ids(canon_doc_id, pmid, pmcid, cur, merged)
                         cur.execute(
                             "UPDATE papers SET title=?, abstract=?, source_path=?, embedding_text=?, "
@@ -670,7 +666,7 @@ def process_tar_files(
                                 meta["title"],
                                 meta["abstract"],
                                 meta.get("source_path"),
-                                previous_text if reuse_embedding else ta_ab,
+                                ta_ab,
                                 meta.get("doi"),
                                 meta.get("year"),
                                 meta.get("authors"),
@@ -680,21 +676,8 @@ def process_tar_files(
                                 pid,
                             ),
                         )
-                    elif existing_row:
-                        cur.execute(
-                            "UPDATE papers SET "
-                            "doi=COALESCE(NULLIF(doi, ''), ?), "
-                            "year=COALESCE(year, ?), "
-                            "authors=COALESCE(NULLIF(authors, ''), ?), "
-                            "journal=COALESCE(NULLIF(journal, ''), ?) WHERE id=?",
-                            (
-                                meta.get("doi"),
-                                meta.get("year"),
-                                meta.get("authors"),
-                                meta.get("journal"),
-                                pid,
-                            ),
-                        )
+                    else:
+                        cur.execute("UPDATE papers SET embedding_text=? WHERE id=?", (ta_ab, pid))
 
                     bibliography = meta.get("references")
                     cur.execute("UPDATE papers SET references_json=? WHERE id=?", (

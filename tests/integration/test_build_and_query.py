@@ -483,7 +483,6 @@ def _index_args(paper_index):
     return ["--chunks-index", "flat", "--papers-index", paper_index]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#7: reappearing PMCID duplicated")
 @pytest.mark.parametrize("paper_index", PAPER_INDEXES)
 def test_update_same_pmcid_in_new_tar_does_not_duplicate(isolated_env, corpus_dir, paper_index):
     ws = isolated_env
@@ -523,7 +522,6 @@ def _assert_db_matches_indexes(ws):
     assert _ntotal(ws, "chunks.faiss") == _count(ws, "SELECT COUNT(*) FROM chunks")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#7: same PMCID in two tars")
 @pytest.mark.parametrize(
     "batch",
     [
