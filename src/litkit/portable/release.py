@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
 from contextlib import closing, contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import faiss
 import numpy as np
@@ -21,7 +22,7 @@ from litkit.db.publication import read_publication
 from litkit.db.schema import get_stage1_mode, table_columns
 from litkit.index.ids import copy_hnsw_without_ids, make_id_selector, safe_remove_ids
 from litkit.index.introspection import kind_and_core
-from litkit.portable.record import file_hash
+from litkit.portable.record import archive_checksum, file_hash
 
 FORMAT_VERSION = 1
 PAPER_FIELDS = (
@@ -70,13 +71,49 @@ def new_directory(destination):
 
 
 def archive_member(uri):
-    archive, separator, member = uri.removeprefix("tar://").rpartition("!/")
+    archive, separator, member = uri.removeprefix("tar://").partition("!/")
+    # The separator can also occur in a source directory or in the member name.
+    while "!/" in member and not archive.lower().endswith(
+        (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
+    ):
+        directory, separator, member = member.partition("!/")
+        archive += "!/" + directory
     if not uri.startswith("tar://") or not separator or not member:
         raise ValueError(f"Cannot identify the source archive for {uri!r}")
     return archive, member
 
 
+def archive_names(originals):
+    """Relativize publisher paths using their original platform's path syntax."""
+    paths = {
+        name: PureWindowsPath(name) if PureWindowsPath(name).drive else PurePosixPath(name)
+        for name in originals
+    }
+    common = os.path.commonprefix([path.parent.parts for path in paths.values()]) if paths else ()
+    result = {}
+    for name, path in paths.items():
+        parts = path.parts[len(common) :]
+        if path.anchor and not common:
+            # Different Windows volumes have no common parent directory.
+            volume = path.drive.strip("\\/").replace(":", "").replace("\\", "/")
+            parts = (volume, *parts[1:])
+        result[name] = PurePosixPath(*parts).as_posix()
+    if len(set(result.values())) != len(result):
+        raise ValueError("Source archive names collide after conversion to portable paths")
+    return result
+
+
 def safe_path(root, relative):
+    if (
+        not isinstance(relative, str)
+        or not relative
+        or str(PurePosixPath(relative)) != relative
+        or relative == "."
+        or "\\" in relative
+        or PureWindowsPath(relative).drive
+        or ".." in PurePosixPath(relative).parts
+    ):
+        raise ValueError(f"Invalid release path {relative!r}")
     path = (Path(root) / relative).resolve()
     if Path(relative).is_absolute() or not path.is_relative_to(Path(root).resolve()):
         raise ValueError(f"Invalid release path {relative!r}")
@@ -92,12 +129,22 @@ def remove_labels(index, ids):
         safe_remove_ids(index, make_id_selector(ids))
 
 
-def export_index(db, catalog, kind, source, target):
+def export_index(db, catalog, kind, source, target, *, filtered):
     """Check the entire label mapping before publishing even a filtered subset."""
-    index = faiss.read_index(str(source))
+    mapping = "articles" if kind == "papers" else "passages"
+    row_count = db.execute(f"SELECT count(*) FROM {kind}").fetchone()[0]
+    selected = catalog.execute(f"SELECT count(*) FROM {mapping}").fetchone()[0]
+    if not filtered and selected != row_count:
+        raise ValueError(
+            f"Some {kind} rows have no matching paper. Reconcile the workspace before export."
+        )
+    if selected == row_count:
+        shutil.copyfile(source, target)
+    index = faiss.read_index(str(target if selected == row_count else source))
     if not isinstance(index, faiss.IndexIDMap2):
         raise ValueError(f"{kind} index has no external ID map")
-    mapping = "articles" if kind == "papers" else "passages"
+    if index.id_map.size() != index.ntotal:
+        raise ValueError(f"Incomplete {kind} vector ID map. Reconcile the workspace before export.")
     catalog.execute("DROP TABLE IF EXISTS temp.labels")
     catalog.execute("CREATE TEMP TABLE labels(id INTEGER PRIMARY KEY)")
     labels = faiss.rev_swig_ptr(index.id_map.data(), index.ntotal) if index.ntotal else []
@@ -107,10 +154,9 @@ def export_index(db, catalog, kind, source, target):
         raise ValueError(
             f"Duplicate {kind} vectors. Reconcile the workspace before export."
         ) from error
-    row_count = db.execute(f"SELECT count(*) FROM {kind}").fetchone()[0]
-    if (
-        row_count != index.ntotal
-        or db.execute(f"SELECT 1 FROM {kind} WHERE in_index IS NOT 1 LIMIT 1").fetchone()
+    if row_count != index.ntotal or (
+        "in_index" in table_columns(db, kind)
+        and db.execute(f"SELECT 1 FROM {kind} WHERE in_index IS NOT 1 LIMIT 1").fetchone()
     ):
         raise ValueError(f"Incomplete {kind} index. Reconcile the workspace before export.")
     if any(
@@ -122,19 +168,19 @@ def export_index(db, catalog, kind, source, target):
         )
     ):
         raise ValueError(f"{kind} vector IDs differ from workspace rows. Reconcile before export.")
-    if catalog.execute(f"SELECT id FROM {mapping} EXCEPT SELECT id FROM labels LIMIT 1").fetchone():
-        raise ValueError(f"Missing {kind} vector ID")
-    excluded = np.fromiter(
-        (r[0] for r in catalog.execute(f"SELECT id FROM labels EXCEPT SELECT id FROM {mapping}")),
-        dtype=np.int64,
-    )
-    if len(excluded):
+    # Mapping IDs were selected from the same SQLite snapshot that matched all labels above.
+    if selected != row_count:
+        excluded = np.fromiter(
+            (
+                r[0]
+                for r in catalog.execute(f"SELECT id FROM labels EXCEPT SELECT id FROM {mapping}")
+            ),
+            dtype=np.int64,
+        )
         remove_labels(index, excluded)
-        if index.ntotal != row_count - len(excluded):
+        if index.ntotal != selected:
             raise ValueError(f"Could not remove all excluded {kind} vectors")
         faiss.write_index(index, str(target))
-    else:
-        shutil.copyfile(source, target)
     return {"kind": kind_and_core(index)[0], "dimension": index.d, "count": index.ntotal}
 
 
@@ -157,33 +203,40 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
         ):
             catalog.executescript(CATALOG)
             cols = table_columns(db, "papers")
-            fields = [f"p.{k}" if k in cols else "NULL" for k in PAPER_FIELDS]
+            fields = {k: f"p.{k}" if k in cols else "NULL" for k in PAPER_FIELDS}
+            if "doc_id" not in cols:
+                # Match the stable identifier assigned by the pre-0.3.34 migration.
+                db.execute(
+                    """CREATE TEMP TABLE first_files AS SELECT paper_id,path FROM files
+                              WHERE rowid IN (SELECT MIN(rowid) FROM files GROUP BY paper_id)"""
+                )
+                db.execute("CREATE UNIQUE INDEX first_files_id ON first_files(paper_id)")
+                fields["doc_id"] = "(SELECT path FROM first_files WHERE paper_id=p.id)"
             embedding = "p.embedding_text" if "embedding_text" in cols else "NULL"
             member = "p.build_member" if "build_member" in cols else "NULL"
-            source_paths = {}
-            source_names = [
+            db.create_function("source_archive", 1, lambda uri: archive_member(uri)[0])
+            source_paths = archive_names(
                 r[0]
                 for r in db.execute(
-                    "SELECT DISTINCT substr(path,7,instr(path,'!/')-7) FROM files WHERE path LIKE 'tar://%'"
+                    "SELECT DISTINCT source_archive(path) FROM files WHERE path LIKE 'tar://%!/_%'"
                 )
-            ]
-            common = (
-                Path(os.path.commonpath([str(Path(p).parent) for p in source_names]))
-                if source_names
-                else Path(".")
             )
-            for original in source_names:
-                source_paths[original] = Path(original).relative_to(common).as_posix()
-            allowed = set(licenses)
+            defaults, by_source = supplied_settings(settings, source_paths.values())
+            allowed = tuple(licenses)
+            where = ""
+            if allowed:
+                placeholders = ",".join("?" for _ in allowed)
+                where = (
+                    f" WHERE coalesce(nullif({fields['license']},''),'unknown') IN ({placeholders})"
+                )
             for row in db.execute(
-                f"""SELECT p.id,{','.join(fields)}, {member},
+                f"""SELECT p.id,{','.join(fields.values())}, {member},
                 COALESCE({embedding}, (SELECT text FROM chunks WHERE paper_id=p.id AND ord=-1 ORDER BY id DESC LIMIT 1),
-                trim(coalesce(title,'') || ' ' || coalesce(abstract,''))) FROM papers p ORDER BY p.id"""
+                trim(coalesce(title,'') || ' ' || coalesce(abstract,''))) FROM papers p {where} ORDER BY p.id""",
+                allowed,
             ):
                 pid = row[0]
                 metadata = dict(zip(PAPER_FIELDS, row[1:-2], strict=True))
-                if allowed and (metadata.get("license") or "unknown") not in allowed:
-                    continue
                 if not metadata["doc_id"]:
                     raise ValueError(f"Paper {pid} has no stable doc_id")
                 catalog.execute(
@@ -217,22 +270,27 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                     )
                     + "\n"
                 )
-            # Read passages in index order per selected paper, bounding memory by a single row.
-            for (pid,) in catalog.execute("SELECT id FROM articles"):
-                catalog.executemany(
-                    "INSERT INTO passages VALUES (?,?,?,?)",
-                    (
-                        (cid, pid, ordinal, digest(text))
-                        for cid, ordinal, text in db.execute(
-                            "SELECT id,ord,text FROM chunks WHERE paper_id=?", (pid,)
-                        )
-                    ),
-                )
-            for path, pid in db.execute("SELECT path,paper_id FROM files"):
+            catalog.executemany(
+                "INSERT INTO passages VALUES (?,?,?,?)",
+                (
+                    (cid, pid, ordinal, digest(text))
+                    for cid, pid, ordinal, text in db.execute(
+                        "SELECT c.id,c.paper_id,c.ord,c.text FROM chunks c JOIN papers p ON p.id=c.paper_id"
+                        + where,
+                        allowed,
+                    )
+                ),
+            )
+            selected_sources = set()
+            for path, pid in db.execute(
+                "SELECT f.path,f.paper_id FROM files f JOIN papers p ON p.id=f.paper_id" + where,
+                allowed,
+            ):
                 original, member_name = archive_member(path)
+                selected_sources.add(original)
                 catalog.execute(
-                    "INSERT INTO files SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM articles WHERE id=?)",
-                    (source_paths[original], member_name, pid, path, pid),
+                    "INSERT INTO files VALUES (?,?,?,?)",
+                    (source_paths[original], member_name, pid, path),
                 )
             if catalog.execute(
                 "SELECT id FROM articles EXCEPT SELECT paper_id FROM files LIMIT 1"
@@ -241,7 +299,7 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
             manifest = {
                 "format": FORMAT_VERSION,
                 "stage1_mode": get_stage1_mode(db),
-                "licenses": list(licenses),
+                "licenses": list(allowed),
                 "sources": [],
                 "indices": {},
                 "checksums": {},
@@ -250,7 +308,9 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='build_sources'").fetchone():
                 for path, sha, size, options in db.execute("SELECT * FROM build_sources"):
                     records.setdefault(path, []).append((sha, size, json.loads(options)))
-            for original, name in source_paths.items():
+            for original in sorted(selected_sources, key=source_paths.__getitem__):
+                name = source_paths[original]
+                supplied = defaults | by_source.get(name, {})
                 options = records.get(original, [])
                 if len(options) > 1:
                     raise ValueError(
@@ -258,16 +318,18 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                     )
                 if options:
                     sha, size, config = options[0]
-                    config = complete_settings(config, settings or {})
+                    config = complete_settings(config, supplied)
                 else:
                     path = safe_path(source_root, name) if source_root else Path(original)
-                    if not settings or not path.is_file():
+                    if not supplied or not path.is_file():
                         raise ValueError(
                             f"Legacy source {name} needs its archive and explicit build settings"
                         )
-                    config, sha, size = settings, file_hash(path), path.stat().st_size
+                    sha, size = archive_checksum(path)
+                    config = supplied
                 validate_settings(config, manifest["stage1_mode"])
                 manifest["sources"].append(dict(name=name, sha256=sha, size=size, settings=config))
+            validate_models(manifest["sources"], manifest["stage1_mode"])
             for kind, path in (
                 ("papers", paths.paper_index_path),
                 ("chunks", paths.chunk_index_path),
@@ -275,7 +337,9 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                 if kind == "papers" and manifest["stage1_mode"] == "none":
                     continue
                 name = f"{kind}.faiss"
-                manifest["indices"][kind] = export_index(db, catalog, kind, path, stage / name)
+                manifest["indices"][kind] = export_index(
+                    db, catalog, kind, path, stage / name, filtered=bool(allowed)
+                )
             catalog.commit()
         for name in (
             "mapping.sqlite3",
@@ -286,7 +350,28 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
         (stage / "manifest.json").write_text(
             json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
         )
+        read_manifest(stage, verify=False)
     return manifest
+
+
+def supplied_settings(settings, names):
+    if settings is None:
+        return {}, {}
+    if not isinstance(settings, dict):
+        raise ValueError("Build settings must be a JSON object")
+    if not {"defaults", "sources"}.intersection(settings):
+        return settings, {}
+    if settings.keys() - {"defaults", "sources"}:
+        raise ValueError("Place shared build settings under 'defaults' when using 'sources'")
+    defaults = settings.get("defaults", {})
+    sources = settings.get("sources", {})
+    if not isinstance(defaults, dict) or not isinstance(sources, dict):
+        raise ValueError("Build settings defaults and sources must be JSON objects")
+    if unknown := sources.keys() - set(names):
+        raise ValueError(f"Unknown source names in build settings: {sorted(unknown)}")
+    if any(not isinstance(value, dict) for value in sources.values()):
+        raise ValueError("Each source's settings must be a JSON object")
+    return defaults, sources
 
 
 def complete_settings(recorded, supplied):
@@ -313,27 +398,94 @@ def validate_settings(settings, mode):
         "paper_model",
         "chunk_model",
     }
+    if not isinstance(settings, dict):
+        raise ValueError("Build settings must be a JSON object")
     if missing := required.difference(settings):
         raise ValueError(f"Missing build settings: {sorted(missing)}")
+    if not isinstance(settings["litkit_version"], str) or not settings["litkit_version"].strip():
+        raise ValueError("Supply the LitKit version in the build settings")
+    if not isinstance(settings["include_tables"], bool):
+        raise ValueError("include_tables must be a boolean")
+    for key in ("chunk_target_chars", "chunk_min_chars", "chunk_overlap", "max_table_chars"):
+        if type(settings[key]) is not int:
+            raise ValueError(f"{key} must be an integer")
     for key in (("chunk_model",) if mode == "none" else ("paper_model", "chunk_model")):
         model = settings[key]
-        if not model or not model.get("name") or not model.get("revision"):
+        if not isinstance(model, dict) or not all(
+            isinstance(model.get(k), str) and model[k].strip() for k in ("name", "revision")
+        ):
             raise ValueError(f"Supply the model name and revision for {key} in the build settings")
+
+
+def validate_models(sources, mode):
+    if len(sources) < 2:
+        return
+    for key in (("chunk_model",) if mode == "none" else ("paper_model", "chunk_model")):
+        first = sources[0]
+        reference = first["settings"][key]
+        for source in sources[1:]:
+            model = source["settings"][key]
+            if (model["name"], model["revision"]) != (reference["name"], reference["revision"]):
+                raise ValueError(
+                    f"{key} differs between {first['name']} ({reference['name']}@{reference['revision']}) "
+                    f"and {source['name']} ({model['name']}@{model['revision']}). "
+                    "Rebuild the index with one model revision."
+                )
 
 
 def read_manifest(release, *, verify=True):
     release = Path(release)
     data = json.loads((release / "manifest.json").read_text(encoding="utf-8"))
-    if data["format"] != FORMAT_VERSION or data["stage1_mode"] not in {"specter2", "mpnet", "none"}:
+    if (
+        not isinstance(data, dict)
+        or type(data.get("format")) is not int
+        or data["format"] != FORMAT_VERSION
+        or data.get("stage1_mode") not in ("specter2", "mpnet", "none")
+    ):
         raise ValueError("Unsupported vector release format or Stage-1 mode")
-    required = {"mapping.sqlite3", "attribution.jsonl", "chunks.faiss"}
-    if data["stage1_mode"] != "none":
-        required.add("papers.faiss")
-    if set(data["checksums"]) != required:
+    if not isinstance(data.get("licenses"), list) or not all(
+        isinstance(x, str) for x in data["licenses"]
+    ):
+        raise ValueError("Invalid release license filter")
+    indices = {"chunks"} if data["stage1_mode"] == "none" else {"papers", "chunks"}
+    if not isinstance(data.get("indices"), dict) or data["indices"].keys() != indices:
+        raise ValueError("Incomplete vector release index metadata")
+    for name, index in data["indices"].items():
+        if (
+            not isinstance(index, dict)
+            or not isinstance(index.get("kind"), str)
+            or not index["kind"]
+            or type(index.get("dimension")) is not int
+            or index["dimension"] <= 0
+            or type(index.get("count")) is not int
+            or index["count"] < 0
+        ):
+            raise ValueError(f"Invalid {name} index metadata")
+    required = {"mapping.sqlite3", "attribution.jsonl", *(f"{kind}.faiss" for kind in indices)}
+    if not isinstance(data.get("checksums"), dict) or data["checksums"].keys() != required:
         raise ValueError("Incomplete vector release checksums")
+    if not all(
+        isinstance(x, str) and re.fullmatch(r"[0-9a-f]{64}", x) for x in data["checksums"].values()
+    ):
+        raise ValueError("Invalid vector release checksum")
+    if not isinstance(data.get("sources"), list):
+        raise ValueError("Invalid source archive list")
+    names = set()
     for item in data["sources"]:
-        safe_path(release, item["name"])
-        validate_settings(item["settings"], data["stage1_mode"])
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
+            or type(item.get("size")) is not int
+            or item["size"] < 0
+        ):
+            raise ValueError("Invalid source archive checksum or size")
+        path = safe_path(release, item.get("name"))
+        if path in names:
+            raise ValueError(f"Duplicate source archive {item['name']!r}")
+        names.add(path)
+        validate_settings(item.get("settings"), data["stage1_mode"])
+    validate_models(data["sources"], data["stage1_mode"])
     if verify:
         for name in required:
             if file_hash(release / name) != data["checksums"][name]:

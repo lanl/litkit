@@ -41,14 +41,23 @@ def settings_record(target, minimum, overlap, tables, table_limit, paper, chunk)
     )
 
 
-def source_record(path, settings):
-    path = Path(path)
-    before = path.stat()
-    digest = file_hash(path)
-    after = path.stat()
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+def archive_identity(path):
+    stat = Path(path).stat()
+    return stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size
+
+
+def archive_checksum(path, *, expected=None):
+    before = archive_identity(path) if expected is None else expected
+    sha = file_hash(path)
+    after = archive_identity(path)
+    if before != after:
         raise ValueError(f"Source changed while recording its checksum: {path}")
-    return str(path), digest, after.st_size, json.dumps(settings, sort_keys=True)
+    return sha, after[-1]
+
+
+def source_record(path, settings, *, expected=None):
+    sha, size = archive_checksum(path, expected=expected)
+    return str(path), sha, size, json.dumps(settings, sort_keys=True)
 
 
 def jats_license(meta):
@@ -58,9 +67,16 @@ def jats_license(meta):
     for node in meta.findall("{*}permissions/{*}license"):
         href = node.get("{http://www.w3.org/1999/xlink}href") or node.get("href")
         if not href:
-            link = node.find(".//{*}ext-link")
-            if link is not None:
-                href = link.get("{http://www.w3.org/1999/xlink}href")
+            for link in node.iter("{*}license_ref", "{*}ext-link"):
+                href = link.get("{http://www.w3.org/1999/xlink}href") or link.get("href")
+                if not href:
+                    value = "".join(link.itertext()).strip()
+                    if value.lower().startswith(("https://", "http://")):
+                        href = value
+                if href:
+                    break
+        if href:
+            href = href.strip()
         if href and (
             cc := re.match(
                 r"https?://(?:www\.)?creativecommons\.org/(licenses|publicdomain)/([\w-]+)/(\d+\.\d+)(?:/|$)",

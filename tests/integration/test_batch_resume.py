@@ -87,6 +87,31 @@ def test_producer_resolves_equivalent_output_directories(tmp_path, archive):
     assert not list(build.segments.glob(".litkit-batch-*"))
 
 
+@pytest.mark.parametrize("before_member", [0, 1])
+def test_build_rejects_archive_replaced_between_parse_and_publication(
+    tmp_path, archive, monkeypatch, before_member
+):
+    from litkit.build import ingest_loop
+
+    build = Build(tmp_path / "producer", archive)
+    original = ingest_loop.iter_tar_articles
+    replacement = write_tar(tmp_path / "new.tar", {"0.xml": jats(title="Different bytes")})
+
+    def replace_during_batch(*args, **kwargs):
+        # Buffering models completed parser workers still serving the old generation.
+        articles = list(original(*args, **kwargs))
+        for i, article in enumerate(articles):
+            if i == before_member:
+                replacement.replace(archive)
+            yield article
+
+    monkeypatch.setattr(ingest_loop, "iter_tar_articles", replace_during_batch)
+    with pytest.raises(ValueError, match="Source changed while"):
+        build.run()
+    assert build.rows() == (0, 0, 0)
+    assert build.progress() == 0
+
+
 class Build:
     def __init__(self, root, tar, *, producer=True, shard_id=0):
         self.root = root

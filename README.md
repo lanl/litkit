@@ -237,3 +237,10 @@ the fields below. Substitute the actual model revisions and build options.
  "paper_model":{"name":"allenai/specter2_base","revision":"PAPER_COMMIT"},
  "chunk_model":{"name":"sentence-transformers/all-mpnet-base-v2","revision":"CHUNK_COMMIT"}}
 ```
+
+If archives used different settings, put shared fields in a `defaults` object
+and archive-specific fields in a `sources` object keyed by relative archive
+name. For example, `{"sources":{"old.tar":{"chunk_overlap":100}}}` fills that
+archive's missing overlap setting. Supply all unrecorded fields for legacy
+archives. Recorded settings must agree with the values supplied for that archive.
+Use `--source-root DIR` when the legacy archives have moved.

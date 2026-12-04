@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Iterator, Sequence
 import faiss
 
 from litkit.progress import eprint as _eprint
-from litkit.portable.record import SOURCE_SCHEMA, source_record, settings_record
+from litkit.portable.record import SOURCE_SCHEMA, archive_identity, source_record, settings_record
 from litkit.embeddings.base import (
     progress_newline as _progress_newline,
     progress_write as _progress_write,
@@ -412,6 +412,10 @@ def process_tar_files(
 
     def process_tar(tpath: Path) -> None:
         provenance = None
+        try:
+            initial_identity = archive_identity(tpath)
+        except FileNotFoundError:
+            initial_identity = None
         source_settings = settings_record(chunk_target_chars, chunk_min_chars, chunk_overlap, include_tables,
                                           max_table_chars, paper_embedder, chunk_embedder)
         rebuilding_tar = str(tpath) in rebuild_tars
@@ -419,6 +423,11 @@ def process_tar_files(
         start_persisted = int(ckpt_stream.get(str(tpath), 0))
         processed_count = start_persisted  # increments after each successfully handled member
         persisted_count = start_persisted  # last value safely fsynced via commit + checkpoint
+
+        def flush_tar_batch():
+            if provenance and archive_identity(tpath) != initial_identity:
+                raise ValueError(f"Source changed while ingesting {tpath}")
+            flush_batch(str(tpath), processed_count)
 
         # Set LITKIT_TAR_PRESCAN=0 to skip counting members
         total_members = (
@@ -541,8 +550,10 @@ def process_tar_files(
                 # SLOW PATH - Savepoint-protected writes
                 # ═══════════════════════════════════════════════════════════════════
 
-                if provenance is None and tpath.is_file():
-                    provenance = source_record(tpath, source_settings)
+                if provenance is None:
+                    if initial_identity is None:
+                        raise ValueError(f"Source appeared after ingestion began: {tpath}")
+                    provenance = source_record(tpath, source_settings, expected=initial_identity)
                     conn.execute(SOURCE_SCHEMA)
 
                 # Snapshot buffer lengths BEFORE processing so we can truncate on rollback
@@ -778,12 +789,12 @@ def process_tar_files(
                     or len(chunk_ids_buf) >= chunk_batch
                     or (not embed_producer and processed_count - persisted_count >= ckpt_every)
                 ):
-                    flush_batch(str(tpath), processed_count)
+                    flush_tar_batch()
                     persisted_count = processed_count
                     _render(force=True)
 
             if processed_count != persisted_count or str(tpath) not in ckpt_stream:
-                flush_batch(str(tpath), processed_count)
+                flush_tar_batch()
         _render(force=True)
         _progress_newline(sys.stderr)
 
