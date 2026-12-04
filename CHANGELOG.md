@@ -9,6 +9,7 @@ internal versions are summarized under 0.3.33.
 ### Added
 - `litkit export-vectors` writes FAISS indexes, text hashes, source checksums, model revisions and per-paper attribution. Use `--license` to select licenses. (#65)
 - Paper and passage results report publication type and retraction status. Search with repeatable `--type` and `--exclude-type` filters. (#58)
+- `litkit build-fts` indexes passage text for exact search. The optional index stays current through updates, rebuilds and shard merges. (#56)
 
 ### Fixed
 - Concurrent SQLite opens wait for a WAL mode switch up to the configured busy timeout. (#52)

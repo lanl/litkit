@@ -1850,6 +1850,31 @@ def main():
         portable_main(sys.argv[1:])
         return
 
+    if sys.argv[1:2] == ["build-fts"]:
+        from contextlib import closing
+        from litkit.config.paths import WorkspacePaths
+        from litkit.retrieval.progressive import build_chunks_fts
+        import sqlite3
+
+        parser = argparse.ArgumentParser(prog="litkit build-fts", description="Index passage text for exact search")
+        parser.add_argument("--workspace", type=Path, help="Workspace containing sqlite/ and indices/")
+        paths = WorkspacePaths.from_env_or_default(workspace_override=parser.parse_args(sys.argv[2:]).workspace)
+        if not paths.db_path.is_file():
+            parser.error(f"Workspace database missing: {paths.db_path}")
+        with closing(sqlite3.connect(
+            paths.db_path.as_uri() + "?mode=rw", uri=True, timeout=120
+        )) as conn:
+            try:
+                # Ingest acquires its advisory lock after writing SQLite. Wait
+                # for SQLite alone here so a publishing writer can finish.
+                conn.execute("BEGIN IMMEDIATE")
+                count = build_chunks_fts(conn)
+                conn.commit()
+            except sqlite3.Error as error:
+                parser.exit(1, f"Could not build passage index: {error}\n")
+        print(f"Indexed {count} passages for exact search.")
+        return
+
     # Dispatch progressive retrieval subcommands before loading heavy dependencies.
     _progressive_cmds = frozenset(
         {
@@ -1883,6 +1908,7 @@ def main():
         description="An air-gapped HPC two-stage RAG pipeline for the PMC-OA corpus",
         epilog=(
             "  litkit export-vectors DIR   Export vectors and a text-free passage mapping\n"
+            "  litkit build-fts [--workspace DIR]  Index passage text for exact search\n"
             "Progressive retrieval subcommands (all support --json, --limit, --max-chars):\n"
             "  litkit search-papers [query]   Stage-1 / metadata search with filters\n"
             "  litkit search-passages <query> Hybrid, semantic, or exact lexical/FTS5 search\n"
