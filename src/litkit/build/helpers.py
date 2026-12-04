@@ -12,6 +12,7 @@ Functions:
 from __future__ import annotations
 
 import os
+from bisect import bisect_left
 from itertools import groupby
 from pathlib import Path
 
@@ -76,10 +77,12 @@ class PackedChunk(tuple):
     """A `(text, page)` 2-tuple that also carries an optional `section` attribute."""
 
     section: str | None
+    citations: tuple[str, ...]
 
     def __new__(cls, text: str, page: int | None, section: str | None = None) -> PackedChunk:
         obj = super().__new__(cls, (text, page))
         obj.section = section
+        obj.citations = ()
         return obj
 
 
@@ -97,16 +100,36 @@ def pack_body(meta: ArticleMeta, max_chars: int, min_chars: int, overlap_chars: 
     else:
         return []
 
+    markers = meta.get("paragraph_citations", {}) if body_paras else {0: meta.get("abstract_citations", [])}
     chunks: list[PackedChunk] = []
     for (page, section), group in groupby(
-        zip(pages, sections, paragraphs, strict=True),
-        key=lambda item: (item[0], item[1]),
+        enumerate(zip(pages, sections, paragraphs, strict=True)),
+        key=lambda item: item[1][:2],
     ):
-        texts = [paragraph for _, _, paragraph in group]
-        chunks.extend(
-            PackedChunk(text, page, section)
-            for text in pack_paragraphs(texts, max_chars, min_chars, overlap_chars)
-        )
+        texts: list[str] = []
+        anchors: list[tuple[int, int, str]] = []
+        offset = 0
+        for i, (_, _, paragraph) in group:
+            anchors.extend((a + offset, b + offset, rid) for a, b, rid in markers.get(i, ()))
+            texts.append(paragraph)
+            offset += len(paragraph) + 1
+        # Pack the unchanged passage text. A reference in the repeated tail
+        # belongs to both chunks only when its complete marker is visible.
+        anchors.sort()
+        starts = [a for a, _, _ in anchors]
+        offset = 0
+        previous = ""
+        for base in pack_paragraphs(texts, max_chars, min_chars, 0):
+            tail = previous[-overlap_chars:] if overlap_chars > 0 else ""
+            text = (tail + " " + base).strip() if tail else base
+            chunk = PackedChunk(text, page, section)
+            end = offset + len(base)
+            left = end - len(text)
+            within = anchors[bisect_left(starts, left):bisect_left(starts, end)]
+            chunk.citations = tuple(dict.fromkeys(rid for _, b, rid in within if b <= end))
+            chunks.append(chunk)
+            previous = base
+            offset = end + 1
     return chunks
 
 

@@ -114,6 +114,9 @@ class ArticleMeta(TypedDict):
     abstract: str
     paragraphs: list[str]
     source_path: NotRequired[str]
+    references: NotRequired[list[dict[str, str]]]
+    paragraph_citations: NotRequired[dict[int, list[tuple[int, int, str]]]]
+    abstract_citations: NotRequired[list[tuple[int, int, str]]]
     paragraph_pages: NotRequired[list[int | None]]
     paragraph_sections: NotRequired[list[str | None]]
     doi: NotRequired[str]
@@ -247,12 +250,14 @@ def _extract_prose_text(
     node: etree._Element,
     *,
     nested_tables: list[etree._Element] | None = None,
+    citations: list[tuple[int, int, str]] | None = None,
 ) -> str:
     """Extract normalized prose text from a JATS node, cleaning embedded math formulas."""
     if len(node) == 0:
         return " ".join((node.text or "").split())
 
     parts: list[str] = []
+    anchors: list[tuple[int, int, str]] = []
 
     def _walk(el: etree._Element) -> None:
         if el.text:
@@ -287,6 +292,10 @@ def _extract_prose_text(
                         for sub in child:
                             if _localname(sub.tag) == "table-wrap":
                                 nested_tables.append(sub)
+            elif tag == "xref" and child.get("ref-type") == "bibr" and citations is not None:
+                start = len(parts)
+                _walk(child)
+                anchors.extend((start, len(parts), rid) for rid in (child.get("rid") or "").split())
             elif tag == "break":
                 parts.append(" ")
             elif tag in _BLOCK_TAGS:
@@ -299,6 +308,22 @@ def _extract_prose_text(
                 parts.append(child.tail)
 
     _walk(node)
+    if anchors and citations is not None:
+        # Map part boundaries to the exact text produced by whitespace normalization.
+        starts = []
+        ends = [0]
+        length = 0
+        space = False
+        for part in parts:
+            starts.append(length + int(length > 0 and (space or bool(part[:1].isspace()))))
+            for char in part:
+                if char.isspace():
+                    space = True
+                else:
+                    length += 1 + int(space and length > 0)
+                    space = False
+            ends.append(length)
+        citations.extend((starts[a], ends[b], rid) for a, b, rid in anchors if a < b and starts[a] < ends[b])
     return " ".join("".join(parts).split())
 
 
@@ -318,6 +343,46 @@ def _truncate_text(text: str, max_chars: int) -> str:
     if sp > max_chars // 2:
         return text[:sp].rstrip() + "..."
     return text[: max_chars - 3].rstrip() + "..."
+
+
+class _CitedText(str):
+    """Rendered table text with position-preserving bibliographic cross-references."""
+
+    citations: list[tuple[int, int, str]]
+
+    def __new__(cls, text: str, citations: list[tuple[int, int, str]]) -> _CitedText:
+        result = super().__new__(cls, text)
+        result.citations = citations
+        return result
+
+
+def _table_text(node: etree._Element, *, cell: bool = False) -> str:
+    markers: list[tuple[int, int, str]] = []
+    text = _extract_prose_text(node, citations=markers)
+    if cell and "|" in text:
+        markers = [(a + text.count("|", 0, a), b + text.count("|", 0, b), rid) for a,b,rid in markers]
+        text = text.replace("|", r"\|")
+    return _CitedText(text, markers) if markers else text
+
+
+def _join_table(parts: list[str], sep: str) -> str:
+    text = sep.join(parts)
+    markers: list[tuple[int, int, str]] = []
+    offset = 0
+    for part in parts:
+        if isinstance(part, _CitedText):
+            markers.extend((a+offset, b+offset, rid) for a,b,rid in part.citations)
+        offset += len(part) + len(sep)
+    return _CitedText(text, markers) if markers else text
+
+
+def _limit_table(text: str, limit: int) -> str:
+    result = _truncate_text(text, limit)
+    if isinstance(text, _CitedText) and result != text:
+        # Truncation replaces the omitted suffix with an ellipsis.
+        kept = len(result.removesuffix("...").rstrip())
+        return _CitedText(result, [(a,b,rid) for a,b,rid in text.citations if b <= kept])
+    return result
 
 
 def _linearize_table_wrap(
@@ -347,9 +412,9 @@ def _linearize_table_wrap(
         if not tag:
             continue
         if tag == "label" and not label:
-            label = _extract_prose_text(child)
+            label = _table_text(child)
         elif tag == "caption" and not caption:
-            caption = _extract_prose_text(child)
+            caption = _table_text(child)
         elif tag == "table" and table_el is None:
             table_el = child
         elif tag == "alternatives":
@@ -368,7 +433,7 @@ def _linearize_table_wrap(
 
     if label and caption:
         sep = " " if label[-1] in ".:;" else ": "
-        title_line = f"{label}{sep}{caption}"
+        title_line = _join_table([label,caption],sep)
     else:
         title_line = caption or label
 
@@ -397,7 +462,7 @@ def _linearize_table_wrap(
                     continue
                 if ctag != "th":
                     all_th = False
-                cell_text = _extract_prose_text(cell).replace("|", r"\|")
+                cell_text = _table_text(cell, cell=True)
                 cells.append(cell_text)
                 row_chars += len(cell_text) + 3
                 colspan_raw = (cell.get("colspan") or "").strip()
@@ -411,7 +476,7 @@ def _linearize_table_wrap(
                     break
             if not cells or not any(cells):
                 return
-            row_line = "| " + " | ".join(cells) + " |"
+            row_line = _join_table(["| ",_join_table(cells, " | ")," |"], "")
             max_cols = max(max_cols, len(cells))
             scanned += len(row_line) + 1
             if in_thead or (all_th and not body_rows):
@@ -456,7 +521,7 @@ def _linearize_table_wrap(
         for p in para_els:
             if truncated:
                 break
-            line = _extract_prose_text(p)
+            line = _table_text(p)
             if not line:
                 continue
             body_rows.append(line)
@@ -468,7 +533,7 @@ def _linearize_table_wrap(
     foot_lines: list[str] = []
     if not truncated:
         for foot in foot_els:
-            foot_text = _extract_prose_text(foot)
+            foot_text = _table_text(foot)
             if foot_text:
                 foot_lines.append(foot_text)
                 scanned += len(foot_text) + 1
@@ -483,16 +548,16 @@ def _linearize_table_wrap(
     prefix_lines = [line for line in (title_line, *header_rows, sep_line) if line]
     data_lines = body_rows + foot_lines
     all_lines = prefix_lines + data_lines
-    full_text = "\n".join(all_lines)
+    full_text = _join_table(all_lines,"\n")
 
     if not truncated and len(full_text) <= min(max_chars, chunk_chars):
         return [full_text]
 
     if max_chars <= chunk_chars or not data_lines:
         if len(full_text) > max_chars:
-            return [_truncate_text(full_text, max_chars)]
+            return [_limit_table(full_text, max_chars)]
         if truncated:
-            return [_truncate_text(full_text + "\n...", max_chars)]
+            return [_limit_table(_join_table([full_text,"..."],"\n"), max_chars)]
         return [full_text]
 
     # Split larger tables on row boundaries so each segment fits comfortably in the
@@ -513,17 +578,17 @@ def _linearize_table_wrap(
     cur_len = sum(len(line) for line in cur_lines) + max(0, len(cur_lines) - 1)
     # Handle oversized prefix itself gracefully.
     if cur_len > max_chars:
-        return [_truncate_text("\n".join(cur_lines), max_chars)]
+        return [_limit_table(_join_table(cur_lines, "\n"), max_chars)]
 
     has_data_in_cur = False
     for line in data_lines:
         add_len = len(line) + (1 if cur_lines else 0)
         if has_data_in_cur and cur_len + add_len > chunk_chars:
-            seg = "\n".join(cur_lines)
+            seg = _join_table(cur_lines, "\n")
             if total_chars + len(seg) > max_chars:
                 rem = max_chars - total_chars
                 if rem > 0:
-                    trunc = _truncate_text(seg, rem)
+                    trunc = _limit_table(seg, rem)
                     segments.append(trunc)
                     total_chars += len(trunc)
                 hit_limit = True
@@ -539,7 +604,7 @@ def _linearize_table_wrap(
         if total_chars + cur_len + add_len > max_chars:
             if not segments and not has_data_in_cur:
                 cur_lines.append(line)
-                seg = _truncate_text("\n".join(cur_lines), max_chars)
+                seg = _limit_table(_join_table(cur_lines, "\n"), max_chars)
                 segments.append(seg)
                 total_chars += len(seg)
                 cur_lines = []
@@ -551,11 +616,11 @@ def _linearize_table_wrap(
         has_data_in_cur = True
 
     if cur_lines and (has_data_in_cur or not segments):
-        seg = "\n".join(cur_lines)
+        seg = _join_table(cur_lines, "\n")
         rem = max_chars - total_chars
         if rem > 0:
             if len(seg) > rem:
-                seg = _truncate_text(seg, rem)
+                seg = _limit_table(seg, rem)
                 hit_limit = True
             segments.append(seg)
             total_chars += len(seg)
@@ -565,9 +630,9 @@ def _linearize_table_wrap(
         if not last.endswith("..."):
             rem = max_chars - (total_chars - len(last))
             if len(last) + 4 <= rem:
-                segments[-1] = last + "\n..."
+                segments[-1] = _join_table([last,"..."],"\n")
             else:
-                segments[-1] = _truncate_text(last + "\n...", rem)
+                segments[-1] = _limit_table(_join_table([last,"..."],"\n"), rem)
 
     return [s for s in segments if s]
 
@@ -689,6 +754,47 @@ def _extract_table_section_label(tw: etree._Element) -> str:
     return "Table"
 
 
+def _identifier(kind: str, value: str) -> str:
+    value = value.strip()
+    if kind == "pmcid":
+        number = value.upper().removeprefix("PMC")
+        return "PMC" + number if number.isascii() and number.isdecimal() else value
+    if kind == "doi":
+        return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", value, flags=re.I)
+    return value
+
+
+def _read_references(node: etree._Element) -> list[dict[str, str]] | None:
+    """Read the article bibliography in order, including free-text JATS citations."""
+    refs: list[dict[str, str]] | None = None
+    for ref_list in node.iter("{*}ref-list"):
+        if refs is None:
+            refs = []
+        for ref in ref_list:
+            if _localname(ref.tag) != "ref":
+                continue
+            item: dict[str, str] = {"id": ref.get("id") or "", "citation": _txt(ref)}
+            for field in ref.iterdescendants():
+                tag = _localname(field.tag)
+                key = {"label": "label", "article-title": "title", "year": "year"}.get(tag)
+                value = ""
+                if tag == "pub-id":
+                    typ = (field.get("pub-id-type") or "").lower()
+                    key = {"doi": "doi", "pmid": "pmid", "pmcid": "pmcid", "pmc": "pmcid"}.get(typ)
+                elif tag == "ext-link":
+                    href = field.get("{http://www.w3.org/1999/xlink}href") or _txt(field)
+                    if re.match(r"https?://(?:dx\.)?doi\.org/10\.", href, re.I):
+                        key, value = "doi", href
+                elif tag == "source":
+                    parent = field.getparent()
+                    if parent is not None and parent.get("publication-type") in {"book", "report", "thesis"}:
+                        key = "title"
+                if key and (value := value or _txt(field)):
+                    item.setdefault(key, _identifier(key, value))
+            refs.append(item)
+    return refs
+
+
 def parse_jats(
     tree: etree._ElementTree,
     member_name: str = "",
@@ -722,6 +828,9 @@ def parse_jats(
     abstract = ""
     publisher_ids: list[etree._Element] = []
 
+    references: list[dict[str, str]] | None = None
+    paragraph_citations: dict[int, list[tuple[int, int, str]]] = {}
+    abstract_citations: list[tuple[int, int, str]] = []
     paras: list[str] = []
     pages: list[int | None] = []
     sections: list[str | None] = []
@@ -731,6 +840,14 @@ def parse_jats(
     pending_formula = ""
     pending_formula_page: int | None = None
     pending_formula_section: str | None = None
+
+    def _add_references(node: etree._Element) -> None:
+        nonlocal references
+        found = _read_references(node)
+        if found is not None:
+            if references is None:
+                references = []
+            references.extend(found)
 
     def _flush_pending_formula() -> None:
         nonlocal pending_formula, pending_formula_page, pending_formula_section
@@ -764,7 +881,9 @@ def parse_jats(
         _flush_pending_formula()
         table_section = _extract_table_section_label(tw)
         for seg in _linearize_table_wrap(tw, max_chars=max_table_chars):
-            _emit_item(seg, page, table_section, is_prose=False)
+            if isinstance(seg, _CitedText):
+                paragraph_citations[len(paras)] = seg.citations
+            _emit_item(str(seg), page, table_section, is_prose=False)
 
     def _walk_front(
         node: etree._Element,
@@ -784,10 +903,10 @@ def parse_jats(
                 pub_type = (child.get("pub-id-type") or "").lower()
                 if pub_type == "pmid" and not pmid:
                     pmid = "".join(child.itertext()).strip()
-                elif pub_type == "pmcid" and not pmcid:
-                    pmcid = "".join(child.itertext()).strip()
+                elif pub_type in {"pmc", "pmcid"} and not pmcid:
+                    pmcid = _identifier("pmcid", "".join(child.itertext()))
                 elif pub_type == "doi" and not doi:
-                    doi = "".join(child.itertext()).strip()
+                    doi = _identifier("doi", "".join(child.itertext()))
                 if in_direct_article_meta and child.get("pub-id-type") == "publisher-id":
                     publisher_ids.append(child)
             elif tag == "article-title":
@@ -798,7 +917,7 @@ def parse_jats(
                     title_fallback = raw_title
             elif tag == "abstract":
                 if not abstract:
-                    abstract = _extract_prose_text(child)
+                    abstract = _extract_prose_text(child, citations=abstract_citations)
             elif tag == "pub-date" and in_article_meta:
                 prio = _pub_date_priority(child)
                 if prio < best_year_prio:
@@ -851,7 +970,10 @@ def parse_jats(
             tag = _localname(child.tag)
             if not tag:
                 continue
-            if tag in ("ref-list", "fig", "caption"):
+            if tag == "ref-list":
+                _add_references(child)
+                continue
+            if tag in ("fig", "caption"):
                 continue
             if tag == "sec":
                 if child.get("sec-type") == "page":
@@ -879,8 +1001,9 @@ def parse_jats(
                         _flush_pending_formula()
             elif tag == "p":
                 nested_tables: list[etree._Element] = []
+                markers: list[tuple[int, int, str]] = []
                 text = _extract_prose_text(
-                    child, nested_tables=nested_tables if include_tables else None
+                    child, nested_tables=nested_tables if include_tables else None, citations=markers
                 )
                 if text:
                     if pending_formula:
@@ -888,12 +1011,16 @@ def parse_jats(
                             pending_formula_page == current_page
                             and pending_formula_section == current_section
                         ):
+                            prefix = len(pending_formula) + 1
+                            markers = [(a+prefix, b+prefix, rid) for a,b,rid in markers]
                             text = f"{pending_formula} {text}"
                             pending_formula = ""
                             pending_formula_page = None
                             pending_formula_section = None
                         else:
                             _flush_pending_formula()
+                    if markers:
+                        paragraph_citations[len(paras)] = markers
                     _emit_item(text, current_page, current_section, is_prose=True)
                 for tw in nested_tables:
                     _emit_table_wrap(tw, current_page)
@@ -945,10 +1072,13 @@ def parse_jats(
                 _walk_floats(child)
 
     def _walk_root(node: etree._Element) -> None:
-        nonlocal pmid, pmcid, doi, title_from_group, title_fallback, abstract
+        nonlocal pmid, pmcid, doi, title_from_group, title_fallback, abstract, references
         for child in node:
             tag = _localname(child.tag)
-            if not tag or tag in ("back", "ref-list"):
+            if tag in ("back", "ref-list"):
+                _add_references(child)
+                continue
+            if not tag:
                 continue
             if tag == "front":
                 _walk_front(
@@ -967,10 +1097,10 @@ def parse_jats(
                 pub_type = (child.get("pub-id-type") or "").lower()
                 if pub_type == "pmid" and not pmid:
                     pmid = "".join(child.itertext()).strip()
-                elif pub_type == "pmcid" and not pmcid:
-                    pmcid = "".join(child.itertext()).strip()
+                elif pub_type in {"pmc", "pmcid"} and not pmcid:
+                    pmcid = _identifier("pmcid", "".join(child.itertext()))
                 elif pub_type == "doi" and not doi:
-                    doi = "".join(child.itertext()).strip()
+                    doi = _identifier("doi", "".join(child.itertext()))
             elif tag == "article-title":
                 raw_title = "".join(child.itertext()).strip()
                 if not title_fallback:
@@ -985,7 +1115,7 @@ def parse_jats(
                 )
             elif tag == "abstract":
                 if not abstract:
-                    abstract = _extract_prose_text(child)
+                    abstract = _extract_prose_text(child, citations=abstract_citations)
             else:
                 _walk_root(child)
 
@@ -1004,6 +1134,12 @@ def parse_jats(
         "abstract": abstract or "",
         "paragraphs": paras,
     }
+    if references is not None:
+        meta["references"] = references
+    if paragraph_citations:
+        meta["paragraph_citations"] = paragraph_citations
+    if abstract_citations:
+        meta["abstract_citations"] = abstract_citations
     if source:
         meta["source_path"] = source
     if pdf:
