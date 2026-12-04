@@ -15,7 +15,7 @@ import time
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Iterator, Sequence
+from typing import TYPE_CHECKING, Callable, Iterator, Sequence
 
 import faiss
 
@@ -105,6 +105,7 @@ def iter_tar_articles(
     *,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
+    legacy_member: Callable[[str], bool] | None = None,
 ) -> Iterator[tuple[TarMemberMeta, ArticleMeta]]:
     """Unified iterator over articles in a tar file.
     
@@ -118,7 +119,7 @@ def iter_tar_articles(
     """
     from litkit.progress import is_quiet
 
-    use_parallel = parse_workers > 1 and is_uncompressed_tar(tar_path)
+    use_parallel = legacy_member is None and parse_workers > 1 and is_uncompressed_tar(tar_path)
 
     if use_parallel:
         if not is_quiet():
@@ -132,7 +133,7 @@ def iter_tar_articles(
             yield member_meta, article_meta
     else:
         # Sequential path for compressed tars (or when parallel disabled)
-        for tarinfo, fobj in iter_tar_xml_streams(tar_path):
+        for tarinfo, fobj in iter_tar_xml_streams(tar_path, legacy_member=legacy_member):
             try:
                 reader = _HashingReader(fobj)
                 article_meta = parse_xml_fileobj(

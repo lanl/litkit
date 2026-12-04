@@ -1,6 +1,8 @@
 """PubMed baseline records coexist with OA full text in actual builds and releases."""
 
 import gzip
+import hashlib
+import shutil
 import sqlite3
 from contextlib import closing
 from itertools import permutations
@@ -225,6 +227,49 @@ def test_compound_checkpoint_cannot_skip_a_replacement_singleton(tmp_path, worke
     with closing(sqlite3.connect(producer.db)) as db:
         assert db.execute("SELECT abstract FROM papers WHERE pmid='713'").fetchone() == (third[2],)
     assert producer.run(parse_workers=workers)[2:] == (0, 0)
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_unchanged_restore_reads_the_published_unsuffixed_pubmed_record(
+    tmp_path, monkeypatch, count
+):
+    from litkit.ingest import pubmed_bulk
+    from litkit.ingest.publication_types import publication_source
+
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    xml = bulk(*(A, B)[:count])
+    path = write_tar(sources / "old.tar", {"set.xml": xml.decode()})
+    build = Build(tmp_path / "build", path, producer=False)
+    with monkeypatch.context() as old_reader:
+        # Previous releases parsed the first paper from the physical PubmedArticleSet.
+        old_reader.setattr(pubmed_bulk, "member_records", lambda m, s, **kw: [(m, s)])
+        build.run()
+    ws = tmp_path / "workspace"
+    (ws / "sqlite").mkdir(parents=True)
+    (ws / "indices").mkdir()
+    shutil.copyfile(build.db, ws / "sqlite/litkit.sqlite3")
+    for name, index in (("papers", build.paper_path), ("chunks", build.chunk_path)):
+        shutil.copyfile(index, ws / "indices" / f"{name}.faiss")
+    with closing(sqlite3.connect(ws / "sqlite/litkit.sqlite3")) as db:
+        uri = f"tar://{path}!/set.xml"
+        assert db.execute("SELECT pmid,build_member,publication_source FROM papers").fetchall() == [
+            (A[0], uri, publication_source(uri, hashlib.sha256(xml).digest()))
+        ]
+        db.execute("UPDATE papers SET retracted=1,publication_types='[\"review\"]'")
+        db.commit()
+    release, remote = tmp_path / "release", tmp_path / "remote"
+    export_vectors(ws, release, settings=MODELS)
+    monkeypatch.setattr(
+        articles, "load_model", lambda *_: pytest.fail("re-embedded legacy release")
+    )
+    assert not any(rebuild_from_vectors(release, sources, remote).values())
+    with closing(sqlite3.connect(remote / "sqlite/litkit.sqlite3")) as db:
+        assert db.execute(
+            "SELECT pmid,abstract,retracted,publication_types FROM papers"
+        ).fetchall() == [(A[0], A[2], 1, '["review"]')]
+    for name in ("papers.faiss", "chunks.faiss"):
+        assert (remote / "indices" / name).read_bytes() == (ws / "indices" / name).read_bytes()
 
 
 @pytest.mark.parametrize("workers", [1, 4])

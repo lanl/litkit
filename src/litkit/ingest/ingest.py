@@ -49,7 +49,7 @@ import logging
 import re
 import tarfile
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from pathlib import Path, PureWindowsPath
@@ -1554,6 +1554,8 @@ def count_tar_xml_members(tar_path: str | Path, exts: Iterable[str] = _XML_EXTS)
 def iter_tar_xml_streams(
     tar_path: str | Path,
     exts: Iterable[str] = _XML_EXTS,
+    *,
+    legacy_member: Callable[[str], bool] | None = None,
 ) -> Iterator[tuple[tarfile.TarInfo, IO[bytes]]]:
     from litkit.ingest.pubmed_bulk import member_records
     if str(tar_path).lower().endswith(".xml.gz"):
@@ -1566,6 +1568,8 @@ def iter_tar_xml_streams(
     with _open_tar_safely(tar_path) as tf:
         if tf is None:
             return
+        def open_legacy(info):
+            return tf.extractfile(info) if legacy_member and legacy_member(info.name) else None
         for member in _iter_xml_members(tf, exts):
             try:
                 stream = tf.extractfile(member)
@@ -1574,7 +1578,7 @@ def iter_tar_xml_streams(
                 continue
             if stream is not None:
                 with stream:
-                    yield from member_records(member, stream)
+                    yield from member_records(member, stream, open_legacy=open_legacy if legacy_member else None)
 
 
 # -------------------------------

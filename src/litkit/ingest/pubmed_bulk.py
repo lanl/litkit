@@ -69,11 +69,16 @@ def _records(stream):
             del parent[0]
 
 
-def member_records(member, stream, *, distribution=False):
+def member_records(member, stream, *, distribution=False, open_legacy=None):
     """Keep single tar members compatible and give compound records stable PMID keys."""
     if not distribution and not is_article_set(stream):
         yield member, stream
         return
+    if open_legacy is not None and (original := open_legacy(member)) is not None:
+        # Releases built before per-PMID keys refer to the whole physical member.
+        # Read its original bytes for the publisher fingerprint and sidecar metadata.
+        with original:
+            yield member, original
     # Common one-record tar members retain their exact original bytes and name.
     # A large official distribution never needs to be buffered in memory.
     if not distribution and member.size <= 1024 * 1024:

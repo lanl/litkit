@@ -403,8 +403,20 @@ class Rebuild:
                 "INSERT INTO build_sources VALUES(?,?,?,?)",
                 (str(path), checksum, size, json.dumps(config, sort_keys=True)),
             )
+
+            def legacy_member(member_name):
+                return (
+                    self.mapping.execute(
+                        "SELECT 1 FROM files WHERE source=? AND member=?", (name, member_name)
+                    ).fetchone()
+                    is not None
+                )
+
             for member, meta in iter_tar_articles(
-                path, parse_workers=1, **articles.parser_options(config)
+                path,
+                parse_workers=1,
+                legacy_member=legacy_member if unchanged else None,
+                **articles.parser_options(config),
             ):
                 key = record_name(member, meta)
                 self.ingest(
