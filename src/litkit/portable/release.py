@@ -11,6 +11,7 @@ import sqlite3
 import tarfile
 import tempfile
 from contextlib import closing, contextmanager
+from functools import lru_cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import faiss
@@ -76,12 +77,21 @@ def new_directory(destination):
         stage.rename(destination)
 
 
+@lru_cache(maxsize=2048)
+def publisher_archive(name):
+    """Compare slash and backslash spellings of the same Windows archive."""
+    path = PureWindowsPath(name)
+    return path.as_posix() if path.drive else name
+
+
 def archive_candidates(uri, recorded):
     if not uri.startswith("tar://"):
         return []
     path = uri.removeprefix("tar://")
     candidates = [
-        (path[: m.start()], path[m.end() :]) for m in re.finditer("!/", path) if m.end() < len(path)
+        (publisher_archive(path[: m.start()]), path[m.end() :])
+        for m in re.finditer("!/", path)
+        if m.end() < len(path)
     ]
     # A directory or an XML member may itself contain the delimiter.
     return [
@@ -371,7 +381,10 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
             records = {}
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='build_sources'").fetchone():
                 for path, sha, size, options in db.execute("SELECT * FROM build_sources"):
-                    records.setdefault(path, []).append((sha, size, json.loads(options)))
+                    versions = records.setdefault(publisher_archive(path), [])
+                    version = sha, size, json.loads(options)
+                    if version not in versions:
+                        versions.append(version)
             allowed = tuple(licenses)
             predicate = "1"
             if allowed:
@@ -477,15 +490,32 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                     )
                 ),
             )
-            for path, pid in db.execute(
-                "SELECT f.path,f.paper_id FROM files f JOIN papers p ON p.id=f.paper_id" + where,
+            for path, pid, current in db.execute(
+                f"SELECT f.path,f.paper_id,{member} FROM files f JOIN papers p ON p.id=f.paper_id" + where,
                 allowed,
             ):
                 original, member_name = legacy.member(path, archive_candidates(path, records))
-                catalog.execute(
-                    "INSERT INTO files VALUES (?,?,?,?)",
-                    (source_paths[original], member_name, pid, path),
+                registered = catalog.execute(
+                    """INSERT INTO files VALUES (?,?,?,?) ON CONFLICT(source,member) DO UPDATE
+                       SET original=CASE WHEN excluded.original=? THEN excluded.original ELSE files.original END
+                       WHERE files.paper_id=excluded.paper_id""",
+                    (source_paths[original], member_name, pid, path, current),
                 )
+                if not registered.rowcount:
+                    raise ValueError(f"Conflicting file owners for {original}!/{member_name}")
+            # A different separator spelling can make a paper appear to share its
+            # current member with another owner. Preserve the URI bound to its
+            # publication fingerprint when the resolved file belongs to that paper.
+            catalog.execute(
+                """UPDATE files SET original=a.current_file
+                   FROM shared_editions e JOIN articles a ON a.id=e.paper_id
+                   WHERE (files.source,files.member,files.paper_id)=(e.source,e.member,e.paper_id)"""
+            )
+            catalog.execute(
+                """DELETE FROM shared_editions AS e WHERE EXISTS
+                   (SELECT 1 FROM files f WHERE
+                    (f.source,f.member,f.paper_id)=(e.source,e.member,e.paper_id))"""
+            )
             if catalog.execute(
                 "SELECT id FROM articles EXCEPT SELECT paper_id FROM files "
                 "EXCEPT SELECT paper_id FROM shared_editions LIMIT 1"

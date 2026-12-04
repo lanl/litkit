@@ -1,7 +1,9 @@
 """Portable FAISS releases preserve external IDs across machines and source revisions."""
 
+import hashlib
 import json
 import sqlite3
+import tarfile
 from contextlib import closing
 
 import faiss
@@ -252,6 +254,61 @@ def test_archive_names_use_publisher_path_syntax():
     assert archive_names([a, b]) == {a: "a/papers.tar", b: "b/papers.tar"}
     c = r"D:\PMC\a\papers.tar"
     assert archive_names([a, c]) == {a: "C/PMC/a/papers.tar", c: "D/PMC/a/papers.tar"}
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_export_restores_mixed_windows_archive_spellings(
+    tmp_path, portable_source, monkeypatch, recorded
+):
+    from litkit.ingest.publication_types import publication_source
+    from litkit.portable import articles
+    from litkit.portable.restore import rebuild_from_vectors
+
+    workspace, sources = portable_source
+    original = r"R:\publisher\papers.tar"
+    with (
+        closing(sqlite3.connect(workspace / "sqlite/litkit.sqlite3")) as db,
+        tarfile.open(sources / "papers.tar") as tar,
+    ):
+        settings = (
+            json.loads(db.execute("SELECT settings FROM build_sources").fetchone()[0]) | MODELS
+        )
+        if recorded:
+            db.execute("UPDATE build_sources SET path=?", (original,))
+            alternate = original.replace("\\", "/")
+            db.execute(
+                "INSERT INTO build_sources SELECT ?,sha256,size,settings FROM build_sources",
+                (alternate,),
+            )
+        else:
+            db.execute("DROP TABLE build_sources")
+        for path, pid in db.execute("SELECT path,paper_id FROM files").fetchall():
+            member = path.rsplit("!/", 1)[1]
+            uri = f"tar://{original}!/{member}"
+            with tar.extractfile(member) as stream:
+                sha = hashlib.file_digest(stream, "sha256").digest()
+            db.execute(
+                "UPDATE papers SET build_member=?,publication_source=?,retracted=1 WHERE id=?",
+                (uri, publication_source(uri, sha), pid),
+            )
+            db.execute("UPDATE files SET path=? WHERE path=?", (uri.replace("\\", "/"), path))
+            if member == "one.xml":
+                db.execute("INSERT INTO files(path,paper_id) VALUES(?,?)", (uri, pid))
+        db.commit()
+    release, restored = tmp_path / "release", tmp_path / "restored"
+    manifest = export_vectors(workspace, release, settings=settings, source_root=sources)
+    assert [s["name"] for s in manifest["sources"]] == ["papers.tar"]
+    with closing(sqlite3.connect(release / "mapping.sqlite3")) as db:
+        assert db.execute("SELECT COUNT(*) FROM shared_editions").fetchone() == (0,)
+        assert db.execute(
+            "SELECT COUNT(*) FROM files f JOIN articles a ON a.id=f.paper_id AND a.current_file=f.original"
+        ).fetchone() == (2,)
+    monkeypatch.setattr(
+        articles, "load_model", lambda *_: pytest.fail("unchanged editions were re-embedded")
+    )
+    assert not any(rebuild_from_vectors(release, sources, restored).values())
+    with closing(sqlite3.connect(restored / "sqlite/litkit.sqlite3")) as db:
+        assert db.execute("SELECT retracted FROM papers ORDER BY id").fetchall() == [(1,), (1,)]
 
 
 @pytest.fixture
