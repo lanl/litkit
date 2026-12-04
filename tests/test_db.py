@@ -52,6 +52,53 @@ def test_init_db_is_idempotent(tmp_path):
     c.close()
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_concurrent_wal_initializers(tmp_path, existing):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = tmp_path / "shared.sqlite3"
+    if existing:
+        init_db(path).close()
+    gate = Barrier(16)
+
+    def initialize():
+        gate.wait(timeout=15)
+        conn = init_db(path, "WAL", busy_timeout_ms=5000)
+        try:
+            return conn.execute("PRAGMA journal_mode").fetchone(), _names(conn, "table")
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=gate.parties) as executor:
+        futures = [executor.submit(initialize) for _ in range(gate.parties)]
+        for future in futures:
+            mode, tables = future.result(timeout=20)
+            assert mode == ("wal",)
+            assert {"papers", "chunks", "files"} <= tables
+
+
+def test_busy_journal_switch_uses_one_deadline_and_restores_timeout(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    path = tmp_path / "busy.sqlite3"
+    with closing(init_db(path)) as owner, closing(sqlite3.connect(path)) as waiter:
+        owner.execute("BEGIN EXCLUSIVE")
+        clock = [0.0]
+        monkeypatch.setattr(schema.time, "monotonic", lambda: clock[0])
+
+        def advance(seconds):
+            assert waiter.execute("PRAGMA busy_timeout").fetchone() == (0,)
+            clock[0] += seconds
+
+        monkeypatch.setattr(schema.time, "sleep", advance)
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            schema._set_journal_mode(waiter, "WAL", 40)
+        assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        assert clock[0] == pytest.approx(0.04)
+        assert waiter.execute("PRAGMA busy_timeout").fetchone() == (40,)
+
+
 def test_unsupported_journal_mode_falls_back_to_truncate(tmp_path):
     c = init_db(tmp_path / "db.sqlite3", journal_mode="DELETE")
     assert c.execute("PRAGMA journal_mode").fetchone()[0] == "truncate"

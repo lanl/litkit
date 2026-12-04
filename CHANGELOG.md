@@ -9,6 +9,11 @@ internal versions are summarized under 0.3.33.
 ### Added
 - Paper and passage results report publication type and retraction status. Search with repeatable `--type` and `--exclude-type` filters. (#58)
 
+### Fixed
+- Concurrent SQLite opens wait for a WAL mode switch up to the configured busy timeout. (#52)
+- macOS builds and queries pin OpenMP and MKL to one thread before loading FAISS and torch, including when the shell requests more. (#53)
+- Lexical retrieval skips common words capitalized for emphasis, including ROLE, DOSE and LOW. (#39)
+
 ## [0.4.0] - 2026-12-03
 
 ### Added
