@@ -1013,3 +1013,17 @@ def test_resume_counts_the_marker_inside_a_complete_transfer(tmp_path):
         shards_to_resume(seg_dir, 2)
     (transfer / "READY").write_text("x")
     assert shards_to_resume(seg_dir, 2) == []
+
+
+def test_empty_paper_ingest_preserves_caller_transaction(tmp_path):
+    from contextlib import closing
+    from litkit.db import init_db
+    from litkit.segments.ingest import ingest_paper_segments
+    import faiss
+
+    with closing(init_db(tmp_path / "db")) as conn:
+        conn.execute("INSERT INTO papers(title) VALUES ('pending')")
+        ingest_paper_segments(conn, faiss.IndexIDMap2(faiss.IndexFlatIP(2)),
+                              tmp_path, tmp_path / "lock", tmp_path / "papers.faiss")
+        conn.rollback()
+        assert not conn.execute("SELECT 1 FROM papers").fetchone()

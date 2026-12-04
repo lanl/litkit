@@ -24,9 +24,9 @@ from litkit.index import (
     report_faiss_index,
 )
 from litkit.index.ids import copy_hnsw_without_ids
-from litkit.segments.ingest import remove_obsolete_chunks
+from litkit.segments.ingest import mark_duplicate_paper_vectors, remove_obsolete_chunks
 from litkit.db import mark_in_index, flush_pending_marks
-from litkit.db.schema import get_stage1_mode, paper_embedding_column
+from litkit.db.schema import get_stage1_mode, paper_embedding_input
 from litkit.progress import eprint
 
 if TYPE_CHECKING:
@@ -68,12 +68,7 @@ def backfill_unindexed_vectors(
         chunk_bs: Batch size for chunk embedding
     """
     cur = conn.cursor()
-    recorded_text = paper_embedding_column(conn)
-    paper_rows = (
-        f"SELECT p.id, COALESCE({recorded_text}, ("
-        "SELECT c.text FROM chunks c WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id DESC LIMIT 1"
-        "), TRIM(COALESCE(p.title,'') || ' ' || COALESCE(p.abstract,''))) FROM papers p"
-    )
+    paper_rows = f"SELECT p.id, {paper_embedding_input(conn)} FROM papers p"
     remove_obsolete_chunks(conn, chunk_index, chunk_index_path, faiss_lock_path, db_lock_path, FileLock)
     targets = []
     if paper_embedder is not None and paper_index is not None and paper_index_path is not None:
@@ -86,7 +81,8 @@ def backfill_unindexed_vectors(
             continue
         if not isinstance(index, faiss.IndexIDMap2):
             index = faiss.IndexIDMap2(index)
-        if kind_and_core(index)[0] == "hnsw" and index.ntotal:
+        is_hnsw = kind_and_core(index)[0] == "hnsw"
+        if is_hnsw and index.ntotal:
             present = faiss_present_ids(index) or set()
             replacing = present.intersection(row[0] for row in cur.execute(f"SELECT id FROM {table} WHERE in_index=0"))
             if replacing:
@@ -102,7 +98,7 @@ def backfill_unindexed_vectors(
                                       progress_label=f"Embedding {table} (backfill, {len(texts)})")
             with FileLock(faiss_lock_path):
                 first = not index.ntotal
-                added, ids_added = add_with_ids_dedup(index, ids, vectors)
+                added, ids_added = add_with_ids_dedup(index, ids, vectors, skip_dedup=is_hnsw)
                 if added != len(ids):
                     raise RuntimeError(f"Unable to replace every {table} vector in this backfill batch.")
                 pending.extend(int(i) for i in ids_added)
@@ -143,6 +139,8 @@ def reconcile_sqlite_flags_with_faiss(
         if present is None:
             resets.append(0)
             continue
+        if table == "papers" and len(present) < index.ntotal:
+            revised = mark_duplicate_paper_vectors(conn, index) or revised
         missing = [i for i, in cur.execute(f"SELECT id FROM {table} WHERE in_index=1") if i not in present]
         # After merging a revision, the numeric ID can still refer to the
         # previous vector. Only a saved replacement may mark these rows.

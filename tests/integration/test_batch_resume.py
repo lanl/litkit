@@ -611,7 +611,7 @@ def test_consumer_read_error_preserves_revision_order_on_retry(
 
 
 @pytest.mark.parametrize("same_tar", [True, False])
-def test_resumed_writer_keeps_the_rebuild_revision_policy(tmp_path, same_tar):
+def test_resumed_writer_embeds_the_latest_rebuild_revision(tmp_path, same_tar):
     first = tmp_path / "a.tar"
     first_member = ("original.xml", jats(pmcid="PMC42", title="Original"))
     revision = ("revision.xml", jats(pmcid="PMC42", title="Revised article title"))
@@ -627,9 +627,9 @@ def test_resumed_writer_keeps_the_rebuild_revision_policy(tmp_path, same_tar):
         build.run(tar_paths=paths, rebuild=True, paper_batch=1, chunk_embedder=FailOnRevisedText())
     assert build.progress() == 1
     paper, _, added, _ = build.run(tar_paths=paths, paper_batch=1)
-    assert added == 0
+    assert added == 1
     np.testing.assert_allclose(
-        paper.reconstruct(1), FakeEmbedder().encode(["Original"])[0], atol=1e-7
+        paper.reconstruct(1), FakeEmbedder().encode(["Revised article title"])[0], atol=1e-7
     )
     assert "rebuild_tars" not in load_checkpoint(build.checkpoint)
 

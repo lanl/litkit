@@ -230,6 +230,16 @@ def paper_embedding_column(conn: sqlite3.Connection, schema: str = "main") -> st
     return "p.embedding_text" if "embedding_text" in columns else "NULL"
 
 
+def paper_embedding_input(conn: sqlite3.Connection) -> str:
+    """SQL for the exact paper input used to backfill or verify a legacy row."""
+    recorded = paper_embedding_column(conn)
+    return (
+        f"COALESCE(NULLIF({recorded}, ''), (SELECT NULLIF(c.text,'') FROM chunks c "
+        "WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id DESC LIMIT 1), "
+        "NULLIF(TRIM(COALESCE(p.title,'') || ' ' || COALESCE(p.abstract,'')),''), 'untitled')"
+    )
+
+
 def ensure_paper_embedding_column(conn: sqlite3.Connection) -> None:
     """Upgrade a writable connection opened on a database from an earlier release."""
     if paper_embedding_column(conn) == "NULL":

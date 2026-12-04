@@ -10,6 +10,10 @@ This module handles the consumer side of the producer-consumer workflow:
 
 from __future__ import annotations
 
+from collections import Counter
+
+from litkit.db.schema import paper_embedding_input
+
 import os
 import sqlite3
 import sys
@@ -81,7 +85,7 @@ def _revised_inputs(conn, kind):
     """Only revised articles need a content check across producer shards."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='merged_paper_revisions'").fetchone():
         return {}, {}
-    fields = "p.id, p.id, NULL, p.embedding_text" if kind == "papers" else "c.id, p.id, c.ord, c.text"
+    fields = f"p.id, p.id, NULL, {paper_embedding_input(conn)}" if kind == "papers" else "c.id, p.id, c.ord, c.text"
     chunks = "" if kind == "papers" else "JOIN chunks c ON c.paper_id=p.id"
     rows = conn.execute(f"SELECT {fields} FROM merged_paper_revisions r "
                         f"JOIN papers p ON p.id=r.paper_id {chunks}")
@@ -166,6 +170,20 @@ def remove_obsolete_chunks(conn, index, path, faiss_lock, db_lock, lock_factory)
             faiss_save_force(index, path)
         with lock_factory(db_lock) if db_lock else nullcontext(), conn:
             conn.executemany("DELETE FROM obsolete_chunk_vectors WHERE id=?", ((i,) for i in ids))
+
+
+def mark_duplicate_paper_vectors(conn, index):
+    """A legacy graph can contain both the old and current input under one label."""
+    if not isinstance(index, faiss.IndexIDMap2):
+        return False
+    counts = Counter(map(int, faiss.vector_to_array(index.id_map)))
+    duplicates = [(i,) for i, count in counts.items() if count > 1]
+    if not duplicates:
+        return False
+    conn.execute("CREATE TABLE IF NOT EXISTS merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
+    conn.executemany("INSERT OR IGNORE INTO merged_paper_revisions VALUES (?)", duplicates)
+    conn.executemany("UPDATE papers SET in_index=0 WHERE id=?", duplicates)
+    return True
 
 
 def retire_stale_vectors(conn, index, kind, index_path, faiss_lock, db_lock, lock_factory):
@@ -258,7 +276,9 @@ def _ingest_segments(conn, index, kind, candidates, paper_map, chunk_map, index_
                 # An ID still present has a vector for its current text already.
                 fresh = np.fromiter((i not in hnsw_ids for i in ids.tolist()), dtype=bool, count=len(ids))
                 new_ids, new_vectors = ids[fresh], vectors[fresh]
-            added, ids_added = add_with_ids_dedup(index, new_ids, new_vectors) if new_ids.size else (0, new_ids)
+            added, ids_added = add_with_ids_dedup(
+                index, new_ids, new_vectors, skip_dedup=hnsw_ids is not None
+            ) if new_ids.size else (0, new_ids)
             if hnsw_ids is not None:
                 hnsw_ids.update(ids_added)
             pending.append((claimed, disposition, ids))
@@ -294,6 +314,9 @@ def ingest_paper_segments(
     if FileLock is None:
         from litkit.concurrent.locking import FileLock as _FileLock
         FileLock = partial(_FileLock, db_lock_path=db_lock_path, faiss_lock_path=faiss_lock_path)
+    with FileLock(db_lock_path) if db_lock_path else nullcontext():
+        if mark_duplicate_paper_vectors(conn, paper_index):
+            conn.commit()
     paper_index = retire_stale_vectors(conn, paper_index, "papers", paper_index_path, faiss_lock_path,
                                        db_lock_path, FileLock)
     candidates = _glob_segment_files(Path(outdir), "papers")
