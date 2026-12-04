@@ -56,7 +56,9 @@ def columns(conn: sqlite3.Connection, table: str) -> set[str]:
 
 
 def has_table(conn: sqlite3.Connection, table: str) -> bool:
-    row = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone()
     return row is not None
 
 
@@ -87,7 +89,11 @@ def load_faiss_ids(path: Path, mmap: bool) -> tuple[np.ndarray, dict[str, Any]]:
 
     flags = faiss.IO_FLAG_MMAP | faiss.IO_FLAG_READ_ONLY if mmap else 0
     index = faiss.read_index(str(path), flags) if flags else faiss.read_index(str(path))
-    info: dict[str, Any] = {"ntotal": int(index.ntotal), "dimension": int(index.d), "type": type(index).__name__}
+    info: dict[str, Any] = {
+        "ntotal": int(index.ntotal),
+        "dimension": int(index.d),
+        "type": type(index).__name__,
+    }
     id_map = None
     current = index
     for _ in range(4):
@@ -105,7 +111,9 @@ def load_faiss_ids(path: Path, mmap: bool) -> tuple[np.ndarray, dict[str, Any]]:
     return id_map, info
 
 
-def compare(label: str, vector_ids: np.ndarray, db_ids: np.ndarray, indexed: np.ndarray | None) -> dict[str, Any]:
+def compare(
+    label: str, vector_ids: np.ndarray, db_ids: np.ndarray, indexed: np.ndarray | None
+) -> dict[str, Any]:
     unique, counts = np.unique(vector_ids, return_counts=True)
     repeated = unique[counts > 1]
     orphans = np.setdiff1d(unique, db_ids, assume_unique=True)
@@ -134,7 +142,9 @@ def compare(label: str, vector_ids: np.ndarray, db_ids: np.ndarray, indexed: np.
 def describe_papers(conn: sqlite3.Connection, ids: list[int]) -> list[dict[str, Any]]:
     out = []
     for pid in ids:
-        row = conn.execute("SELECT id, doc_id, pmcid, pmid, title FROM papers WHERE id=?", (pid,)).fetchone()
+        row = conn.execute(
+            "SELECT id, doc_id, pmcid, pmid, title FROM papers WHERE id=?", (pid,)
+        ).fetchone()
         if row:
             out.append(dict(zip(("id", "doc_id", "pmcid", "pmid", "title"), row, strict=True)))
     return out
@@ -171,7 +181,9 @@ def database_checks(conn: sqlite3.Connection, skip_chunks: bool) -> dict[str, An
         ).fetchall()
         result["duplicate_chunk_positions"] = len(rows)
         result["extra_chunks_from_duplicates"] = int(sum(n - 1 for _, _, n in rows))
-        result["duplicate_chunk_sample"] = [{"paper_id": p, "ord": o, "copies": n} for p, o, n in rows[:SAMPLE]]
+        result["duplicate_chunk_sample"] = [
+            {"paper_id": p, "ord": o, "copies": n} for p, o, n in rows[:SAMPLE]
+        ]
         log("chunks whose paper is missing")
         result["orphan_chunks"] = conn.execute(
             "SELECT COUNT(*) FROM chunks c WHERE NOT EXISTS (SELECT 1 FROM papers p WHERE p.id=c.paper_id)"
@@ -191,25 +203,43 @@ def problems(report: dict[str, Any]) -> list[str]:
             if part.get(key):
                 found.append(f"{name}: {key.replace('_', ' ')} = {part[key]:,}")
     db = report.get("database", {})
-    for key in ("duplicate_chunk_positions", "orphan_chunks", "dois_shared_by_several_papers", "obsolete_chunk_vectors_pending"):
+    for key in (
+        "duplicate_chunk_positions",
+        "orphan_chunks",
+        "dois_shared_by_several_papers",
+        "obsolete_chunk_vectors_pending",
+    ):
         if db.get(key):
             found.append(f"database: {key.replace('_', ' ')} = {db[key]:,}")
     return found
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("workspace", type=Path, help="LitKit workspace (contains sqlite/ and indices/)")
-    parser.add_argument("--db", type=Path, help="SQLite file (default: WORKSPACE/sqlite/litkit.sqlite3)")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "workspace", type=Path, help="LitKit workspace (contains sqlite/ and indices/)"
+    )
+    parser.add_argument(
+        "--db", type=Path, help="SQLite file (default: WORKSPACE/sqlite/litkit.sqlite3)"
+    )
     parser.add_argument("--papers-index", type=Path, help="default: WORKSPACE/indices/papers.faiss")
     parser.add_argument("--chunks-index", type=Path, help="default: WORKSPACE/indices/chunks.faiss")
-    parser.add_argument("--skip-chunks", action="store_true", help="check papers only (fast, little memory)")
-    parser.add_argument("--mmap", action="store_true", help="memory-map FAISS files where the index type allows it")
     parser.add_argument(
-        "--immutable", action="store_true",
+        "--skip-chunks", action="store_true", help="check papers only (fast, little memory)"
+    )
+    parser.add_argument(
+        "--mmap", action="store_true", help="memory-map FAISS files where the index type allows it"
+    )
+    parser.add_argument(
+        "--immutable",
+        action="store_true",
         help="open SQLite as immutable (no locking; only when nothing is writing to the workspace)",
     )
-    parser.add_argument("--json", action="store_true", help="print the full report as JSON on stdout")
+    parser.add_argument(
+        "--json", action="store_true", help="print the full report as JSON on stdout"
+    )
     args = parser.parse_args()
 
     db_path = args.db or args.workspace / "sqlite" / "litkit.sqlite3"
@@ -231,7 +261,9 @@ def main() -> int:
         log(f"loading {papers_path}")
         paper_vectors, report["papers_index"] = load_faiss_ids(papers_path, args.mmap)
         report["papers"] = compare("papers", paper_vectors, paper_ids, papers_indexed)
-        report["papers"]["duplicate_examples"] = describe_papers(conn, report["papers"]["duplicate_vector_id_sample"])
+        report["papers"]["duplicate_examples"] = describe_papers(
+            conn, report["papers"]["duplicate_vector_id_sample"]
+        )
         del paper_vectors, paper_ids, papers_indexed
 
         if not args.skip_chunks:
@@ -240,7 +272,9 @@ def main() -> int:
             log(f"loading {chunks_path}")
             chunk_vectors, report["chunks_index"] = load_faiss_ids(chunks_path, args.mmap)
             report["chunks"] = compare("chunks", chunk_vectors, chunk_ids, chunks_indexed)
-            report["chunks"]["duplicate_examples"] = describe_chunks(conn, report["chunks"]["duplicate_vector_id_sample"])
+            report["chunks"]["duplicate_examples"] = describe_chunks(
+                conn, report["chunks"]["duplicate_vector_id_sample"]
+            )
             del chunk_vectors, chunk_ids, chunks_indexed
 
         report["database"] = database_checks(conn, args.skip_chunks)
@@ -262,8 +296,11 @@ def main() -> int:
                     f"  {name}: {part['vectors']:,} vectors for {part['database_rows']:,} rows; "
                     f"{part['duplicate_vector_ids']:,} IDs with more than one vector; "
                     f"{part['orphan_vectors']:,} vectors without a row"
-                    + (f"; {part['indexed_rows_without_vector']:,} indexed rows without a vector"
-                       if "indexed_rows_without_vector" in part else "")
+                    + (
+                        f"; {part['indexed_rows_without_vector']:,} indexed rows without a vector"
+                        if "indexed_rows_without_vector" in part
+                        else ""
+                    )
                 )
         if report["problems"]:
             print("Problems found:")

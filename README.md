@@ -138,6 +138,34 @@ The same operations are available in Python as `litkit.retrieval.search_papers`,
 
 For the complete list, run `litkit --help`.
 
+## Checking an Index
+
+`scripts/verify_index.py` checks a workspace's FAISS indexes against its SQLite database without changing anything. It reports:
+
+- vectors whose ID appears more than once;
+- vectors without a database row, and rows marked as indexed without a vector;
+- chunks that share a paper and ordinal, and chunks whose paper is missing;
+- papers that share a DOI;
+- obsolete vectors not yet removed.
+
+It needs only `numpy` and `faiss`, so it runs in LitKit's environment or in any environment with those two packages. On a machine without a LitKit checkout, download the script by itself:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/lanl/litkit/main/scripts/verify_index.py
+```
+
+Then point it at a workspace (the directory that contains `sqlite/` and `indices/`):
+
+```bash
+python verify_index.py /path/to/workspace                 # summary
+python verify_index.py /path/to/workspace --json > report.json   # every count, with examples
+python verify_index.py /path/to/workspace --skip-chunks   # papers only: fast, little memory
+```
+
+`--db`, `--papers-index` and `--chunks-index` give the files' paths when they are not in the usual layout. `--immutable` skips SQLite file locking, which helps on Lustre; use it only when nothing is writing to the workspace. The exit status is 0 when no problem is found, 1 when problems are found and 2 when the workspace cannot be checked.
+
+For a large index, such as one built from all of PMC OA, run it on a compute or interactive node: it reads every chunk ID and loads the chunk index, which needs several gigabytes of memory and can take some minutes.
+
 ## Environment Variables
 
 | Variable | Description |
