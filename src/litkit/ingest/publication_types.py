@@ -1,5 +1,6 @@
 """Publication categories shared by archive ingestion and retrieval filters."""
 
+import hashlib
 import json
 import re
 
@@ -29,6 +30,13 @@ def classify(labels):
         if category in PUBLICATION_TYPES and category != "other":
             types.add(category)
     return sorted(types or {"other"}), retracted
+
+
+def publication_source(path, member, meta):
+    """Identify the exact member revision that supplied a paper's publication metadata."""
+    identity = [path, member.size, float(member.mtime), meta.get("pmid"), meta.get("pmcid"),
+                meta["title"], meta["abstract"]]
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).digest()
 
 
 def publication_fields(meta, manifest_article):

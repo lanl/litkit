@@ -1562,3 +1562,45 @@ def test_unconsumed_manifest_change_can_be_reversed_on_a_detached_producer(tmp_p
             assert build.run(publication_manifest=sidecar)[2:] == (0, 0)
         merge_shard_databases(main, delete_after_merge=True, segment_dir=build.segments)
         assert get_paper("PMC42", conn=main)["retracted"] is False
+
+
+def test_manifest_refresh_cannot_retract_a_different_paper_at_a_reused_path(tmp_path):
+    from litkit.retrieval import get_paper
+
+    archive = tmp_path / "changed.tar"
+    build = Build(tmp_path / "sqlite", archive, producer=False)
+    member = "valid/paper.xml"
+    write_tar(archive, {member: jats(pmcid="PMC41", title="Report A")})
+    build.run()
+    # Identical member size and timestamp alone cannot establish identity.
+    write_tar(archive, {member: jats(pmcid="PMC42", title="Report B")})
+    sidecar = tmp_path / "workspace.json"
+    sidecar.write_text('{"articles":{"valid/paper.xml":{"retracted":true}}}')
+    assert build.run(publication_manifest=sidecar)[2:] == (0, 0)
+    with closing(init_db(build.db)) as conn:
+        assert get_paper("PMC41", conn=conn)["retracted"] is False
+
+
+def test_queued_manifest_refresh_cannot_replace_a_newer_archive_revision(tmp_path):
+    from litkit.retrieval import get_paper
+
+    archive = tmp_path / "changed.tar"
+    member = "valid/paper.xml"
+    write_tar(archive, {member: jats(pmcid="PMC41", title="Report A")})
+    root = tmp_path / "sqlite"
+    producer = Build(root, archive)
+    writer = Build(root, archive, producer=False)
+    with closing(init_db(root / "litkit.sqlite3")) as main:
+        producer.run()
+        merge_shard_databases(main, delete_after_merge=True, segment_dir=producer.segments)
+        producer.ingest_merged(main)
+        sidecar = tmp_path / "workspace.json"
+        sidecar.write_text('{"articles":{"valid/paper.xml":{"retracted":true}}}')
+        assert producer.run(publication_manifest=sidecar)[2:] == (0, 0)
+        # A newer version took ownership of the same path before the consumer
+        # could apply the queued status for Report A.
+        write_tar(archive, {member: jats(pmcid="PMC41", title="Report B")})
+        writer.run(conn=main, rebuild=True)
+        merge_shard_databases(main, delete_after_merge=True, segment_dir=producer.segments)
+        paper = get_paper("PMC41", conn=main)
+        assert (paper["title"], paper["retracted"]) == ("Report B", False)

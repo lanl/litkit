@@ -32,7 +32,7 @@ from litkit.ingest.ingest import (
     parallel_iter_tar_articles,
     parse_xml_fileobj,
 )
-from litkit.ingest.publication_types import publication_fields
+from litkit.ingest.publication_types import publication_fields, publication_source
 from litkit.ingest import is_uncompressed_tar
 from litkit.index import (
     make_id_selector,
@@ -289,17 +289,19 @@ def process_tar_files(
 
     pending_refreshes = 0
 
-    def refresh_known_member(path, fields):
+    def refresh_known_member(path, member, meta, manifest_article):
         """Apply a sidecar change without rewriting text, chunk IDs or vectors."""
         nonlocal pending_refreshes, has_refresh_table
+        source = publication_source(path, member, meta)
         select = (
             "SELECT p.id, p.article_type, p.publication_types, p.retracted "
-            "FROM files f JOIN papers p ON p.id=f.paper_id WHERE f.path=? AND p.publication_path=f.path"
+            "FROM files f JOIN papers p ON p.id=f.paper_id WHERE f.path=? AND p.publication_source=?"
         )
-        local = cur.execute(select, (path,)).fetchone()
-        remote = merged.execute(select, (path,)).fetchone() if merged_has_types else None
+        local = cur.execute(select, (path, source)).fetchone()
+        remote = merged.execute(select, (path, source)).fetchone() if merged_has_types else None
         if local is None and remote is None:
             return
+        fields = publication_fields(meta, manifest_article)
         # A detached shard may already hold a newer, unconsumed refresh.
         # Compare against it even when the manifest changes back to the value
         # that the main DB still reports.
@@ -307,7 +309,7 @@ def process_tar_files(
         if embed_producer and has_refresh_table:
             queued = cur.execute(
                 "SELECT article_type, types, retracted FROM publication_refreshes "
-                "WHERE path=? AND sequence>?", (path, merged_sequence),
+                "WHERE path=? AND source=? AND sequence>?", (path, source, merged_sequence),
             ).fetchone()
         if queued is not None:
             if queued == fields:
@@ -321,12 +323,12 @@ def process_tar_files(
                         (*fields, local[0]))
         if embed_producer:
             if not has_refresh_table:
-                cur.execute("CREATE TABLE publication_refreshes (path TEXT PRIMARY KEY, "
+                cur.execute("CREATE TABLE publication_refreshes (path TEXT PRIMARY KEY, source BLOB NOT NULL, "
                             "article_type TEXT, types TEXT, retracted INTEGER, sequence INTEGER)")
                 cur.execute("CREATE INDEX publication_refresh_sequence ON publication_refreshes(sequence)")
                 has_refresh_table = True
-            cur.execute("INSERT OR REPLACE INTO publication_refreshes VALUES (?,?,?,?,?)",
-                        (path, *fields, publication.checkpoint.get("segment_sequence", 0) + 1))
+            cur.execute("INSERT OR REPLACE INTO publication_refreshes VALUES (?,?,?,?,?,?)",
+                        (path, source, *fields, publication.checkpoint.get("segment_sequence", 0) + 1))
         pending_refreshes += 1
 
     def flush_batch(tar: str, members: int) -> None:
@@ -560,7 +562,7 @@ def process_tar_files(
                 manifest_article = manifest_articles.get(m.name.removeprefix("./"))
                 if skipped < start_persisted:
                     if manifest_article is not None and meta is not None:
-                        refresh_known_member(f, publication_fields(meta, manifest_article))
+                        refresh_known_member(f, m, meta, manifest_article)
                         if pending_refreshes >= ckpt_every:
                             flush_batch(str(tpath), start_persisted)
                     skipped += 1
@@ -587,7 +589,7 @@ def process_tar_files(
                         known = not cur.execute("SELECT 1 FROM files WHERE path=?", (f,)).fetchone()
                     if known:
                         if manifest_article is not None and meta is not None:
-                            refresh_known_member(f, publication_fields(meta, manifest_article))
+                            refresh_known_member(f, m, meta, manifest_article)
                             if pending_refreshes >= ckpt_every:
                                 flush_batch(str(tpath), processed_count + 1)
                         processed_count += 1
@@ -763,10 +765,10 @@ def process_tar_files(
                         )
 
                     bibliography = meta.get("references")
-                    cur.execute("UPDATE papers SET references_json=?, publication_path=?, article_type=?, "
+                    cur.execute("UPDATE papers SET references_json=?, publication_source=?, article_type=?, "
                                 "publication_types=?, retracted=? WHERE id=?", (
                         json.dumps(bibliography, ensure_ascii=False) if bibliography is not None else None,
-                        f, *publication_fields(meta, manifest_article), pid,
+                        publication_source(f, m, meta), *publication_fields(meta, manifest_article), pid,
                     ))
                     if has_refresh_table:
                         cur.execute("DELETE FROM publication_refreshes WHERE path=?", (f,))
@@ -892,7 +894,7 @@ def process_tar_files(
                 has_files = main_db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='files'").fetchone()
                 if has_files and main_db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
                     merged = main_db.cursor()
-                    merged_has_types = "publication_path" in table_columns(main_db, "papers")
+                    merged_has_types = "publication_source" in table_columns(main_db, "papers")
             producer_id = chunk_seg_writer.shard_id
             receipt = merged_checkpoints(main_db, producer_id).get(producer_id)
             merged_sequence = (receipt or {}).get("segment_sequence", 0)
