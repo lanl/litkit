@@ -111,9 +111,12 @@ and `--workspace`; see `litkit <command> --help`.
 | `litkit get-paper PAPER` | Metadata, abstract and ordered chunks (`--section`, `--no-include-tables`) |
 
 `PAPER` is a paper ID, PMCID, PMID, DOI, source path, or a citation handle such as
-`pmcid:PMC1234567#chunk:14`. `search-passages --mode exact` reads every passage (seconds
-per million chunks) and `search-papers --mode lexical` every paper; their default hybrid
-modes match exact tokens only within the Stage 1 shortlist.
+`pmcid:PMC1234567#chunk:14`. `search-passages --mode exact` can use an optional FTS5 index. Run `litkit build-fts --workspace DIR` once
+to create it. Allow extra disk space for the postings. Ingest, rebuild and shard
+merge maintain the index as they write passages. A custom SQLite writer can call
+`litkit.retrieval.register_search_normalizer(conn)` before changing chunks.
+Without FTS5, exact mode scans the passages. Lexical paper search scans paper
+metadata. Hybrid search matches exact tokens within the Stage 1 shortlist.
 A DOI or a filename shared by multiple records returns `ambiguous_identifier` with two candidate `paper:N` handles. Use the exact handle from search results, or inspect the candidates to choose a record.
 Save a passage’s `evidence_handle` to check its full source text on later reads. Its `evidence:v1:` prefix prevents legacy readers from silently opening an unchecked location. It combines the paper, ordinal and a 96-bit prefix of SHA-256. After a content change, `chunk-context` and `get-paper` return `stale_handle` (exit 5). If the original text moved to exactly one other ordinal in the paper, the error includes a replacement handle. The Python APIs raise `StaleHandleError`. A numeric paper ID also carries a fingerprint of its document metadata so a reassigned row cannot silently change sources. Existing location handles still refer to the current index.
 Paper and passage results include the raw JATS `article_type`, normalized `types`
@@ -263,8 +266,12 @@ recorded model snapshots in the Hugging Face cache (`--hf-home`).
 
 To retrieve passages before downloading the bulk archives, run
 `litkit search-vectors RELEASE "query" --mode semantic --limit 10 --cache DIR`.
-LitKit searches the chunk index, fetches matching full text from Europe PMC or the abstract record by PMID from PubMed, and returns only passages matching their recorded text hashes. The JSON
-output includes identifiers and titles for unavailable or changed passages.
+LitKit searches the chunk index and checks each requested passage against its
+recorded text hash. It can recover an abstract from PubMed and body passages
+from Europe PMC for the same paper. Each hit includes the license and
+publication status of its source XML. Its `source_identifier` gives the PMCID
+or PMID used for the request, or `null` for an older cache with unknown origin.
+The JSON output includes identifiers and titles for unavailable or changed passages.
 Hybrid mode reranks the fetched candidates using lexical and semantic ranks.
 Queries require the recorded chunk embedding model. Subsequent queries reuse
 the cached XML. Pass the same `--cache DIR` to a rebuild to recover verified

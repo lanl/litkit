@@ -69,33 +69,59 @@ def verified_manifest(release, cache):
     return manifest
 
 
-def fetch_for_article(fetch, mapping, pid, metadata, settings, manifest):
-    identifiers = [metadata.get(k) for k in ("pmcid", "pmid")]
-    if metadata.get("text_source")=="pubmed" or (metadata.get("article_type") is None and metadata.get("publication_types")):
-        identifiers.reverse()
-    identifiers = [i for i in identifiers if re.fullmatch(r"(?:PMC)?[0-9]+", i or "")]
-    best = None
-    best_matches = -1
+def verified_hits(fetch, mapping, pid, metadata, settings, manifest, cache, hits):
+    """Keep each verified ordinal with the metadata of the XML that supplied it."""
+    expected = {ordinal: checksum for _, _, ordinal, checksum, *_ in hits}
+    matches = {}
+    member = hits[0][-2]
+    available = False
     error = ValueError("No fetchable PMCID or PMID")
-    for identifier in identifiers:
+
+    def collect(raw, meta, identifier):
+        nonlocal available
+        if not articles.license_allowed(meta, manifest):
+            raise ValueError("Article license differs from the selected release licenses")
+        available = True
+        attribution = dict(metadata)
+        attribution.pop("publication_source", None)
+        attribution.update(
+            articles.status_fields(meta, hashlib.sha256(raw).digest(), member, metadata)
+        )
+        attribution.update(
+            source_identifier=identifier,
+            license=meta.get("license"),
+            license_url=meta.get("license_url"),
+        )
+        for ordinal, text, page, section, _ in articles.passages(meta, settings):
+            if ordinal not in matches and ordinal in expected and digest(text) == expected[ordinal]:
+                matches[ordinal] = (text, page, section, attribution)
+
+    pending = []
+    path = articles.cache_path(cache, manifest, pid)
+    for identifier, candidate in articles.cache_sources(path, metadata):
+        try:
+            raw, meta = articles.read_cached_article(candidate, mapping, pid, metadata, settings)
+            collect(raw, meta, identifier)
+        except (OSError, ValueError) as exc:
+            if identifier:
+                pending.append((identifier, candidate))
+            elif not isinstance(exc, FileNotFoundError):
+                error = exc
+        if len(matches) == len(expected):
+            return matches
+    for identifier, candidate in pending:
         try:
             raw = fetch(identifier)
             meta = articles.parse_cached(raw, metadata, settings)
-            if not articles.license_allowed(meta, manifest):
-                raise ValueError("Article license differs from the selected release licenses")
+            collect(raw, meta, identifier)
+            articles.write_cached_article(candidate, raw)
         except (OSError, ValueError) as exc:
             error = exc
-            continue
-        if len(identifiers) == 1:
-            return raw, meta
-        complete, matches = articles.article_match(mapping, pid, meta, settings)
-        if complete:
-            return raw, meta
-        if matches > best_matches:
-            best, best_matches = (raw, meta), matches
-    if best is not None:
-        return best
-    raise error
+        if len(matches) == len(expected):
+            break
+    if not available:
+        raise error
+    return matches
 
 
 def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=None):
@@ -143,28 +169,10 @@ def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=No
         for pid, hits in by_paper.items():
             metadata = json.loads(hits[0][-1])
             settings = articles.settings_for_article(mapping, pid, configs)
-            path = articles.cache_path(cache, manifest, pid)
             try:
-                try:
-                    raw, meta = articles.read_cached_article(path, mapping, pid, metadata, settings)
-                except (FileNotFoundError, ValueError):
-                    raw, meta = fetch_for_article(
-                        download, mapping, pid, metadata, settings, manifest
-                    )
-                    articles.write_cached_article(path, raw)
-                if not articles.license_allowed(meta, manifest):
-                    raise ValueError("Article license differs from the selected release licenses")
-                metadata.update(
-                    articles.status_fields(
-                        meta, hashlib.sha256(raw).digest(), hits[0][-2], metadata
-                    )
+                by_ord = verified_hits(
+                    download, mapping, pid, metadata, settings, manifest, cache, hits
                 )
-                metadata.pop("publication_source", None)
-                metadata.update(license=meta.get("license"), license_url=meta.get("license_url"))
-                by_ord = {
-                    o: (text, page, section)
-                    for o, text, page, section, _ in articles.passages(meta, settings)
-                }
             except (OSError, URLError, ValueError) as error:
                 result["unavailable"].append(
                     {
@@ -176,9 +184,9 @@ def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=No
                     }
                 )
                 continue
-            for rank, cid, ordinal, expected, score, _, _ in hits:
+            for rank, cid, ordinal, _, score, _, _ in hits:
                 passage = by_ord.get(ordinal)
-                if not passage or digest(passage[0]) != expected:
+                if passage is None:
                     result["unavailable"].append(
                         {
                             "paper_id": pid,
@@ -191,7 +199,7 @@ def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=No
                         }
                     )
                     continue
-                text, page, section = passage
+                text, page, section, provenance = passage
                 available.append(
                     (
                         rank,
@@ -203,7 +211,7 @@ def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=No
                             page=page,
                             section=section,
                             score=score,
-                            **metadata,
+                            **provenance,
                         ),
                     )
                 )

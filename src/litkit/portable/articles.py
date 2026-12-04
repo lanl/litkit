@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -68,6 +69,20 @@ def load_model(kind, mode, model):
 
 def cache_path(root, manifest, pid):
     return Path(root) / manifest["checksums"]["mapping.sqlite3"] / f"{pid}.xml"
+
+
+def cache_sources(path, metadata):
+    """Return each fetchable identifier and its XML cache, plus any older shared cache."""
+    identifiers = [metadata.get(key) for key in ("pmcid", "pmid")]
+    if metadata.get("text_source") == "pubmed" or (
+        metadata.get("article_type") is None and metadata.get("publication_types")
+    ):
+        identifiers.reverse()
+    identifiers = [i for i in identifiers if re.fullmatch(r"(?:PMC)?[0-9]+", i or "")]
+    if len(identifiers) < 2:
+        return [(identifiers[0] if identifiers else None, path)]
+    # Older two-identifier downloads did not record which endpoint supplied them.
+    return [(i, path.with_name(f"{path.stem}.{i}.xml")) for i in identifiers] + [(None, path)]
 
 
 def parse_cached(raw, metadata, settings):
@@ -135,13 +150,8 @@ def read_cached_article(path, mapping, pid, metadata, settings):
     return raw, meta
 
 
-def article_match(mapping, pid, meta, settings):
+def verified_article(mapping, pid, meta, settings):
     expected = dict(mapping.execute("SELECT ord,digest FROM passages WHERE paper_id=?", (pid,)))
     actual = {ordinal: digest(text) for ordinal, text, *_ in passages(meta, settings)}
     paper_hash = mapping.execute("SELECT digest FROM articles WHERE id=?", (pid,)).fetchone()[0]
-    complete = paper_hash == digest(paper_input(meta)) and expected == actual
-    return complete, sum(actual.get(o) == h for o, h in expected.items())
-
-
-def verified_article(mapping, pid, meta, settings):
-    return article_match(mapping, pid, meta, settings)[0]
+    return paper_hash == digest(paper_input(meta)) and expected == actual

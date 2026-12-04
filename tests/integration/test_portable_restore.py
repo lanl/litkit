@@ -314,6 +314,7 @@ def test_on_demand_tries_other_identifier_after_valid_but_changed_xml(tmp_path, 
 
     from conftest import FakeEmbedder, jats, pubmed_xml
     from litkit.portable import articles
+    from litkit.portable.restore import rebuild_from_vectors
     from litkit.portable.search import search_vectors
 
     sources, workspace = tmp_path / "sources", tmp_path / "original"
@@ -351,6 +352,147 @@ def test_on_demand_tries_other_identifier_after_valid_but_changed_xml(tmp_path, 
     assert {h["text"] for h in hits["passages"]} == {abstract, f"{title} {abstract}"}
     assert not hits["unavailable"] and called == ["PMC31", "718"]
     assert search_vectors(release, "cells", **options) == hits and len(called) == 2
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    restored = tmp_path / "restored"
+    monkeypatch.setattr(
+        articles, "load_model", lambda *_: pytest.fail("complete alternate XML loaded a model")
+    )
+    report = rebuild_from_vectors(release, empty, restored, cache=options["cache"])
+    assert report["cached_papers"] == [1] and not report["missing_papers"]
+    assert file_hash(release / "chunks.faiss") == file_hash(restored / "indices/chunks.faiss")
+
+
+@pytest.mark.parametrize("change_archive", [False, True])
+@pytest.mark.parametrize("later_revision", [False, True])
+def test_archive_keeps_only_the_published_owner_of_a_repeated_member(
+    tmp_path, monkeypatch, change_archive, later_revision
+):
+    from test_build_and_query import _ok, litkit
+
+    from conftest import jats
+    from litkit.portable import articles
+    from litkit.portable.restore import rebuild_from_vectors
+
+    sources, workspace = tmp_path / "sources", tmp_path / "original"
+    sources.mkdir()
+    editions = [
+        jats(pmcid=i, title=t, paragraphs=[body])
+        for i, t, body in (
+            ("PMC41", "older", "source one"),
+            ("PMC42", "newer", "revised second source" if later_revision else "source two"),
+        )
+    ]
+    write_tar(sources / "papers.tar", [("same.xml", edition) for edition in editions])
+    _ok(
+        litkit(
+            workspace,
+            "--build-only",
+            "--faiss-writer",
+            "--tar-dir",
+            str(sources),
+            "--papers-index",
+            "flat",
+            "--chunks-index",
+            "flat",
+        )
+    )
+    release, restored = tmp_path / "release", tmp_path / "restored"
+    export_vectors(workspace, release, settings=MODELS)
+    if change_archive:
+        write_tar(
+            sources / "papers.tar",
+            [("same.xml", edition) for edition in editions] + [("notes.txt", "extra")],
+        )
+    monkeypatch.setattr(
+        articles, "load_model", lambda *_: pytest.fail("unchanged TAR loaded an embedder")
+    )
+    report = rebuild_from_vectors(release, sources, restored)
+    assert report.pop("changed_sources") == (["papers.tar"] if change_archive else [])
+    assert not any(report.values())
+    for table, fields in (
+        ("papers", "id,doc_id,pmcid,title"),
+        ("chunks", "id,paper_id,ord,text"),
+        ("files", "path,size,mtime,paper_id"),
+    ):
+        with (
+            closing(sqlite3.connect(workspace / "sqlite/litkit.sqlite3")) as original,
+            closing(sqlite3.connect(restored / "sqlite/litkit.sqlite3")) as rebuilt,
+        ):
+            assert original.execute(f"SELECT {fields} FROM {table} ORDER BY 1").fetchall() == (
+                rebuilt.execute(f"SELECT {fields} FROM {table} ORDER BY 1").fetchall()
+            )
+    for kind in ("papers", "chunks"):
+        assert file_hash(release / f"{kind}.faiss") == file_hash(restored / f"indices/{kind}.faiss")
+
+
+def test_on_demand_combines_verified_hits_from_both_records_and_caches_each(tmp_path, monkeypatch):
+    from test_build_and_query import _ok, litkit
+
+    from conftest import FakeEmbedder, jats, pubmed_xml
+    from litkit.portable import articles
+    from litkit.portable.search import search_vectors
+
+    sources, workspace = tmp_path / "sources", tmp_path / "workspace"
+    sources.mkdir()
+    title, abstract = "Mineral catalog", "Zeolite crystalline basalt."
+    body = [(word + " ") * 215 for word in ("zucchini", "copper", "amber", "saffron")]
+    published = jats(pmcid="PMC31", pmid="718", title=title, abstract=abstract, paragraphs=body)
+    write_tar(sources / "a.tar", {"entry.xml": published})
+    _ok(
+        litkit(
+            workspace,
+            "--build-only",
+            "--faiss-writer",
+            "--tar-dir",
+            str(sources),
+            "--papers-index",
+            "flat",
+            "--chunks-index",
+            "flat",
+        )
+    )
+    release = tmp_path / "release"
+    export_vectors(workspace, release, settings=MODELS)
+    monkeypatch.setattr(articles, "load_model", lambda *_: FakeEmbedder())
+    pmc = published.replace(abstract, "A revised abstract.").replace(
+        "</article-meta>",
+        '<permissions><license xlink:href="https://creativecommons.org/licenses/by-nc/4.0/"/>'
+        '</permissions><related-article related-article-type="retraction-forward"/></article-meta>',
+    )
+    calls = []
+
+    def fetch(identifier):
+        calls.append(identifier)
+        return (pmc if identifier == "PMC31" else pubmed_xml("718", title, abstract)).encode()
+
+    options = dict(cache=tmp_path / "cache", fetch=fetch)
+    # A body-only request can be answered from PMC alone. Its cached, revised
+    # abstract must not mask the PubMed version on the next request.
+    assert search_vectors(release, body[0], limit=1, **options)["passages"]
+    assert calls == ["PMC31"]
+    query = f"{title} {abstract}"
+    single = search_vectors(release, query, limit=1, **options)
+    assert not single["unavailable"] and [p["text"] for p in single["passages"]] == [query]
+    assert calls == ["PMC31", "718"]
+    result = search_vectors(release, query, limit=20, **options)
+    assert not result["unavailable"]
+    assert {p["ord"] for p in result["passages"]} == {-1, 0, 1, 2, 3}
+    for hit in result["passages"]:
+        if hit["ord"] == -1:
+            assert (
+                hit["source_identifier"] == "718"
+                and not hit["retracted"]
+                and hit["license"] is None
+            )
+        else:
+            assert (
+                hit["source_identifier"] == "PMC31"
+                and hit["retracted"]
+                and hit["license"] == "CC-BY-NC-4.0"
+            )
+    assert search_vectors(release, query, limit=20, **options) == result
+    assert calls == ["PMC31", "718"]
 
 
 def test_pmids_without_pmc_full_text_can_be_fetched_and_cached(tmp_path, monkeypatch):

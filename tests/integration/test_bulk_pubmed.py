@@ -3,6 +3,7 @@
 import gzip
 import sqlite3
 from contextlib import closing
+from itertools import permutations
 
 import faiss
 import numpy as np
@@ -15,7 +16,7 @@ from test_portable_vectors import MODELS
 from conftest import FakeEmbedder, jats, pubmed_xml, write_tar
 from litkit.build.ingest_loop import iter_tar_articles
 from litkit.portable import articles
-from litkit.portable.release import export_vectors
+from litkit.portable.release import LegacyArchives, archive_candidates, export_vectors
 from litkit.portable.restore import rebuild_from_vectors
 from litkit.portable.search import search_vectors
 
@@ -49,6 +50,28 @@ def test_multi_record_tar_preserves_distinct_stable_pmid_keys(tmp_path, workers)
         ("batch.xml#pmid=711", "711"),
         ("jats.xml", "711"),
     ]
+
+
+@pytest.mark.parametrize(
+    "filename,count", [("records.xml.gz", 2), ("records.tar", 2), ("records.tar", 1)]
+)
+def test_relocated_archive_can_resolve_a_logical_pubmed_member(tmp_path, filename, count):
+    nested = tmp_path / "outer.tar!" / filename
+    nested.parent.mkdir()
+    data = bulk(*(A, B)[:count])
+    if filename.endswith(".gz"):
+        nested.write_bytes(gzip.compress(data))
+    else:
+        write_tar(nested, {"records.xml": data.decode()})
+    # A receiver may have both a similarly named tar and the moved distribution.
+    write_tar(tmp_path / "outer.tar", {"other.xml": FULL})
+    uri = f"tar:///published/outer.tar!/{filename}!/records.xml#pmid={A[0]}"
+    with closing(sqlite3.connect(":memory:")) as db:
+        archives = LegacyArchives(tmp_path, {}, db)
+        assert archives.member(uri, archive_candidates(uri, {})) == (
+            f"/published/outer.tar!/{filename}",
+            f"records.xml#pmid={A[0]}",
+        )
 
 
 @pytest.mark.parametrize("pubmed_first", [True, False])
@@ -389,39 +412,53 @@ def test_restore_retains_pubmed_abstract_when_mapped_oa_file_is_withdrawn(tmp_pa
         ).fetchall()
 
 
-@pytest.mark.parametrize("pubmed_first", [False, True])
-def test_changed_oa_license_preserves_permitted_pubmed_abstract(
-    tmp_path, monkeypatch, pubmed_first
-):
+@pytest.mark.parametrize("order", list(permutations(("pubmed", "historical", "current"))))
+def test_changed_oa_license_preserves_permitted_pubmed_abstract(tmp_path, monkeypatch, order):
     sources = tmp_path / "sources"
     sources.mkdir()
-    baseline = sources / ("a.xml.gz" if pubmed_first else "z.xml.gz")
+    paths = {
+        kind: sources / (str(i) + (".xml.gz" if kind == "pubmed" else ".tar"))
+        for i, kind in enumerate(order)
+    }
+    baseline = paths["pubmed"]
     baseline.write_bytes(gzip.compress(bulk(A, B)))
-    archive = sources / ("z.tar" if pubmed_first else "a.tar")
+    archive = paths["current"]
 
     def licensed(code):
         license_xml = f'<permissions><license xlink:href="https://creativecommons.org/licenses/{code}/4.0/"/></permissions>'
         return FULL.replace("</article-meta>", license_xml + "</article-meta>")
 
-    write_tar(archive, {"oa.xml": licensed("by")})
+    for kind in ("historical", "current"):
+        write_tar(paths[kind], {"oa.xml": licensed("by")})
+    inputs = tmp_path / "files.txt"
+    inputs.write_text("".join(f"{paths[k]}\n" for k in ("pubmed", "historical", "current")))
     ws, release, remote = (tmp_path / name for name in ("ws", "release", "remote"))
     _ok(
         litkit(
             ws,
             "--build-only",
             "--faiss-writer",
-            "--tar-dir",
-            str(sources),
+            "--tar-manifest",
+            str(inputs),
             "--chunks-index",
             "flat",
             "--papers-index",
             "flat",
         )
     )
-    export_vectors(ws, release, settings=MODELS, licenses=["CC-BY-4.0", "unknown"])
+    manifest = export_vectors(ws, release, settings=MODELS, licenses=["CC-BY-4.0", "unknown"])
     write_tar(archive, {"oa.xml": licensed("by-nc")})
     monkeypatch.setattr(articles, "load_model", lambda *_: FakeEmbedder())
-    report = rebuild_from_vectors(release, sources, remote)
+    with closing(sqlite3.connect(release / "mapping.sqlite3")) as mapping:
+        pid = mapping.execute(
+            "SELECT id FROM articles WHERE json_extract(metadata,'$.pmid')=?", (B[0],)
+        ).fetchone()[0]
+    cache = tmp_path / "cache"
+    cached = articles.cache_path(cache, manifest, pid)
+    cached.parent.mkdir(parents=True)
+    articles.write_cached_article(cached, licensed("by").encode())
+    report = rebuild_from_vectors(release, sources, remote, cache=cache)
+    assert not report["cached_papers"]
     assert report["missing_papers"] == []
     with closing(sqlite3.connect(remote / "sqlite/litkit.sqlite3")) as db:
         assert db.execute(
