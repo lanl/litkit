@@ -1643,6 +1643,37 @@ def test_queued_manifest_refresh_cannot_replace_a_newer_archive_revision(tmp_pat
         assert (paper["types"], paper["retracted"]) == (["research"], False)
 
 
+@pytest.mark.parametrize("bridge_shard", [0, 1], ids=["bridge-first", "refresh-first"])
+def test_legacy_bridge_does_not_inherit_older_members_queued_retraction(tmp_path, bridge_shard):
+    from litkit.retrieval import get_paper
+
+    member = "article.xml"
+    old = Build(tmp_path, tmp_path / "original.tar", shard_id=1 - bridge_shard)
+    bridge = Build(tmp_path, tmp_path / "revision.tar", shard_id=bridge_shard)
+    write_tar(old.tar, {member: jats(pmid="123", title="Original report")})
+    write_tar(bridge.tar, {member: jats(pmid="123", pmcid="PMC42", title="Revised report")})
+    with closing(init_db(tmp_path / "litkit.sqlite3")) as main:
+        old.run()
+        merge_shard_databases(main, delete_after_merge=True, segment_dir=old.segments)
+        old.ingest_merged(main)
+        sidecar = tmp_path / "workspace.json"
+        sidecar.write_text('{"articles":{"article.xml":{"retracted":true}}}')
+        assert old.run(publication_manifest=sidecar)[2:] == (0, 0)
+        bridge.run()
+        # A queued producer shard from before article-status provenance was recorded.
+        with closing(sqlite3.connect(bridge.db)) as shard:
+            for field in ("publication_source", "article_type", "publication_types", "retracted"):
+                shard.execute(f"ALTER TABLE papers DROP COLUMN {field}")
+            shard.commit()
+        for _ in range(2):
+            merge_shard_databases(main, delete_after_merge=False, segment_dir=bridge.segments)
+            paper = get_paper("PMC42", conn=main)
+            assert (paper["title"], paper["article_type"], paper["types"], paper["retracted"]) == (
+                "Revised report", None, [], None
+            )
+            assert main.execute("SELECT publication_source FROM papers").fetchall() == [(None,)]
+
+
 def test_failed_manifest_publication_rolls_back_an_autocommit_connection(tmp_path, monkeypatch):
     from litkit.build.publication import BatchPublication
     from litkit.retrieval import get_paper

@@ -279,15 +279,16 @@ def _merge_revised_papers(conn, shard, mapping, since):
                 (doi, year, authors, journal, main_id))
             continue
         pmid, pmcid = available_citation_ids(doc_id, pmid, pmcid, conn)
+        # Status belongs to the revision supplying the text. A legacy
+        # revision has unknown status and cannot authorize an earlier sidecar.
         conn.execute("""
             UPDATE papers SET in_index=CASE WHEN COALESCE(embedding_text,
                 (SELECT text FROM chunks WHERE paper_id=:id AND ord=-1 ORDER BY id DESC LIMIT 1)
             ) IS :input THEN in_index ELSE 0 END,
                 title=:title, abstract=:abstract, source_path=:source, embedding_text=:input, references_json=:refs,
                 license=:license, license_url=:url, build_member=:member,
-                publication_source=COALESCE(:publication_source, publication_source),
-                article_type=CASE WHEN :types IS NULL THEN article_type ELSE :article_type END,
-                publication_types=COALESCE(:types, publication_types), retracted=COALESCE(:retracted, retracted),
+                publication_source=:publication_source, article_type=:article_type,
+                publication_types=:types, retracted=:retracted,
                 doi=COALESCE(NULLIF(:doi,''), doi),
                 year=COALESCE(:year, year),
                 authors=COALESCE(NULLIF(:authors,''), authors),
