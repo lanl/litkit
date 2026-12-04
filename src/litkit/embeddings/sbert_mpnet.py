@@ -16,7 +16,7 @@ import numpy as np
 
 from .base import inline_progress_renderer as _inline_progress_renderer
 from .devices import detect_device
-from .hf_local import local_snapshot_dir
+from .hf_local import local_snapshot_dir, safe_weight_options
 from .pool import EmbeddingPool
 
 # Model id used by SentenceTransformers
@@ -54,13 +54,19 @@ class ChunkEmbedderSBERT:
 
         # Multi-GPU only when >1 CUDA device
         multi_gpu = len(self.devices) > 1 and self.devices[0].startswith("cuda")
+        options = safe_weight_options(model_path)
         if multi_gpu:
             self.pool = EmbeddingPool(model_path, self.devices)
             self.model = None
         else:
             self.pool = None
             try:
-                self.model = SentenceTransformer(str(model_path), device=self.devices[0])
+                self.model = SentenceTransformer(
+                    str(model_path),
+                    device=self.devices[0],
+                    local_files_only=True,
+                    model_kwargs=options,
+                )
             except Exception as e:
                 raise FileNotFoundError(
                     f"[offline] SBERT snapshot missing at {model_path}. "
