@@ -52,6 +52,32 @@ def test_init_db_is_idempotent(tmp_path):
     c.close()
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_concurrent_wal_initializers(tmp_path, existing):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = tmp_path / "shared.sqlite3"
+    if existing:
+        init_db(path).close()
+    gate = Barrier(16)
+
+    def initialize():
+        gate.wait(timeout=15)
+        conn = init_db(path, "WAL", busy_timeout_ms=5000)
+        try:
+            return conn.execute("PRAGMA journal_mode").fetchone(), _names(conn, "table")
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=gate.parties) as executor:
+        futures = [executor.submit(initialize) for _ in range(gate.parties)]
+        for future in futures:
+            mode, tables = future.result(timeout=20)
+            assert mode == ("wal",)
+            assert {"papers", "chunks", "files"} <= tables
+
+
 def test_unsupported_journal_mode_falls_back_to_truncate(tmp_path):
     c = init_db(tmp_path / "db.sqlite3", journal_mode="DELETE")
     assert c.execute("PRAGMA journal_mode").fetchone()[0] == "truncate"

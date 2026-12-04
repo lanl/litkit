@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 from litkit.db.connection import commit_transaction, rollback_transaction
@@ -345,6 +346,20 @@ def _eprint(msg: str = "", *, end: str = "\n") -> None:
 # Database Initialization
 # ---------------------------------------------------------------------------
 
+def _set_journal_mode(conn: sqlite3.Connection, mode: str, busy_timeout_ms: int) -> None:
+    """SQLite can decline to invoke its busy handler when upgrading a read lock."""
+    deadline = time.monotonic() + busy_timeout_ms / 1000
+    while True:
+        try:
+            conn.execute(f"PRAGMA journal_mode={mode}").fetchone()
+            return
+        except sqlite3.OperationalError as error:
+            remaining = deadline - time.monotonic()
+            if getattr(error, "sqlite_errorcode", 0) & 0xff != sqlite3.SQLITE_BUSY or remaining <= 0:
+                raise
+            time.sleep(min(0.025, remaining))
+
+
 def init_db(
     db_path: Path,
     journal_mode: str = "TRUNCATE",
@@ -372,7 +387,7 @@ def init_db(
         _eprint(f"[db] WARNING: unsupported journal_mode={mode!r} -> forcing TRUNCATE")
         mode = "TRUNCATE"
     
-    conn.execute(f"PRAGMA journal_mode={mode};")
+    _set_journal_mode(conn, mode, busy_timeout_ms)
     
     if mode == "WAL":
         _eprint(
@@ -424,7 +439,7 @@ def init_shard_db(
     register_search_normalizer(conn)
     
     mode = (journal_mode or "TRUNCATE").upper()
-    conn.execute(f"PRAGMA journal_mode={mode};")
+    _set_journal_mode(conn, mode, busy_timeout_ms)
     conn.execute("PRAGMA synchronous=FULL;")
     conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)};")
     conn.execute("PRAGMA temp_store=MEMORY;")

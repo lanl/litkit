@@ -460,7 +460,7 @@ REFERENCES
 | `LITKIT_WORKSPACE` | Override workspace directory |
 | `HF_HOME` | HuggingFace cache location |
 | `HF_HUB_OFFLINE=1` | Force offline mode (no model downloads) |
-| `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1` | One thread, which torch and FAISS need to share a process on macOS (torch uses `MKL_NUM_THREADS` when it's a positive number, else `OMP_NUM_THREADS`; FAISS uses `OMP_NUM_THREADS`); litkit sets them unless they're already set |
+| `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1` | One thread, which torch and FAISS need to share a process on macOS (torch uses `MKL_NUM_THREADS` when it's a positive number, else `OMP_NUM_THREADS`; FAISS uses `OMP_NUM_THREADS`); litkit sets both to one at import, including when inherited from the shell |
 | `LITKIT_DEBUG=1` | Enable verbose debug output |
 
 ---
@@ -546,16 +546,9 @@ torch and FAISS each load their own OpenMP runtime on macOS, and when either run
 more than one thread a build can hang or crash with no message. litkit sets
 `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1` when it's imported. torch uses
 `MKL_NUM_THREADS` when it's a positive number and `OMP_NUM_THREADS` otherwise;
-FAISS uses `OMP_NUM_THREADS`. A value already in your environment wins, and litkit
-warns when it gives torch or FAISS more than one thread. Unset them or set them to 1:
-
-```bash
-export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-litkit --build-only --faiss-writer ...
-```
-
-The `test_build.sh` script sets `OMP_NUM_THREADS=1` unless you set it.
-`FAISS_NUM_THREADS` has no effect: FAISS reads `OMP_NUM_THREADS`.
+FAISS uses `OMP_NUM_THREADS`. LitKit overrides inherited thread counts on macOS
+before it loads either library. For a Python application that imports torch or
+FAISS first, set both variables to 1 before starting Python.
 
 ### Verifying MPS Setup
 
