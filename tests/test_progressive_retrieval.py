@@ -820,3 +820,84 @@ def test_ambiguous_lookup_and_literal_hash_in_source(tmp_path, capsys):
         db.execute("UPDATE papers SET doc_id='replacement' WHERE id=?", (pid,))
         with pytest.raises(StaleHandleError):
             get_paper(saved, conn=db)
+
+
+def test_build_fts_command_tracks_replacements_and_rollback(tmp_path, monkeypatch, capsys):
+    import sys
+    from contextlib import closing
+    from litkit.cli import main
+    from litkit.db.connection import connect_db
+
+    db_path = _populate_rich_corpus(tmp_path)["db_path"]
+    monkeypatch.setattr(sys, "argv", ["litkit", "build-fts", "--workspace", str(tmp_path)])
+    main()
+    assert "Indexed 12 passages" in capsys.readouterr().out
+    with closing(connect_db(db_path)) as conn:
+        row_id, paper_id = conn.execute("SELECT id,paper_id FROM chunks LIMIT 1").fetchone()
+        conn.execute("UPDATE chunks SET text='βＧ１２Ｃγ test-one rate\u2028constant' WHERE id=?", (row_id,))
+        conn.commit()
+        def hits(query):
+            return {row["chunk_id"] for row in search_passages(query, mode="exact", conn=conn)}
+        assert row_id in hits("G12C")
+        assert row_id in hits("one")
+        assert row_id in hits('"rate constant"')
+        conn.execute("DELETE FROM chunks WHERE id=?", (row_id,))
+        new_id = conn.execute(
+            "INSERT INTO chunks(paper_id,ord,text) VALUES (?,150,'othermarker')", (paper_id,)
+        ).lastrowid
+        assert row_id not in hits("G12C")
+        assert hits("othermarker") == {new_id}
+        conn.rollback()
+        assert row_id in hits("G12C")
+        assert hits("othermarker") == set()
+        from litkit.retrieval.progressive import _exact_passage_search
+        sql = []
+        conn.set_trace_callback(sql.append)
+        scoped = _exact_passage_search(
+            conn, "G12C", requested_sections=[], filter_clauses=[], filter_params={},
+            limit=3, paper_ids={paper_id},
+        )
+        conn.set_trace_callback(None)
+        assert row_id in [hit[0] for hit in scoped]
+        assert all("chunks_fts MATCH" not in statement for statement in sql)
+        # Simulate a reader whose SQLite build lacks the optional module.
+        conn.execute("CREATE TEMP TABLE pragma_module_list(name TEXT)")
+        assert row_id in hits("G12C")
+        from litkit.retrieval.progressive import _has_synced_chunks_fts
+        assert not _has_synced_chunks_fts(conn)
+        conn.execute("DROP TABLE temp.pragma_module_list")
+        # A stale same-count index from the earlier implementation must fall back.
+        conn.execute("DROP TRIGGER litkit_fts_update")
+        conn.execute("UPDATE chunks SET text='replacementmarker' WHERE id=?", (row_id,))
+        assert hits("replacementmarker") == {row_id}
+
+
+def test_fts_build_allows_an_active_writer_to_publish(tmp_path, monkeypatch):
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from threading import Event
+    from litkit.cli import main
+    from litkit.concurrent.locking import FileLock
+
+    path = _populate_rich_corpus(tmp_path)["db_path"]
+    waiting = Event()
+    connect = sqlite3.connect
+
+    def connecting(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(lambda statement: waiting.set())
+        return conn
+
+    monkeypatch.setattr(sys, "argv", ["litkit", "build-fts", "--workspace", str(tmp_path)])
+    with ThreadPoolExecutor(max_workers=1) as executor, closing(connect(path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(sqlite3, "connect", connecting)
+        job = executor.submit(main)
+        try:
+            assert waiting.wait(10)
+            with FileLock(path.parent / "db.writer.lock", blocking=False):
+                writer.commit()
+        finally:
+            writer.rollback()
+        job.result(timeout=10)
