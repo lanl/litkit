@@ -28,10 +28,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sqlite3
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
@@ -44,11 +48,62 @@ def log(message: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {message}", file=sys.stderr, flush=True)
 
 
-def open_db(path: Path, immutable: bool) -> sqlite3.Connection:
-    uri = f"file:{path}?mode=ro" + ("&immutable=1" if immutable else "")
-    conn = sqlite3.connect(uri, uri=True)
-    conn.execute("PRAGMA query_only = ON")
-    return conn
+def file_revision(path: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def open_db(path: Path, immutable: bool) -> Iterator[sqlite3.Connection]:
+    path = path.resolve()
+    wal = path.with_name(path.name + "-wal")
+    journal = path.with_name(path.name + "-journal")
+    inputs = (path, wal, journal)
+    before = tuple(file_revision(p) for p in inputs)
+    with path.open("rb") as stream:
+        wal_mode = stream.read(20)[18:20] == b"\x02\x02"
+    has_wal = wal.is_file() and wal.stat().st_size > 0
+    try:
+        with journal.open("rb") as stream:
+            has_journal = any(stream.read(8))  # A completed PERSIST journal has a zeroed header.
+    except FileNotFoundError:
+        has_journal = False
+    if immutable:
+        # Immutable SQLite readers skip both WAL replay and rollback recovery.
+        if has_wal:
+            raise ValueError(f"Nonempty {wal.name}; rerun without --immutable")
+        if has_journal:
+            raise ValueError(
+                f"Rollback journal {journal.name} may need recovery; rerun without --immutable"
+            )
+
+    with ExitStack() as stack:
+        if not immutable and (wal_mode or has_wal):
+            # Even mode=ro can create or update WAL/SHM files. Let SQLite build
+            # its own SHM beside a private copy and see the committed WAL frames.
+            if has_journal:
+                raise ValueError("Found both WAL mode and a rollback journal; retry after recovery")
+            staged = (
+                Path(stack.enter_context(TemporaryDirectory(prefix="litkit-verify-"))) / "index.db"
+            )
+            shutil.copyfile(path, staged)
+            if has_wal:
+                shutil.copyfile(wal, staged.with_name(staged.name + "-wal"))
+            if before != tuple(file_revision(p) for p in inputs):
+                raise ValueError("SQLite files changed while copying; retry when the index is idle")
+            path = staged
+        uri = path.as_uri()
+        if not uri.startswith("file:///"):
+            # SQLite expects an empty URI authority for Windows UNC paths.
+            uri = "file:////" + uri.removeprefix("file://")
+        uri += "?mode=ro" + ("&immutable=1" if immutable else "")
+        conn = stack.enter_context(closing(sqlite3.connect(uri, uri=True)))
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN")
+        yield conn
 
 
 def columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -188,10 +243,10 @@ def database_checks(conn: sqlite3.Connection, skip_chunks: bool) -> dict[str, An
         result["orphan_chunks"] = conn.execute(
             "SELECT COUNT(*) FROM chunks c WHERE NOT EXISTS (SELECT 1 FROM papers p WHERE p.id=c.paper_id)"
         ).fetchone()[0]
-    if has_table(conn, "obsolete_chunk_vectors"):
-        result["obsolete_chunk_vectors_pending"] = conn.execute(
-            "SELECT COUNT(*) FROM obsolete_chunk_vectors"
-        ).fetchone()[0]
+        if has_table(conn, "obsolete_chunk_vectors"):
+            result["obsolete_chunk_vectors_pending"] = conn.execute(
+                "SELECT COUNT(*) FROM obsolete_chunk_vectors"
+            ).fetchone()[0]
     return result
 
 
@@ -235,7 +290,7 @@ def main() -> int:
     parser.add_argument(
         "--immutable",
         action="store_true",
-        help="open SQLite as immutable (no locking; only when nothing is writing to the workspace)",
+        help="read a checkpointed, inactive database directly without locking or copying",
     )
     parser.add_argument(
         "--json", action="store_true", help="print the full report as JSON on stdout"
@@ -253,31 +308,34 @@ def main() -> int:
 
     started = time.time()
     try:
-        conn = open_db(db_path, args.immutable)
-        report: dict[str, Any] = {"workspace": str(args.workspace), "database_file": str(db_path)}
+        with open_db(db_path, args.immutable) as conn:
+            report: dict[str, Any] = {
+                "workspace": str(args.workspace),
+                "database_file": str(db_path),
+            }
 
-        log("reading paper IDs")
-        paper_ids, papers_indexed = read_ids(conn, "papers")
-        log(f"loading {papers_path}")
-        paper_vectors, report["papers_index"] = load_faiss_ids(papers_path, args.mmap)
-        report["papers"] = compare("papers", paper_vectors, paper_ids, papers_indexed)
-        report["papers"]["duplicate_examples"] = describe_papers(
-            conn, report["papers"]["duplicate_vector_id_sample"]
-        )
-        del paper_vectors, paper_ids, papers_indexed
-
-        if not args.skip_chunks:
-            log("reading chunk IDs")
-            chunk_ids, chunks_indexed = read_ids(conn, "chunks")
-            log(f"loading {chunks_path}")
-            chunk_vectors, report["chunks_index"] = load_faiss_ids(chunks_path, args.mmap)
-            report["chunks"] = compare("chunks", chunk_vectors, chunk_ids, chunks_indexed)
-            report["chunks"]["duplicate_examples"] = describe_chunks(
-                conn, report["chunks"]["duplicate_vector_id_sample"]
+            log("reading paper IDs")
+            paper_ids, papers_indexed = read_ids(conn, "papers")
+            log(f"loading {papers_path}")
+            paper_vectors, report["papers_index"] = load_faiss_ids(papers_path, args.mmap)
+            report["papers"] = compare("papers", paper_vectors, paper_ids, papers_indexed)
+            report["papers"]["duplicate_examples"] = describe_papers(
+                conn, report["papers"]["duplicate_vector_id_sample"]
             )
-            del chunk_vectors, chunk_ids, chunks_indexed
+            del paper_vectors, paper_ids, papers_indexed
 
-        report["database"] = database_checks(conn, args.skip_chunks)
+            if not args.skip_chunks:
+                log("reading chunk IDs")
+                chunk_ids, chunks_indexed = read_ids(conn, "chunks")
+                log(f"loading {chunks_path}")
+                chunk_vectors, report["chunks_index"] = load_faiss_ids(chunks_path, args.mmap)
+                report["chunks"] = compare("chunks", chunk_vectors, chunk_ids, chunks_indexed)
+                report["chunks"]["duplicate_examples"] = describe_chunks(
+                    conn, report["chunks"]["duplicate_vector_id_sample"]
+                )
+                del chunk_vectors, chunk_ids, chunks_indexed
+
+            report["database"] = database_checks(conn, args.skip_chunks)
     except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
         print(f"Could not check the workspace: {exc}", file=sys.stderr)
         return 2

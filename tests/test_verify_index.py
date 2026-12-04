@@ -1,9 +1,12 @@
 """Tests for scripts/verify_index.py, the read-only workspace integrity check."""
 
 import json
+import runpy
+import shutil
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import faiss
@@ -69,6 +72,10 @@ def run(*args: object) -> subprocess.CompletedProcess[str]:
     )
 
 
+def files(root: Path) -> dict[Path, bytes]:
+    return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
 def test_clean_workspace_passes(tmp_path):
     result = run(build_workspace(tmp_path / "ws", defects=False), "--json")
     report = json.loads(result.stdout)
@@ -103,14 +110,86 @@ def test_skip_chunks_checks_papers_only(tmp_path):
     report = json.loads(run(workspace, "--skip-chunks", "--json").stdout)
     assert "chunks" not in report
     assert "duplicate_chunk_positions" not in report["database"]
+    assert "obsolete_chunk_vectors_pending" not in report["database"]
     assert report["papers"]["duplicate_vector_ids"] == 1
 
 
 def test_check_leaves_the_workspace_unchanged(tmp_path):
     workspace = build_workspace(tmp_path / "ws", defects=True)
-    before = {p: p.read_bytes() for p in workspace.rglob("*") if p.is_file()}
+    before = files(workspace)
     run(workspace, "--json")
-    assert {p: p.read_bytes() for p in workspace.rglob("*") if p.is_file()} == before
+    assert files(workspace) == before
+
+
+def test_database_path_with_uri_characters(tmp_path):
+    workspace = build_workspace(tmp_path / "Study #1 %23", defects=False)
+    before = files(tmp_path)
+    for options in ([], ["--immutable"]):
+        result = run(workspace, "--json", *options)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["papers"]["database_rows"] == 6
+    assert files(tmp_path) == before
+
+
+def test_closed_wal_database_keeps_its_original_files(tmp_path):
+    workspace = build_workspace(tmp_path / "ws", defects=False)
+    db = workspace / "sqlite/litkit.sqlite3"
+    with closing(sqlite3.connect(db)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    assert not Path(f"{db}-wal").exists()
+    before = files(workspace)
+    for options in ([], ["--immutable"]):
+        result = run(workspace, "--json", *options)
+        assert result.returncode == 0, result.stderr
+        assert files(workspace) == before
+
+
+def test_immutable_refuses_pending_rollback_but_accepts_a_cleared_journal(tmp_path):
+    workspace = build_workspace(tmp_path / "ws", defects=False)
+    journal = workspace / "sqlite/litkit.sqlite3-journal"
+    journal.write_bytes(bytes.fromhex("d9d505f920a163d7") + bytes(512))
+    result = run(workspace, "--immutable", "--json")
+    assert result.returncode == 2 and not result.stdout
+    assert journal.name in result.stderr
+    journal.write_bytes(bytes(520))  # PERSIST mode leaves the cleared header in place.
+    assert run(workspace, "--immutable", "--json").returncode == 0
+
+
+def test_uncheckpointed_commit_is_checked_without_touching_wal_or_shm(tmp_path):
+    workspace = build_workspace(tmp_path / "ws", defects=False)
+    db = workspace / "sqlite/litkit.sqlite3"
+    with closing(sqlite3.connect(db)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("UPDATE papers SET doi='10.1/p2' WHERE id=1")
+        writer.commit()
+        before = files(workspace)
+        result = run(workspace, "--json")
+        assert result.returncode == 1, result.stderr
+        assert json.loads(result.stdout)["database"]["dois_shared_by_several_papers"] == 1
+        immutable = run(workspace, "--immutable", "--json")
+        assert immutable.returncode == 2 and not immutable.stdout
+        assert "-wal" in immutable.stderr and "without --immutable" in immutable.stderr
+        assert files(workspace) == before
+
+
+def test_wal_changes_while_staging_do_not_produce_a_report(tmp_path, monkeypatch):
+    workspace = build_workspace(tmp_path / "ws", defects=False)
+    db = workspace / "sqlite/litkit.sqlite3"
+    original_copy = shutil.copyfile
+    verify = runpy.run_path(str(SCRIPT))
+    with closing(sqlite3.connect(db)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+
+        def copy_and_commit(source, target):
+            original_copy(source, target)
+            if source == db:
+                writer.execute("UPDATE papers SET doi='10.1/p2' WHERE id=1")
+                writer.commit()
+
+        monkeypatch.setattr(shutil, "copyfile", copy_and_commit)
+        with pytest.raises(ValueError, match="changed while copying"), verify["open_db"](db, False):
+            pytest.fail("A changing database was accepted")
 
 
 @pytest.mark.parametrize("missing", ["sqlite/litkit.sqlite3", "indices/papers.faiss"])

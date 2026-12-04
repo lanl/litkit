@@ -162,7 +162,9 @@ python verify_index.py /path/to/workspace --json > report.json   # every count, 
 python verify_index.py /path/to/workspace --skip-chunks   # papers only: fast, little memory
 ```
 
-`--db`, `--papers-index` and `--chunks-index` give the files' paths when they are not in the usual layout. `--immutable` skips SQLite file locking, which helps on Lustre; use it only when nothing is writing to the workspace. The exit status is 0 when no problem is found, 1 when problems are found and 2 when the workspace cannot be checked.
+`--db`, `--papers-index` and `--chunks-index` give the files' paths when they are not in the usual layout. Pause index builders before comparing SQLite with the two FAISS files so all three describe the same build. The exit status is 0 when no problem is found, 1 when problems are found and 2 when the workspace cannot be checked.
+
+For a database using SQLite's write-ahead log (WAL), the checker copies the database and its WAL into the system temporary directory and reads committed changes there. Allow temporary disk space for those files. For an inactive, fully checkpointed database, `--immutable` reads it directly without locking or making a copy. If a nonempty WAL or a rollback journal with a live header remains, use the default check. If SQLite needs to recover an interrupted write, recover a separate writable copy and check that copy.
 
 For a large index, such as one built from all of PMC OA, run it on a compute or interactive node: it reads every chunk ID and loads the chunk index, which needs several gigabytes of memory and can take some minutes.
 
