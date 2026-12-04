@@ -8,8 +8,8 @@ import os
 import re
 import shutil
 import sqlite3
-import tempfile
 import tarfile
+import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -24,7 +24,7 @@ from litkit.db.schema import get_stage1_mode, table_columns
 from litkit.index.ids import copy_hnsw_without_ids, make_id_selector, safe_remove_ids
 from litkit.index.introspection import kind_and_core
 from litkit.index.io import faiss_load, write_index
-from litkit.portable.record import archive_checksum, file_hash
+from litkit.portable.record import archive_checksum, archive_identity, file_hash
 
 FORMAT_VERSION = 1
 PAPER_FIELDS = (
@@ -73,49 +73,105 @@ def new_directory(destination):
         stage.rename(destination)
 
 
-def archive_member(uri, recorded=(), source_root=None):
+def archive_candidates(uri, recorded):
     if not uri.startswith("tar://"):
-        raise ValueError(f"Cannot identify the source archive for {uri!r}")
+        return []
     path = uri.removeprefix("tar://")
     candidates = [
         (path[: m.start()], path[m.end() :]) for m in re.finditer("!/", path) if m.end() < len(path)
     ]
     # A directory or an XML member may itself contain the delimiter.
-    matches = [pair for pair in candidates if pair[0] in recorded]
-    if not matches:
-        matches = [
-            pair
-            for pair in candidates
-            if pair[0]
-            .lower()
-            .endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz"))
-        ]
-        if len(matches) > 1:
-            located = []
-            for archive, member in matches:
+    return [pair for pair in candidates if pair[0] in recorded] or [
+        pair
+        for pair in candidates
+        if pair[0]
+        .lower()
+        .endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz"))
+    ]
+
+
+def publisher_path(name):
+    return PureWindowsPath(name) if PureWindowsPath(name).drive else PurePosixPath(name)
+
+
+class LegacyArchives:
+    """Locate ambiguous legacy members once per archive and hash the same edition."""
+
+    def __init__(self, source_root):
+        self.root = Path(source_root).resolve() if source_root is not None else None
+        self.locations = {}
+        self.members = {}
+        self.resolved = {}
+
+    def locations_for(self, archive):
+        if archive not in self.locations:
+            if self.root is None:
                 local = Path(archive)
-                if not local.is_file() and source_root:
-                    name = archive_names([*recorded, archive])[archive]
-                    local = safe_path(source_root, name)
-                if local.is_file():
-                    with tarfile.open(local, "r:*") as handle:
-                        try:
-                            handle.getmember(member)
-                        except KeyError:
-                            continue
-                    located.append((archive, member))
-            matches = located
-    if len(matches) != 1:
-        raise ValueError(f"Cannot identify a unique source archive for {uri!r}")
-    return matches[0]
+                files = [local] if local.is_file() else []
+            else:
+                # The receiver may have copied any enclosing publisher directory.
+                # Try its suffixes without walking the receiver's directory tree.
+                path = publisher_path(archive)
+                parts = path.parts[1:] if path.anchor else path.parts
+                if path.drive:
+                    volume = path.drive.strip("\\/").replace(":", "").replace("\\", "/")
+                    parts = (*PurePosixPath(volume).parts, *parts)
+                files = []
+                for start in range(len(parts)):
+                    relative = PurePosixPath(*parts[start:]).as_posix()
+                    local = self.root / relative
+                    if local.is_file():
+                        safe_path(self.root, relative)
+                        files.append(local)
+            self.locations[archive] = files
+        return self.locations[archive]
+
+    def member(self, uri, candidates):
+        if len(candidates) == 1:
+            return candidates[0]
+        matches = []
+        for archive, member in candidates:
+            for local in self.locations_for(archive):
+                path = local.resolve()
+                if path not in self.members:
+                    identity = archive_identity(path)
+                    try:
+                        with tarfile.open(path, "r:*") as handle:
+                            names = {info.name for info in handle if info.isfile()}
+                    except tarfile.TarError as error:
+                        raise ValueError(
+                            f"Cannot inspect candidate source archive {local}: {error}"
+                        ) from error
+                    self.members[path] = identity, names
+                identity, names = self.members[path]
+                if member in names:
+                    matches.append((archive, member, local, identity))
+        if len(matches) != 1:
+            raise ValueError(f"Cannot identify a unique source archive for {uri!r}")
+        archive, member, local, identity = matches[0]
+        if self.resolved.setdefault(archive, (local, identity)) != (local, identity):
+            raise ValueError(f"Members of {archive!r} resolve to different source archives")
+        return archive, member
+
+    def relocated_name(self, archive, name):
+        if self.root is None:
+            return name
+        local = self.resolved[archive][0] if archive in self.resolved else None
+        if local is None and not (self.root / name).is_file():
+            files = self.locations_for(archive)
+            if len(files) > 1:
+                raise ValueError(f"Cannot identify a unique source archive for {archive!r}")
+            local = files[0] if files else None
+        return local.relative_to(self.root).as_posix() if local is not None else name
+
+    def checksum(self, archive, local):
+        expected = self.resolved[archive][1] if archive in self.resolved else None
+        return archive_checksum(local, expected=expected)
 
 
-def archive_names(originals):
+def archive_names(originals, *, check_collisions=True):
     """Relativize publisher paths using their original platform's path syntax."""
-    paths = {
-        name: PureWindowsPath(name) if PureWindowsPath(name).drive else PurePosixPath(name)
-        for name in originals
-    }
+    paths = {name: publisher_path(name) for name in originals}
     common = os.path.commonprefix([path.parent.parts for path in paths.values()]) if paths else ()
     result = {}
     for name, path in paths.items():
@@ -125,9 +181,15 @@ def archive_names(originals):
             volume = path.drive.strip("\\/").replace(":", "").replace("\\", "/")
             parts = (volume, *parts[1:])
         result[name] = PurePosixPath(*parts).as_posix()
-    if len({s.casefold() for s in result.values()}) != len(result):
-        raise ValueError("Source archive names collide after conversion to portable paths")
+    if check_collisions:
+        validate_archive_names(result.values())
     return result
+
+
+def validate_archive_names(names):
+    names = list(names)
+    if len({name.casefold() for name in names}) != len(names):
+        raise ValueError("Source archive names collide after conversion to portable paths")
 
 
 def safe_path(root, relative):
@@ -255,21 +317,32 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='build_sources'").fetchone():
                 for path, sha, size, options in db.execute("SELECT * FROM build_sources"):
                     records.setdefault(path, []).append((sha, size, json.loads(options)))
-            db.create_function("source_archive", 1, lambda uri: archive_member(uri, records, source_root)[0])
-            source_paths = archive_names(
-                r[0]
-                for r in db.execute(
-                    "SELECT DISTINCT source_archive(path) FROM files WHERE path LIKE 'tar://%!/_%'"
-                )
-            )
-            defaults, by_source = supplied_settings(settings, source_paths.values())
             allowed = tuple(licenses)
-            where = ""
+            predicate = "1"
             if allowed:
                 placeholders = ",".join("?" for _ in allowed)
-                where = (
-                    f" WHERE coalesce(nullif({fields['license']},''),'unknown') IN ({placeholders})"
+                predicate = (
+                    f"coalesce(nullif({fields['license']},''),'unknown') IN ({placeholders})"
                 )
+            where = " WHERE " + predicate if allowed else ""
+            legacy = LegacyArchives(source_root)
+            originals, selected_sources = set(), set()
+            for uri, selected in db.execute(
+                f"SELECT f.path,{predicate} FROM files f JOIN papers p ON p.id=f.paper_id", allowed
+            ):
+                candidates = archive_candidates(uri, records)
+                if selected:
+                    archive, _ = legacy.member(uri, candidates)
+                    selected_sources.add(archive)
+                else:
+                    # Preserve the publisher's directory layout without requiring
+                    # access to archives excluded by the license filter.
+                    originals.update(archive for archive, _ in candidates)
+            source_paths = archive_names(originals | selected_sources, check_collisions=False)
+            for archive in selected_sources - records.keys():
+                source_paths[archive] = legacy.relocated_name(archive, source_paths[archive])
+            validate_archive_names(source_paths[archive] for archive in selected_sources)
+            defaults, by_source = supplied_settings(settings, source_paths.values())
             for row in db.execute(
                 f"""SELECT p.id,{','.join(fields.values())}, {member},
                 COALESCE({embedding}, (SELECT text FROM chunks WHERE paper_id=p.id AND ord=-1 ORDER BY id DESC LIMIT 1),
@@ -322,13 +395,11 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                     )
                 ),
             )
-            selected_sources = set()
             for path, pid in db.execute(
                 "SELECT f.path,f.paper_id FROM files f JOIN papers p ON p.id=f.paper_id" + where,
                 allowed,
             ):
-                original, member_name = archive_member(path, records, source_root)
-                selected_sources.add(original)
+                original, member_name = legacy.member(path, archive_candidates(path, records))
                 catalog.execute(
                     "INSERT INTO files VALUES (?,?,?,?)",
                     (source_paths[original], member_name, pid, path),
@@ -362,7 +433,7 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                         raise ValueError(
                             f"Legacy source {name} needs its archive and explicit build settings"
                         )
-                    sha, size = archive_checksum(path)
+                    sha, size = legacy.checksum(original, path)
                     config = supplied
                 validate_settings(config, manifest["stage1_mode"])
                 manifest["sources"].append(dict(name=name, sha256=sha, size=size, settings=config))
