@@ -860,6 +860,12 @@ def test_build_fts_command_tracks_replacements_and_rollback(tmp_path, monkeypatc
         conn.set_trace_callback(None)
         assert row_id in [hit[0] for hit in scoped]
         assert all("chunks_fts MATCH" not in statement for statement in sql)
+        # Simulate a reader whose SQLite build lacks the optional module.
+        conn.execute("CREATE TEMP TABLE pragma_module_list(name TEXT)")
+        assert row_id in hits("G12C")
+        from litkit.retrieval.progressive import _has_synced_chunks_fts
+        assert not _has_synced_chunks_fts(conn)
+        conn.execute("DROP TABLE temp.pragma_module_list")
         # A stale same-count index from the earlier implementation must fall back.
         conn.execute("DROP TRIGGER litkit_fts_update")
         conn.execute("UPDATE chunks SET text='replacementmarker' WHERE id=?", (row_id,))

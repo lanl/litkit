@@ -330,6 +330,8 @@ def _has_synced_chunks_fts(conn: sqlite3.Connection) -> bool:
 
     if get_workspace_meta(conn, "chunks_fts_version") != "1":
         return False
+    if not conn.execute("SELECT 1 FROM pragma_module_list WHERE name='fts5'").fetchone():
+        return False
     return conn.execute("""SELECT count(*) FROM sqlite_master WHERE
         (type='table' AND name='chunks_fts') OR (type='trigger' AND tbl_name='chunks'
         AND name IN ('litkit_fts_insert','litkit_fts_update','litkit_fts_delete'))""").fetchone()[0] == 4
