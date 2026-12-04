@@ -11,9 +11,10 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from litkit.db.handoff import readable_database
+from litkit.index.io import faiss_load_cached
 from litkit.portable import articles
 from litkit.portable.record import file_hash
-from litkit.portable.release import digest, read_manifest
+from litkit.portable.release import check_index_metadata, digest, read_manifest
 from litkit.retrieval.progressive import _score_exact_text, extract_exact_terms
 from litkit.retrieval.search import faiss_search
 
@@ -41,7 +42,9 @@ def verified_manifest(release, cache):
     if not isinstance(prior, dict):
         prior = {}
     checked = {}
-    for name, expected in manifest["checksums"].items():
+    # Keep the searched chunks index last so the first query reuses its loaded handle.
+    for name in sorted(manifest["checksums"], key=lambda name: name == "chunks.faiss"):
+        expected = manifest["checksums"][name]
         path = release / name
         stat = path.stat()
         identity = [
@@ -52,12 +55,47 @@ def verified_manifest(release, cache):
             stat.st_mtime_ns,
             stat.st_ctime_ns,
         ]
-        if prior.get(name) != identity and file_hash(path) != expected:
-            raise ValueError(f"Release checksum mismatch for {name}")
+        descriptor = manifest["indices"].get(name.removesuffix(".faiss"))
+        if descriptor is not None:
+            identity.append(descriptor)
+        if prior.get(name) != identity:
+            if file_hash(path) != expected:
+                raise ValueError(f"Release checksum mismatch for {name}")
+            if descriptor is not None:
+                check_index_metadata(faiss_load_cached(path), descriptor, name)
         checked[name] = identity
     if checked != prior:
         articles.write_cache(record, json.dumps(checked).encode())
     return manifest
+
+
+def fetch_for_article(fetch, mapping, pid, metadata, settings, manifest):
+    identifiers = [metadata.get(k) for k in ("pmcid", "pmid")]
+    if metadata.get("text_source")=="pubmed" or (metadata.get("article_type") is None and metadata.get("publication_types")):
+        identifiers.reverse()
+    identifiers = [i for i in identifiers if re.fullmatch(r"(?:PMC)?[0-9]+", i or "")]
+    best = None
+    best_matches = -1
+    error = ValueError("No fetchable PMCID or PMID")
+    for identifier in identifiers:
+        try:
+            raw = fetch(identifier)
+            meta = articles.parse_cached(raw, metadata, settings)
+            if not articles.license_allowed(meta, manifest):
+                raise ValueError("Article license differs from the selected release licenses")
+        except (OSError, ValueError) as exc:
+            error = exc
+            continue
+        if len(identifiers) == 1:
+            return raw, meta
+        complete, matches = articles.article_match(mapping, pid, meta, settings)
+        if complete:
+            return raw, meta
+        if matches > best_matches:
+            best, best_matches = (raw, meta), matches
+    if best is not None:
+        return best
+    raise error
 
 
 def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=None):
@@ -79,6 +117,16 @@ def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=No
     )
     configs = {s["name"]: s["settings"] for s in manifest["sources"]}
     by_paper = {}
+    retry_after = 0.0
+
+    def download(identifier):
+        nonlocal retry_after
+        if fetch:
+            return fetch(identifier)
+        time.sleep(max(0, retry_after - time.monotonic()))
+        retry_after = time.monotonic() + 0.35
+        return fetch_article(identifier)
+
     with readable_database(release / "mapping.sqlite3") as mapping:
         for rank, (cid, score) in enumerate(zip(ids, scores, strict=True)):
             row = mapping.execute(
@@ -92,39 +140,18 @@ def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=No
             hits = by_paper.setdefault(pid, [])
             hits.append((rank, cid, ordinal, checksum, score, member, metadata))
         available = []
-        retry_after = 0.0
         for pid, hits in by_paper.items():
             metadata = json.loads(hits[0][-1])
             settings = articles.settings_for_article(mapping, pid, configs)
             path = articles.cache_path(cache, manifest, pid)
             try:
                 try:
-                    raw = path.read_bytes()
-                    meta = articles.parse_cached(raw, metadata, settings)
+                    raw, meta = articles.read_cached_article(path, mapping, pid, metadata, settings)
                 except (FileNotFoundError, ValueError):
-                    identifiers = [metadata.get(k) for k in ("pmcid", "pmid")]
-                    # For a release built from a PubMed record, fetch the matching abstract first.
-                    if metadata.get("text_source") == "pubmed" or (metadata.get("article_type") is None and metadata.get("publication_types")):
-                        identifiers.reverse()
-                    ids_to_fetch = [
-                        i for i in identifiers if re.fullmatch(r"(?:PMC)?[0-9]+", i or "")
-                    ]
-                    if not ids_to_fetch:
-                        raise ValueError("No fetchable PMCID or PMID") from None
-                    for index, identifier in enumerate(ids_to_fetch):
-                        if fetch is None:
-                            time.sleep(max(0, retry_after - time.monotonic()))
-                            retry_after = time.monotonic() + 0.35
-                        try:
-                            raw = (fetch or fetch_article)(identifier)
-                            meta = articles.parse_cached(raw, metadata, settings)
-                        except (OSError, ValueError):
-                            if index == len(ids_to_fetch) - 1:
-                                raise
-                            continue
-                        break
-                    if articles.license_allowed(meta, manifest):
-                        articles.write_cache(path, raw)
+                    raw, meta = fetch_for_article(
+                        download, mapping, pid, metadata, settings, manifest
+                    )
+                    articles.write_cached_article(path, raw)
                 if not articles.license_allowed(meta, manifest):
                     raise ValueError("Article license differs from the selected release licenses")
                 metadata.update(

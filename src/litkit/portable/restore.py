@@ -16,13 +16,19 @@ from litkit.build.ingest_loop import iter_tar_articles
 from litkit.config.paths import WorkspacePaths
 from litkit.db.handoff import readable_database
 from litkit.db.schema import init_db, set_stage1_mode, set_workspace_meta
-from litkit.index.introspection import kind_and_core
 from litkit.index.io import faiss_load, write_index
 from litkit.ingest.ingest import _is_tar_path
 from litkit.ingest.publication_types import publication_source
 from litkit.portable import articles
 from litkit.portable.record import SOURCE_SCHEMA, archive_checksum, archive_identity, file_hash
-from litkit.portable.release import digest, new_directory, read_manifest, remove_labels, safe_path
+from litkit.portable.release import (
+    check_index_metadata,
+    digest,
+    new_directory,
+    read_manifest,
+    remove_labels,
+    safe_path,
+)
 
 
 class Rebuild:
@@ -32,6 +38,7 @@ class Rebuild:
         self.db = db
         self.mapping = mapping
         self.manifest = manifest
+        self.sources = {s["name"]: s for s in manifest["sources"]}
         self.settings = {s["name"]: s["settings"] for s in manifest["sources"]}
         self.next_paper = mapping.execute("SELECT COALESCE(MAX(id),0)+1 FROM articles").fetchone()[
             0
@@ -61,7 +68,8 @@ class Rebuild:
             CREATE TEMP TABLE owners(pmid TEXT, pmcid TEXT, pid INTEGER PRIMARY KEY);
             CREATE UNIQUE INDEX temp.owner_pmid ON owners(pmid) WHERE pmid IS NOT NULL;
             CREATE UNIQUE INDEX temp.owner_pmcid ON owners(pmcid) WHERE pmcid IS NOT NULL;
-            CREATE TEMP TABLE picked(pid INTEGER PRIMARY KEY, priority INTEGER, name TEXT);
+            CREATE TEMP TABLE picked(pid INTEGER PRIMARY KEY, priority INTEGER, verified INTEGER,
+                                     uri TEXT, content_sha BLOB);
         """
         )
         db.executemany(
@@ -122,33 +130,60 @@ class Rebuild:
         else:
             pid, priority = cached_pid, 4
         self.db.execute("INSERT OR REPLACE INTO files(path,size,mtime,paper_id) VALUES(?,?,?,?)", (uri, size, mtime, pid))
-        previous = self.db.execute("SELECT priority FROM picked WHERE pid=?", (pid,)).fetchone()
+        previous = self.db.execute(
+            "SELECT priority,verified,uri,content_sha FROM picked WHERE pid=?", (pid,)
+        ).fetchone()
         old = self.mapping.execute(
             "SELECT doc_id,metadata,digest,current_file FROM articles WHERE id=?", (pid,)
         ).fetchone()
-        # Legacy archives can have aliases and no current-member marker. Prefer a digest-verified edition.
-        if priority in (0, 2) and old:
-            if articles.verified_article(self.mapping, pid, meta, settings):
-                priority = 3
-            elif priority == 0:
-                return
-        if previous and previous[0] > priority:
+        prior = json.loads(old[1]) if old else {}
+        exact = (
+            old
+            and old[3]
+            and prior.get("publication_source") == publication_source(old[3], content_sha).hex()
+        )
+        if exact and priority == 4:
+            verified = 2
+        elif old and articles.verified_article(self.mapping, pid, meta, settings):
+            # A historical alias can have the same XML with different chunk settings.
+            verified = 2 if exact else 1
+        else:
+            verified = 0
+        if priority in (0, 2) and verified:
+            priority = 3
+        if not priority:
             return
-        if previous and previous[0] == priority:
-            if old and articles.verified_article(self.mapping, pid, meta, settings):
-                return
-            raise ValueError(f"Ambiguous source editions for paper {pid}: {uri}")
-        self.db.execute("INSERT OR REPLACE INTO picked VALUES(?,?,?)", (pid, priority, name))
+        rank = (priority, verified)
         if previous:
+            if rank < previous[:2] or (rank == previous[:2] and previous[3] == content_sha):
+                return
+            if rank == previous[:2] and previous[2] != uri and old:
+                if verified:
+                    return
+                raise ValueError(f"Ambiguous source editions for paper {pid}: {uri}")
+        # Repeated occurrences of the same member retain archive order when neither
+        # the publisher fingerprint nor the release text can distinguish them.
+        self.db.execute(
+            "INSERT OR REPLACE INTO picked VALUES(?,?,?,?,?)",
+            (pid, priority, verified, uri, content_sha),
+        )
+        previous_doc = None
+        if previous:
+            previous_doc = self.db.execute(
+                "SELECT doc_id,pmid,pmcid FROM papers WHERE id=?", (pid,)
+            ).fetchone()
+            if not old and previous_doc:
+                prior.update(pmid=previous_doc[1], pmcid=previous_doc[2])
             self.db.execute("DELETE FROM chunks WHERE paper_id=?", (pid,))
             self.db.execute("DELETE FROM papers WHERE id=?", (pid,))
         if not articles.license_allowed(meta, self.manifest):
             return
-        prior = json.loads(old[1]) if old else {}
         doc_id = old[0] if old else uri
+        if previous_doc and not old:
+            doc_id = previous_doc[0]
         if (
             not old
-            and self.mapping.execute("SELECT 1 FROM articles WHERE doc_id=?", (uri,)).fetchone()
+            and self.mapping.execute("SELECT 1 FROM articles WHERE doc_id=?", (doc_id,)).fetchone()
         ):
             doc_id = f"portable:{pid}:{uri}"
         paper_text = paper_input(meta)
@@ -209,7 +244,7 @@ class Rebuild:
             )
 
     def read_sources(self, root):
-        records = {s["name"]: s for s in self.manifest["sources"]}
+        records = self.sources
         present = {
             p.relative_to(root).as_posix()
             for p in root.rglob("*")
@@ -256,9 +291,11 @@ class Rebuild:
     def read_cache(self, cache, root):
         folder = articles.cache_path(cache, self.manifest, 0).parent
         for path in folder.glob("*.xml"):
-            if not path.stem.isascii() or not path.stem.isdigit() or len(path.stem) > 18:
+            if not path.stem.isascii() or not path.stem.isdigit() or len(path.stem) > 19:
                 continue
             pid = int(path.stem)
+            if pid > 2**63 - 1:
+                continue
             row = self.mapping.execute(
                 "SELECT metadata FROM articles WHERE id=?", (pid,)
             ).fetchone()
@@ -269,8 +306,9 @@ class Rebuild:
                 continue
             config = articles.settings_for_article(self.mapping, pid, self.settings)
             try:
-                raw = path.read_bytes()
-                meta = articles.parse_cached(raw, json.loads(value), config)
+                raw, meta = articles.read_cached_article(
+                    path, self.mapping, pid, json.loads(value), config
+                )
             except (ValueError, OSError):
                 self.report["invalid_cached_papers"].append(pid)
                 continue
@@ -288,7 +326,7 @@ class Rebuild:
                 name, member, uri, 0, 0, meta, config, hashlib.sha256(raw).digest(), cached_pid=pid
             )
             self.report["cached_papers"].append(pid)
-            record = next(s for s in self.manifest["sources"] if s["name"] == name)
+            record = self.sources[name]
             self.db.execute(
                 "INSERT OR IGNORE INTO build_sources VALUES(?,?,?,?)",
                 (
@@ -340,11 +378,7 @@ class Rebuild:
             if file_hash(target) != self.manifest["checksums"][source.name]:
                 raise ValueError(f"Release checksum mismatch for {source.name}")
             index = faiss_load(target)
-            actual = {"kind": kind_and_core(index)[0], "dimension": index.d, "count": index.ntotal}
-            if actual != self.manifest["indices"][table] or not isinstance(
-                index, faiss.IndexIDMap2
-            ):
-                raise ValueError(f"Release index metadata disagrees with {source.name}")
+            check_index_metadata(index, self.manifest["indices"][table], source.name)
             if not (missing or changed or new):
                 del index
                 continue

@@ -8,8 +8,8 @@ import os
 import re
 import shutil
 import sqlite3
-import tempfile
 import tarfile
+import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -161,6 +161,16 @@ def remove_labels(index, ids):
         copy_hnsw_without_ids(faiss.clone_index(index), index, set(map(int, ids)))
     else:
         safe_remove_ids(index, make_id_selector(ids))
+
+
+def check_index_metadata(index, descriptor, name):
+    actual = {"kind": kind_and_core(index)[0], "dimension": index.d, "count": index.ntotal}
+    if (
+        actual != descriptor
+        or not isinstance(index, faiss.IndexIDMap2)
+        or index.id_map.size() != index.ntotal
+    ):
+        raise ValueError(f"Release index metadata disagrees with {name}")
 
 
 def export_index(db, catalog, kind, source, target, *, filtered):
