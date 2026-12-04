@@ -63,13 +63,14 @@ def _env(**extra):
 # The litkit command imports litkit.cli (as python -m litkit does); a library user
 # might import litkit.index alone.
 @pytest.mark.parametrize("entry", ["litkit.cli", "litkit.index"])
-def test_torch_and_faiss_run_in_one_process_without_scikit_learn(entry, order):
+@pytest.mark.parametrize("threads", [None, "4"])
+def test_torch_and_faiss_run_in_one_process_without_scikit_learn(entry, order, threads):
     """#16: on main, each case segfaults or aborts with OMP Error #15. litkit.cli set
     OMP_NUM_THREADS but not KMP_DUPLICATE_LIB_OK; litkit.index set neither."""
     try:
         proc = subprocess.run(
             [sys.executable, "-c", PROBE, entry, order],
-            env=_env(),
+            env=_env(**({"OMP_NUM_THREADS": threads, "MKL_NUM_THREADS": threads} if threads else {})),
             capture_output=True,
             text=True,
             timeout=120,
@@ -80,7 +81,7 @@ def test_torch_and_faiss_run_in_one_process_without_scikit_learn(entry, order):
 
 
 @pytest.mark.parametrize("preset", [{}, dict(zip(OPENMP_VARS, ("keep", "4", "2"), strict=True))])
-def test_openmp_defaults_are_set_on_macos_only_and_never_override(preset):
+def test_macos_pins_thread_counts_before_native_imports(preset):
     code = f"import os, litkit; print(*(os.environ.get(v) for v in {OPENMP_VARS!r}))"
     proc = subprocess.run(
         [sys.executable, "-c", code],
@@ -90,93 +91,24 @@ def test_openmp_defaults_are_set_on_macos_only_and_never_override(preset):
         timeout=60,
         check=True,
     )
-    defaults = ("TRUE", "1", "1") if sys.platform == "darwin" else (None, None, None)
-    expected = [preset.get(v, d) for v, d in zip(OPENMP_VARS, defaults, strict=True)]
-    assert proc.stdout.split() == [str(e) for e in expected]
+    if sys.platform == "darwin":
+        expected = [preset.get("KMP_DUPLICATE_LIB_OK", "TRUE"), "1", "1"]
+    else:
+        expected = [str(preset.get(v)) for v in OPENMP_VARS]
+    assert proc.stdout.split() == expected
 
 
-# (OMP_NUM_THREADS, MKL_NUM_THREADS) -> whether torch or faiss runs more than one
-# thread, either of which crashes a process that runs torch and then faiss. torch
-# uses MKL_NUM_THREADS, then OMP_NUM_THREADS, each read with std::stoi; a value that
-# isn't a positive number is ignored, and with neither set torch runs one thread per
-# core. faiss uses OMP_NUM_THREADS as libomp reads it: comma-separated entries with
-# spaces and tabs skipped, the first ASCII digits (0 raised to 1) and the rest digits
-# or empty; anything else means one thread per core. litkit defaults both to 1.
-MORE_THREADS = {
-    (None, None): False,
-    ("1", "1"): False,
-    ("01", None): False,
-    (" 1", None): False,
-    ("1,4", None): False,
-    ("0", "1"): False,  # libomp raises 0 to 1
-    ("1\t", None): False,
-    ("1,", None): False,
-    ("1, 4", None): False,
-    # faiss runs more than one thread; torch runs one
-    ("8", None): True,
-    ("2", "1"): True,
-    ("4,2", "1"): True,
-    ("auto", "1"): True,
-    ("", "1"): True,
-    ("+1", "1"): True,
-    # libomp rejects other whitespace and any bad entry in the list
-    ("1\n", None): True,
-    ("1\r", None): True,
-    ("\v1", None): True,
-    ("1,a", None): True,
-    ("1,+4", None): True,
-    (",1", None): True,
-    ("1 2", None): True,
-    # torch runs more than one thread
-    ("1", "8"): True,
-    (None, "8"): True,
-    (None, "4,2"): True,
-    (None, " 2"): True,
-    (None, "+2"): True,
-    (None, "0" * 5000 + "2"): True,
-    # MKL_NUM_THREADS values std::stoi reads as 1
-    (None, "01"): False,
-    (None, " 1"): False,
-    (None, "+1"): False,
-    (None, "1,4"): False,
-    (None, "1.0"): False,
-    # MKL_NUM_THREADS values torch ignores, falling back to OMP_NUM_THREADS=1
-    (None, ""): False,
-    (None, "0"): False,
-    (None, "-1"): False,
-    (None, "-2"): False,
-    (None, "auto"): False,
-    (None, "0x1"): False,
-    (None, "4294967297"): False,
-    (None, "99999999999"): False,
-    (None, "9" * 5000): False,
-    # torch reads OMP_NUM_THREADS="+1" as 1; libomp rejects it
-    ("+1", "-1"): True,
-    # neither sets a count, so both run one thread per core
-    ("", "0"): True,
-    ("auto", "auto"): True,
-}
-
-
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS wheels bundle separate runtimes")
 @pytest.mark.parametrize(
-    ("omp", "mkl"),
-    MORE_THREADS,
-    ids=lambda v: None if v is None or len(v) < 20 else f"{len(v)} digits",
+    ("module", "getter"), [("faiss", "omp_get_max_threads"), ("torch", "get_num_threads")]
 )
-def test_macos_warns_when_torch_or_faiss_would_run_more_than_one_thread(omp, mkl):
-    """#16: when the environment gives torch or faiss more than one thread, which litkit
-    leaves alone, a CPU build on macOS segfaults with no message. Values that leave both
-    at one thread are controls."""
-    preset = {
-        k: v for k, v in (("OMP_NUM_THREADS", omp), ("MKL_NUM_THREADS", mkl)) if v is not None
-    }
-    proc = subprocess.run(
-        [sys.executable, "-c", "import litkit"],
-        env=_env(**preset),
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=True,
+def test_litkit_caps_an_already_initialized_runtime(module, getter):
+    if importlib.util.find_spec(module) is None:
+        pytest.skip(f"{module} is unavailable")
+    code = f"import {module}; print({module}.{getter}()); import litkit; print({module}.{getter}())"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=_env(OMP_NUM_THREADS="4", MKL_NUM_THREADS="4", KMP_DUPLICATE_LIB_OK="TRUE"),
+        capture_output=True, text=True, timeout=60, check=True,
     )
-    warned = "RuntimeWarning: OMP_NUM_THREADS=" in proc.stderr
-    assert warned == (sys.platform == "darwin" and MORE_THREADS[omp, mkl]), proc.stderr
+    assert result.stdout.split() == ["4", "1"]
