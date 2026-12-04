@@ -404,18 +404,27 @@ class Rebuild:
                 (str(path), checksum, size, json.dumps(config, sort_keys=True)),
             )
 
-            def legacy_member(member_name):
-                return (
-                    self.mapping.execute(
-                        "SELECT 1 FROM files WHERE source=? AND member=?", (name, member_name)
-                    ).fetchone()
-                    is not None
-                )
+            def legacy_member(member_name, source):
+                row = self.mapping.execute(
+                    """SELECT f.original,a.current_file,json_extract(a.metadata,'$.publication_source')
+                       FROM files f JOIN articles a ON f.paper_id=a.id
+                       WHERE f.source=? AND f.member=?""",
+                    (name, member_name),
+                ).fetchone()
+                if not row or unchanged:
+                    return row is not None
+                if row[0] != row[1] or not row[2]:
+                    return False
+                # Repacking a tar preserves the original article and any status
+                # supplied by a sidecar exactly when its own bytes still match.
+                sha = hashlib.file_digest(source, "sha256").digest()
+                source.seek(0)
+                return publication_source(row[0], sha).hex() == row[2]
 
             for member, meta in iter_tar_articles(
                 path,
                 parse_workers=1,
-                legacy_member=legacy_member if unchanged else None,
+                legacy_member=legacy_member,
                 **articles.parser_options(config),
             ):
                 key = record_name(member, meta)

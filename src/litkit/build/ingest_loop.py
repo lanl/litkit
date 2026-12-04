@@ -15,7 +15,7 @@ import time
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Callable, Iterator, Sequence
+from typing import IO, TYPE_CHECKING, Callable, Iterator, Sequence
 
 import faiss
 
@@ -105,7 +105,7 @@ def iter_tar_articles(
     *,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
-    legacy_member: Callable[[str], bool] | None = None,
+    legacy_member: Callable[[str, IO[bytes]], bool] | None = None,
 ) -> Iterator[tuple[TarMemberMeta, ArticleMeta]]:
     """Unified iterator over articles in a tar file.
     

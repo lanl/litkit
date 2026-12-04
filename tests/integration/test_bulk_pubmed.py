@@ -270,6 +270,23 @@ def test_unchanged_restore_reads_the_published_unsuffixed_pubmed_record(
         ).fetchall() == [(A[0], A[2], 1, '["review"]')]
     for name in ("papers.faiss", "chunks.faiss"):
         assert (remote / "indices" / name).read_bytes() == (ws / "indices" / name).read_bytes()
+    monkeypatch.setattr(articles, "load_model", lambda *_: FakeEmbedder())
+    write_tar(path, {"notes.txt": "Unrelated change", "set.xml": xml.decode()})
+    repacked = tmp_path / "repacked"
+    report = rebuild_from_vectors(release, sources, repacked)
+    assert report["changed_sources"] == ["old.tar"] and not report["changed_papers"]
+    assert len(report["new_papers"]) == count - 1
+    with closing(sqlite3.connect(repacked / "sqlite/litkit.sqlite3")) as db:
+        assert db.execute(
+            "SELECT retracted,publication_types FROM papers WHERE pmid=?", (A[0],)
+        ).fetchone() == (1, '["review"]')
+    write_tar(path, {"set.xml": xml.decode().replace(A[2], "Updated abstract.")})
+    revised = tmp_path / "revised"
+    rebuild_from_vectors(release, sources, revised)
+    with closing(sqlite3.connect(revised / "sqlite/litkit.sqlite3")) as db:
+        assert db.execute(
+            "SELECT abstract,retracted FROM papers WHERE pmid=?", (A[0],)
+        ).fetchone() == ("Updated abstract.", 0)
 
 
 @pytest.mark.parametrize("workers", [1, 4])

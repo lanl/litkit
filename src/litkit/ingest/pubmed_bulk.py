@@ -74,7 +74,7 @@ def member_records(member, stream, *, distribution=False, open_legacy=None):
     if not distribution and not is_article_set(stream):
         yield member, stream
         return
-    if open_legacy is not None and (original := open_legacy(member)) is not None:
+    if open_legacy is not None and (original := open_legacy(member, stream)) is not None:
         # Releases built before per-PMID keys refer to the whole physical member.
         # Read its original bytes for the publisher fingerprint and sidecar metadata.
         with original:

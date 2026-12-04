@@ -1555,7 +1555,7 @@ def iter_tar_xml_streams(
     tar_path: str | Path,
     exts: Iterable[str] = _XML_EXTS,
     *,
-    legacy_member: Callable[[str], bool] | None = None,
+    legacy_member: Callable[[str, IO[bytes]], bool] | None = None,
 ) -> Iterator[tuple[tarfile.TarInfo, IO[bytes]]]:
     from litkit.ingest.pubmed_bulk import member_records
     if str(tar_path).lower().endswith(".xml.gz"):
@@ -1568,8 +1568,8 @@ def iter_tar_xml_streams(
     with _open_tar_safely(tar_path) as tf:
         if tf is None:
             return
-        def open_legacy(info):
-            return tf.extractfile(info) if legacy_member and legacy_member(info.name) else None
+        def open_legacy(info, source):
+            return tf.extractfile(info) if legacy_member and legacy_member(info.name, source) else None
         for member in _iter_xml_members(tf, exts):
             try:
                 stream = tf.extractfile(member)
