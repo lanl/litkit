@@ -87,6 +87,8 @@ def test_parse_pubmed_record():
         "title": "A PubMed record",
         "abstract": "Only an abstract.",
         "paragraphs": [],
+        "publication_types": ["other"],
+        "retracted": False,
     }
 
 
@@ -937,3 +939,38 @@ def test_parse_pubmed_ignores_doi_of_cited_reference():
     meta = _parse(xml)
     assert meta is not None
     assert meta["doi"] == "10.9999/own.2018.1"
+
+def test_pubmed_publication_types_distinguish_notice_from_target():
+    for label, expected, retracted in [
+        ("Retraction of Publication", ["retraction"], False),
+        ("Retracted Publication", ["other"], True),
+        ("Meta-Analysis", ["meta-analysis"], False),
+    ]:
+        xml = pubmed_xml("123", "Record", "Summary").replace(
+            "</Article>", f"<PublicationTypeList><PublicationType>{label}</PublicationType>"
+            "</PublicationTypeList></Article>")
+        meta = _parse(xml)
+        assert (meta["publication_types"], meta["retracted"]) == (expected, retracted)
+
+
+def test_pubmed_set_does_not_assign_another_records_retraction():
+    first = pubmed_xml("1", "First", "First abstract")
+    second = pubmed_xml("2", "Retracted", "Second abstract").split("<PubmedArticleSet>")[1]
+    second = second.replace(
+        "</Article>",
+        "<PublicationTypeList><PublicationType>Retracted Publication</PublicationType>"
+        "</PublicationTypeList></Article>",
+    ).replace("</MedlineCitation>", '<CommentsCorrections RefType="RetractionIn"/></MedlineCitation>')
+    record = _parse(first.replace("</PubmedArticleSet>", second))
+    assert (record["pmid"], record["abstract"], record["retracted"]) == ("1", "First abstract", False)
+
+
+@pytest.mark.parametrize(
+    ("relationship", "expected"),
+    [("retraction-forward", True), ("retraction-in", True), ("retracted-article", False)],
+)
+def test_publisher_retraction_links_are_directional(relationship, expected):
+    xml = jats(pmcid="PMC42", title="A paper").replace(
+        "</article-meta>", f'<related-article related-article-type="{relationship}"/></article-meta>'
+    )
+    assert _parse(xml)["retracted"] is expected

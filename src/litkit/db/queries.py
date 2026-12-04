@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sqlite3
 from typing import TYPE_CHECKING
+from litkit.db.normalization import normalize_doi
 from litkit.progress import eprint
 
 if TYPE_CHECKING:
@@ -73,6 +74,85 @@ def register_file(
     )
 
 
+def linked_owners(reader, pmid, pmcid, doi=None, *, merged=None):
+    """Verify both ends of a supplied link, including owners in the consumer DB.
+
+    Return matching local owners (PMCID first) and whether the pair adds a link.
+    A producer preserves the verified pair for the consumer even when one owner
+    is still in an unmerged shard.
+    """
+    if not pmid or not pmcid:
+        return [], False
+    local = []
+    records = []
+    matches = []
+    for source in (reader, merged):
+        if source is None:
+            continue
+        rows = source.execute(
+            "SELECT id,doc_id,pmid,pmcid FROM papers WHERE (pmid=? AND pmid<>'') "
+            "OR (pmcid=? AND pmcid<>'')", (pmid, pmcid),
+        ).fetchall()
+        if source is reader:
+            local = rows
+        records.extend(rows)
+        if rows:
+            matches.append((source, rows))
+
+    dois = {normalize_doi(doi)} if doi else set()
+    inconsistent_ids = any((r[2] and r[2] != pmid) or (r[3] and r[3] != pmcid) for r in records)
+    # A revision can correct a DOI already associated with this exact pair.
+    # Do not use inconsistent DOIs as evidence for a newly supplied link.
+    new_link = any(not r[2] or not r[3] for r in records)
+    if new_link:
+        for source, rows in matches:
+            if "doi" in {r[1] for r in source.execute("PRAGMA table_info(papers)")}:
+                ids = [row[0] for row in rows]
+                placeholders = ",".join("?" for _ in ids)
+                dois.update(normalize_doi(value) for value, in source.execute(
+                    f"SELECT doi FROM papers WHERE id IN ({placeholders})", ids,
+                ) if value)
+    if inconsistent_ids or (new_link and len(dois) > 1):
+        raise ValueError(f"Conflicting citation metadata for PMID {pmid}, PMCID {pmcid}. "
+                         f"Review the existing paper records {records!r} and DOIs {sorted(dois)!r}.")
+    return sorted(local, key=lambda r: r[3] != pmcid), new_link
+
+
+def record_citation_link(cur, pid):
+    """Record a verified link so older one-identifier shards remain historical."""
+    cur.execute("CREATE TABLE IF NOT EXISTS paper_citation_links (paper_id INTEGER PRIMARY KEY)")
+    cur.execute("INSERT OR IGNORE INTO paper_citation_links VALUES (?)", (pid,))
+
+
+def consolidate_owners(cur, owners, *, queue_vectors):
+    """Move file history to the PMCID owner and retire the PMID-only revision."""
+    keep, drop = owners
+    winner, loser = keep[0], drop[0]
+    obsolete = [r[0] for r in cur.execute("SELECT id FROM chunks WHERE paper_id=?", (loser,))]
+    cur.execute("CREATE TABLE IF NOT EXISTS paper_doc_aliases (doc_id TEXT PRIMARY KEY, paper_id INTEGER NOT NULL)")
+    cur.execute("UPDATE paper_doc_aliases SET paper_id=? WHERE paper_id=?", (winner, loser))
+    if drop[1]:
+        cur.execute("INSERT OR REPLACE INTO paper_doc_aliases VALUES (?,?)", (drop[1], winner))
+    cur.execute("UPDATE files SET paper_id=? WHERE paper_id=?", (winner, loser))
+    if queue_vectors:
+        cur.execute("CREATE TABLE IF NOT EXISTS obsolete_paper_vectors (id INTEGER PRIMARY KEY)")
+        cur.execute("INSERT OR IGNORE INTO obsolete_paper_vectors VALUES (?)", (loser,))
+        cur.execute("CREATE TABLE IF NOT EXISTS obsolete_chunk_vectors (id INTEGER PRIMARY KEY)")
+        cur.executemany("INSERT OR IGNORE INTO obsolete_chunk_vectors VALUES (?)", ((i,) for i in obsolete))
+    for table in ("producer_revisions", "merged_paper_revisions", "paper_citation_links"):
+        if cur.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+            cur.execute(f"DELETE FROM {table} WHERE paper_id=?", (loser,))
+    # Preserve citation metadata supplied by only one earlier archive. A newer
+    # verified revision can replace these values through the regular update path.
+    for column in ("doi", "year", "authors", "journal"):
+        cur.execute(f"UPDATE papers SET {column}=COALESCE(NULLIF({column},''), "
+                    f"(SELECT {column} FROM papers WHERE id=?)) WHERE id=?", (loser, winner))
+    cur.execute("DELETE FROM chunks WHERE paper_id=?", (loser,))
+    cur.execute("DELETE FROM papers WHERE id=?", (loser,))
+    cur.execute("UPDATE papers SET pmid=? WHERE id=?", (drop[2], winner))
+    return loser, obsolete
+
+
 def available_citation_ids(doc_id, pmid, pmcid, *readers):
     """Keep an established identifier with its owner when an archive links two records."""
     def available(column, value):
@@ -114,7 +194,10 @@ def preload_paper_id_map(conn: sqlite3.Connection) -> dict[str, int]:
     cur = conn.cursor()
     # A producer's original doc_id may be an alternate archive path after two
     # shards independently encounter the same PMID or PMCID. Canonical IDs win.
-    cur.execute("""
+    aliases = ""
+    if cur.execute("SELECT 1 FROM sqlite_master WHERE name='paper_doc_aliases'").fetchone():
+        aliases = "SELECT doc_id,paper_id FROM paper_doc_aliases UNION ALL "
+    cur.execute(aliases + """
         SELECT f.path, f.paper_id FROM files f JOIN papers p ON p.id=f.paper_id WHERE f.path<>p.doc_id
         UNION ALL SELECT doc_id, id FROM papers
     """)

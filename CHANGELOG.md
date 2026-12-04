@@ -8,11 +8,14 @@ internal versions are summarized under 0.3.33.
 
 ### Added
 - `litkit export-vectors` writes FAISS indexes, text hashes, source checksums, model revisions and per-paper attribution. Use `--license` to select licenses. (#65)
+- Paper and passage results report publication type and retraction status. Search with repeatable `--type` and `--exclude-type` filters. (#58)
 
 ### Fixed
 - Concurrent SQLite opens wait for a WAL mode switch up to the configured busy timeout. (#52)
 - macOS builds and queries pin OpenMP and MKL to one thread before loading FAISS and torch, including when the shell requests more. (#53)
 - Lexical retrieval skips common words capitalized for emphasis, including ROLE, DOSE and LOW. (#39)
+- Reappearing papers retain one current metadata record, set of passages and FAISS vector across writer builds, updates and restarts. (#7)
+- A later archive linking a PMID and PMCID consolidates the paper records and their file history. Conflicting identifiers or DOIs are reported for review. (#42)
 
 ## [0.4.0] - 2026-12-03
 

@@ -6,6 +6,7 @@ This module contains the main tar ingestion loop extracted from cli.py.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -19,7 +20,7 @@ from typing import TYPE_CHECKING, Iterator, Sequence
 import faiss
 
 from litkit.progress import eprint as _eprint
-from litkit.portable.record import SOURCE_SCHEMA, source_record, settings_record
+from litkit.portable.record import SOURCE_SCHEMA, archive_identity, source_record, settings_record
 from litkit.embeddings.base import (
     progress_newline as _progress_newline,
     progress_write as _progress_write,
@@ -33,6 +34,7 @@ from litkit.ingest.ingest import (
     parallel_iter_tar_articles,
     parse_xml_fileobj,
 )
+from litkit.ingest.publication_types import publication_fields, publication_source
 from litkit.ingest import is_uncompressed_tar
 from litkit.index import (
     make_id_selector,
@@ -42,6 +44,8 @@ from litkit.index import (
     faiss_save,
     faiss_save_force,
 )
+from litkit.index.ids import copy_hnsw_without_ids
+from litkit.index.introspection import kind_and_core
 from litkit.db import (
     already_processed as db_already_processed,
     register_file as db_register_file,
@@ -51,9 +55,9 @@ from litkit.db import (
 from litkit.build.publication import BatchPublication
 from litkit.db.connection import batch_transaction, commit_transaction
 from litkit.db.handoff import completed_checkpoint, merged_checkpoints, readable_database
-from litkit.db.queries import available_citation_ids
+from litkit.db.queries import available_citation_ids, consolidate_owners, linked_owners, record_citation_link
 from litkit.db.publication import read_publication
-from litkit.db.schema import ensure_in_index_columns, ensure_paper_embedding_column
+from litkit.db.schema import ensure_in_index_columns, ensure_paper_embedding_column, table_columns
 from litkit.db.sharding import producer_shard_lock
 from litkit.segments.metadata import verify_legacy_shard
 from litkit.build.helpers import (
@@ -75,13 +79,32 @@ TAR_RENDER_PCT_STEP = float(
 )
 
 
+class _HashingReader:
+    """Hash raw XML as the parser consumes a compressed archive member."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.hasher = hashlib.sha256()
+
+    def read(self, size=-1):
+        block = self.stream.read(size)
+        self.hasher.update(block)
+        return block
+
+    def digest(self):
+        # A recovering parser can finish before the end of malformed XML.
+        while self.read(64 * 1024):
+            pass
+        return self.hasher.digest()
+
+
 def iter_tar_articles(
     tar_path: Path,
     parse_workers: int = 8,
     *,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
-) -> Iterator[tuple[TarMemberMeta | SimpleNamespace, ArticleMeta]]:
+) -> Iterator[tuple[TarMemberMeta, ArticleMeta]]:
     """Unified iterator over articles in a tar file.
     
     For uncompressed .tar files (when parse_workers > 1), uses parallel XML parsing.
@@ -110,18 +133,19 @@ def iter_tar_articles(
         # Sequential path for compressed tars (or when parallel disabled)
         for tarinfo, fobj in iter_tar_xml_streams(tar_path):
             try:
+                reader = _HashingReader(fobj)
                 article_meta = parse_xml_fileobj(
-                    fobj,
+                    reader,
                     tarinfo.name,
                     include_tables=include_tables,
                     max_table_chars=max_table_chars,
                 )
                 if article_meta is not None:
-                    # Wrap TarInfo in SimpleNamespace for consistent interface
-                    member_meta = SimpleNamespace(
+                    member_meta = TarMemberMeta(
                         name=tarinfo.name,
                         size=int(getattr(tarinfo, "size", 0)),
                         mtime=float(getattr(tarinfo, "mtime", 0.0) or 0.0),
+                        content_sha256=reader.digest(),
                     )
                     yield member_meta, article_meta
             finally:
@@ -151,10 +175,19 @@ def _stage_index(cur, table, index, path, ids, vectors, removed, *, rebuild):
     if not isinstance(index, faiss.IndexIDMap2):
         index = faiss.IndexIDMap2(index)
     force = not index.ntotal or bool(removed)
+    is_hnsw = kind_and_core(index)[0] == "hnsw"
     if removed:
         stale = removed if rebuild else removed.union(ids)
-        safe_remove_ids(index, make_id_selector(sorted(stale)))
-    added, ids_added = add_with_ids_dedup(index, ids, vectors, skip_dedup=rebuild or bool(removed))
+        if is_hnsw:
+            # A saved graph cannot remove nodes in place. Build a replacement
+            # only when a retired ID is already in the graph.
+            if not stale.isdisjoint(faiss.vector_to_array(index.id_map)):
+                replacement = faiss.clone_index(index)
+                copy_hnsw_without_ids(index, replacement, stale)
+                index = replacement
+        else:
+            safe_remove_ids(index, make_id_selector(sorted(stale)))
+    added, ids_added = add_with_ids_dedup(index, ids, vectors, skip_dedup=rebuild or bool(removed) or is_hnsw)
     save = faiss_save_force if force else faiss_save
     if (added or removed) and save(index, path):
         db_mark_in_index(cur, table, [int(i) for i in ids_added])
@@ -206,6 +239,7 @@ def process_tar_files(
     parse_workers: int,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
+    publication_manifest: Path | None = None,
     _producer_locked: bool = False,
 ) -> tuple[faiss.Index | None, faiss.Index, int, int]:
     """Process tar files and ingest articles into DB and indices.
@@ -276,15 +310,74 @@ def process_tar_files(
     papers_added_total = 0
     chunks_added_total = 0
 
+    manifest_articles = {}
+    if publication_manifest is not None:
+        with Path(publication_manifest).open(encoding="utf-8") as source:
+            manifest_articles = json.load(source)["articles"]
+        if not isinstance(manifest_articles, dict):
+            raise ValueError("Expected text-fetch workspace metadata with an articles mapping")
+
     replaced_papers: set[int] = set()
     replaced_chunks: set[int] = set()
+    retired_papers: set[int] = set()
     revised_shard_papers: set[int] = set()
 
+    pending_refreshes = 0
+
+    def refresh_known_member(path, member, meta, manifest_article):
+        """Apply a sidecar change without rewriting text, chunk IDs or vectors."""
+        nonlocal pending_refreshes, has_refresh_table
+        source = publication_source(path, member.content_sha256)
+        select = (
+            "SELECT p.id, p.article_type, p.publication_types, p.retracted "
+            "FROM files f JOIN papers p ON p.id=f.paper_id WHERE f.path=? AND p.publication_source=?"
+        )
+        local = cur.execute(select, (path, source)).fetchone()
+        remote = merged.execute(select, (path, source)).fetchone() if merged_has_types else None
+        if local is None and remote is None:
+            return
+        fields = publication_fields(meta, manifest_article)
+        # A detached shard may already hold a newer, unconsumed refresh.
+        # Compare against it even when the manifest changes back to the value
+        # that the main DB still reports.
+        queued = None
+        if embed_producer and has_refresh_table:
+            queued = cur.execute(
+                "SELECT article_type, types, retracted FROM publication_refreshes "
+                "WHERE path=? AND source=? AND sequence>?", (path, source, merged_sequence),
+            ).fetchone()
+        if queued is not None:
+            if queued == fields:
+                return
+        elif all(row is None or row[1:] == fields for row in (local, remote)):
+            return
+        if embed_producer:
+            publication.reserve()
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        if local is not None:
+            cur.execute("UPDATE papers SET article_type=?, publication_types=?, retracted=? WHERE id=?",
+                        (*fields, local[0]))
+        if embed_producer:
+            if not has_refresh_table:
+                cur.execute("CREATE TABLE publication_refreshes (path TEXT PRIMARY KEY, source BLOB NOT NULL, "
+                            "article_type TEXT, types TEXT, retracted INTEGER, sequence INTEGER)")
+                cur.execute("CREATE INDEX publication_refresh_sequence ON publication_refreshes(sequence)")
+                has_refresh_table = True
+            cur.execute("INSERT OR REPLACE INTO publication_refreshes VALUES (?,?,?,?,?,?)",
+                        (path, source, *fields, publication.checkpoint.get("segment_sequence", 0) + 1))
+        pending_refreshes += 1
+
     def flush_batch(tar: str, members: int) -> None:
-        nonlocal paper_index, chunk_index, papers_added_total, chunks_added_total
+        nonlocal paper_index, chunk_index, papers_added_total, chunks_added_total, pending_refreshes
         if not (paper_ids_buf or chunk_ids_buf):
+            if pending_refreshes and embed_producer:
+                publication.publish(tar, members, lambda paper_dir, chunk_dir: (None, None))
+                pending_refreshes = 0
+                return
             if publication.token is not None:
                 publication.discard_uncommitted()
+            pending_refreshes = 0
             commit_transaction(conn)
             publication.checkpoint_tar(tar, members)
             return
@@ -292,6 +385,10 @@ def process_tar_files(
         pids, texts, doc_ids = dedupe_papers_with_doc_ids(
             paper_ids_buf, paper_texts_buf, paper_doc_ids_buf, keep_last=True
         )
+        if retired_papers:
+            survivors = [(i, t, d) for i, t, d in zip(pids, texts, doc_ids, strict=True)
+                         if i not in retired_papers]
+            pids, texts, doc_ids = ([row[k] for row in survivors] for k in range(3))
         cids, passages, parents, ords = dedupe_chunks_with_doc_ids(
             chunk_ids_buf, chunk_texts_buf, chunk_paper_doc_ids_buf, chunk_ords_buf
         )
@@ -406,12 +503,18 @@ def process_tar_files(
             chunk_ords_buf,
         ):
             buf.clear()
+        retired_papers.clear()
         replaced_papers.clear()
         replaced_chunks.clear()
+        pending_refreshes = 0
         revised_shard_papers.clear()
 
     def process_tar(tpath: Path) -> None:
         provenance = None
+        try:
+            initial_identity = archive_identity(tpath)
+        except FileNotFoundError:
+            initial_identity = None
         source_settings = settings_record(chunk_target_chars, chunk_min_chars, chunk_overlap, include_tables,
                                           max_table_chars, paper_embedder, chunk_embedder)
         rebuilding_tar = str(tpath) in rebuild_tars
@@ -419,6 +522,11 @@ def process_tar_files(
         start_persisted = int(ckpt_stream.get(str(tpath), 0))
         processed_count = start_persisted  # increments after each successfully handled member
         persisted_count = start_persisted  # last value safely fsynced via commit + checkpoint
+
+        def flush_tar_batch(members):
+            if initial_identity is not None and archive_identity(tpath) != initial_identity:
+                raise ValueError(f"Source changed while ingesting {tpath}")
+            flush_batch(str(tpath), members)
 
         # Set LITKIT_TAR_PRESCAN=0 to skip counting members
         total_members = (
@@ -504,13 +612,18 @@ def process_tar_files(
                 include_tables=include_tables,
                 max_table_chars=max_table_chars,
             ):
+                f = f"tar://{tpath}!/{m.name}"
+                manifest_article = manifest_articles.get(m.name.removeprefix("./"))
                 if skipped < start_persisted:
+                    if manifest_article is not None and meta is not None:
+                        refresh_known_member(f, m, meta, manifest_article)
+                        if pending_refreshes >= ckpt_every:
+                            flush_tar_batch(start_persisted)
                     skipped += 1
                     if skipped == start_persisted:
                         _render(force=True)  # render resume point
                     continue
 
-                f = f"tar://{tpath}!/{m.name}"
                 st = SimpleNamespace(
                     st_size=int(getattr(m, "size", 0)),
                     st_mtime=float(getattr(m, "mtime", 0.0) or 0.0),
@@ -529,6 +642,10 @@ def process_tar_files(
                     if not known and merged is not None and db_already_processed(merged, f, st, require_indexed=True):
                         known = not cur.execute("SELECT 1 FROM files WHERE path=?", (f,)).fetchone()
                     if known:
+                        if manifest_article is not None and meta is not None:
+                            refresh_known_member(f, m, meta, manifest_article)
+                            if pending_refreshes >= ckpt_every:
+                                flush_tar_batch(processed_count + 1)
                         processed_count += 1
                         continue
 
@@ -541,8 +658,10 @@ def process_tar_files(
                 # SLOW PATH - Savepoint-protected writes
                 # ═══════════════════════════════════════════════════════════════════
 
-                if provenance is None and tpath.is_file():
-                    provenance = source_record(tpath, source_settings)
+                if provenance is None:
+                    if initial_identity is None:
+                        raise ValueError(f"Source appeared after ingestion began: {tpath}")
+                    provenance = source_record(tpath, source_settings, expected=initial_identity)
                     conn.execute(SOURCE_SCHEMA)
 
                 # Snapshot buffer lengths BEFORE processing so we can truncate on rollback
@@ -568,6 +687,12 @@ def process_tar_files(
 
                     # Content-addressed doc_id: use DB's canonical doc_id when reusing
                     # an existing paper row.
+                    supplied_link = bool(pmid and pmcid)
+                    local_owners, new_link = linked_owners(cur, pmid, pmcid, meta.get("doi"), merged=merged)
+                    retired = None
+                    if len(local_owners) == 2:
+                        retired = consolidate_owners(cur, local_owners,
+                                                     queue_vectors=not (faiss_writer or embed_producer))
                     existing_row = _find_paper(cur, pmcid, pmid, f)
                     canonical = None
                     if existing_row is None and merged is not None:
@@ -601,7 +726,7 @@ def process_tar_files(
                     else:
                         canon_doc_id = canonical[0] if canonical and canonical[0] else f
                     shard_revision = embed_producer and (existing_row is not None or canonical is not None)
-                    if shard_revision:
+                    if shard_revision and not supplied_link:
                         pmid, pmcid = available_citation_ids(canon_doc_id, pmid, pmcid, cur, merged)
                     if not existing_row:
                         cur.execute(
@@ -622,47 +747,54 @@ def process_tar_files(
                         )
                         pid = cur.lastrowid
 
-                    seen_this_path = (
-                        cur.execute("SELECT 1 FROM files WHERE path=?", (str(f),)).fetchone()
-                        is not None
-                    )
-                    old_ids = []
-                    if seen_this_path or (shard_revision and existing_row):
-                        old_ids = [row[0] for row in cur.execute(
-                            "SELECT id FROM chunks WHERE paper_id=?", (pid,)
-                        )]
-                        cur.execute("DELETE FROM chunks WHERE paper_id=?", (pid,))
-                        cur.execute("UPDATE papers SET in_index=0 WHERE id=?", (pid,))
-
-                    db_register_file(cur, str(f), pid, st)
-
                     ta_ab = paper_input(meta)
-                    # Rebuilds keep the first canonical paper embedding, including
-                    # when an alias arrives after its original batch was published.
-                    # Updates still embed revised text received under a new path.
+                    old_ids = []
                     reuse_embedding = False
                     if existing_row:
-                        if previous_text is None and not seen_this_path:
+                        if previous_text is None:
                             prior = cur.execute(
                                 "SELECT text FROM chunks WHERE paper_id=? AND ord=-1 ORDER BY id DESC LIMIT 1",
                                 (pid,),
                             ).fetchone()
                             previous_text = prior[0] if prior else None
-                        reuse_embedding = (not seen_this_path and previous_text is not None
-                                           and (rebuilding_tar or previous_text == ta_ab))
-                        cur.execute(
-                            "UPDATE papers SET embedding_text=? WHERE id=?",
-                            (previous_text if reuse_embedding else ta_ab, pid),
-                        )
+                        reuse_embedding = previous_text == ta_ab and retired is None
+                        old_ids = [row[0] for row in cur.execute(
+                            "SELECT id FROM chunks WHERE paper_id=?", (pid,)
+                        )]
+                        cur.execute("DELETE FROM chunks WHERE paper_id=?", (pid,))
+                        if not reuse_embedding:
+                            cur.execute("UPDATE papers SET in_index=0 WHERE id=?", (pid,))
+
+                    if existing_row and not embed_producer:
+                        # The SQLite-only worker cannot publish FAISS changes. Record
+                        # retirements in the same transaction as their replacements.
+                        cur.execute("CREATE TABLE IF NOT EXISTS merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
+                        cur.execute("INSERT OR IGNORE INTO merged_paper_revisions VALUES (?)", (pid,))
+                        if old_ids and not faiss_writer:
+                            cur.execute("CREATE TABLE IF NOT EXISTS obsolete_chunk_vectors (id INTEGER PRIMARY KEY)")
+                            cur.executemany("INSERT OR IGNORE INTO obsolete_chunk_vectors VALUES (?)", ((i,) for i in old_ids))
+
+                    if new_link:
+                        record_citation_link(cur, pid)
+                    elif merged_has_links and (pmid or pmcid):
+                        # This producer has seen the published link. Its new archive
+                        # can revise the linked paper with either identifier alone.
+                        if merged.execute(
+                            "SELECT 1 FROM papers p JOIN paper_citation_links l ON l.paper_id=p.id "
+                            "WHERE (p.pmid=? AND p.pmid<>'') OR (p.pmcid=? AND p.pmcid<>'')",
+                            (pmid, pmcid),
+                        ).fetchone():
+                            record_citation_link(cur, pid)
+
+                    db_register_file(cur, str(f), pid, st)
                     # Another shard may have installed a different version
                     # since this retained shard last embedded the paper.
                     if paper_embedder is not None and (not reuse_embedding or shard_revision):
                         paper_ids_buf.append(pid)
-                        paper_texts_buf.append(previous_text if reuse_embedding else ta_ab)
+                        paper_texts_buf.append(ta_ab)
                         paper_doc_ids_buf.append(canon_doc_id)
-                    if shard_revision or (existing_row and seen_this_path):
-                        if not shard_revision:
-                            # A revised member may now carry an ID another row owns.
+                    if existing_row or shard_revision:
+                        if not shard_revision and not supplied_link:
                             pmid, pmcid = available_citation_ids(canon_doc_id, pmid, pmcid, cur, merged)
                         cur.execute(
                             "UPDATE papers SET title=?, abstract=?, source_path=?, embedding_text=?, "
@@ -675,7 +807,7 @@ def process_tar_files(
                                 meta["title"],
                                 meta["abstract"],
                                 meta.get("source_path"),
-                                previous_text if reuse_embedding else ta_ab,
+                                ta_ab,
                                 meta.get("doi"),
                                 meta.get("year"),
                                 meta.get("authors"),
@@ -685,30 +817,21 @@ def process_tar_files(
                                 pid,
                             ),
                         )
-                    elif existing_row:
-                        cur.execute(
-                            "UPDATE papers SET "
-                            "doi=COALESCE(NULLIF(doi, ''), ?), "
-                            "year=COALESCE(year, ?), "
-                            "authors=COALESCE(NULLIF(authors, ''), ?), "
-                            "journal=COALESCE(NULLIF(journal, ''), ?) WHERE id=?",
-                            (
-                                meta.get("doi"),
-                                meta.get("year"),
-                                meta.get("authors"),
-                                meta.get("journal"),
-                                pid,
-                            ),
-                        )
+                    else:
+                        cur.execute("UPDATE papers SET embedding_text=? WHERE id=?", (ta_ab, pid))
 
                     if provenance:
                         cur.execute("INSERT OR IGNORE INTO build_sources VALUES (?,?,?,?)", provenance)
                     cur.execute("UPDATE papers SET license=?,license_url=?,build_member=? WHERE id=?",
                                 (meta.get("license"), meta.get("license_url"), f, pid))
                     bibliography = meta.get("references")
-                    cur.execute("UPDATE papers SET references_json=? WHERE id=?", (
-                        json.dumps(bibliography, ensure_ascii=False) if bibliography is not None else None, pid,
+                    cur.execute("UPDATE papers SET references_json=?, publication_source=?, article_type=?, "
+                                "publication_types=?, retracted=? WHERE id=?", (
+                        json.dumps(bibliography, ensure_ascii=False) if bibliography is not None else None,
+                        publication_source(f, m.content_sha256), *publication_fields(meta, manifest_article), pid,
                     ))
+                    if has_refresh_table:
+                        cur.execute("DELETE FROM publication_refreshes WHERE path=?", (f,))
                     for ord_i, text_i, page, section, refs in article_passages(
                         meta, ta_ab, chunk_target_chars, chunk_min_chars, chunk_overlap
                     ):
@@ -725,6 +848,12 @@ def process_tar_files(
                     # ---------- END INGEST BODY ----------
 
                     conn.execute("RELEASE SAVEPOINT member_sp")
+                    if retired:
+                        loser, obsolete = retired
+                        retired_papers.add(loser)
+                        replaced_papers.add(loser)
+                        replaced_chunks.update(obsolete)
+                        revised_shard_papers.discard(loser)
                     if existing_row and not reuse_embedding:
                         # A saved ID alone cannot distinguish two revisions after restart.
                         replaced_papers.add(pid)
@@ -778,12 +907,12 @@ def process_tar_files(
                     or len(chunk_ids_buf) >= chunk_batch
                     or (not embed_producer and processed_count - persisted_count >= ckpt_every)
                 ):
-                    flush_batch(str(tpath), processed_count)
+                    flush_tar_batch(processed_count)
                     persisted_count = processed_count
                     _render(force=True)
 
-            if processed_count != persisted_count or str(tpath) not in ckpt_stream:
-                flush_batch(str(tpath), processed_count)
+            if pending_refreshes or processed_count != persisted_count or str(tpath) not in ckpt_stream:
+                flush_tar_batch(processed_count)
         _render(force=True)
         _progress_newline(sys.stderr)
 
@@ -795,6 +924,12 @@ def process_tar_files(
     )
     with owner_lock, ExitStack() as readers:
         merged = None
+        merged_has_types = False
+        merged_sequence = 0
+        has_refresh_table = bool(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='publication_refreshes'"
+        ).fetchone())
+        merged_has_links = False
         ensure_in_index_columns(conn)
         ensure_paper_embedding_column(conn)
         paper_output_dir = (
@@ -819,10 +954,14 @@ def process_tar_files(
                 has_files = main_db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='files'").fetchone()
                 if has_files and main_db.execute("SELECT 1 FROM files LIMIT 1").fetchone():
                     merged = main_db.cursor()
+                    merged_has_types = "publication_source" in table_columns(main_db, "papers")
+                    merged_has_links = bool(merged.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='paper_citation_links'"
+                    ).fetchone())
             producer_id = chunk_seg_writer.shard_id
-            publication.bind_producer_outputs(
-                merged_checkpoints(main_db, producer_id).get(producer_id), main_db
-            )
+            receipt = merged_checkpoints(main_db, producer_id).get(producer_id)
+            merged_sequence = (receipt or {}).get("segment_sequence", 0)
+            publication.bind_producer_outputs(receipt, main_db)
             verify_legacy_shard(
                 conn, producer_id,
                 paper_output_dir, chunk_seg_writer.outdir, merged_db=main_db,

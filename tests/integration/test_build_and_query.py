@@ -452,8 +452,8 @@ def test_update_refreshes_metadata_of_a_revised_member(isolated_env, tmp_path):
     assert body == [("Second version.",)]
 
 
-def test_update_of_revised_member_keeps_a_pmid_owned_by_another_paper(isolated_env, tmp_path):
-    """A revision that gains another row's PMID is ingested, and the PMID stays with its owner."""
+def test_update_of_revised_member_consolidates_a_previously_separate_pmid(isolated_env, tmp_path):
+    """A revision links the formerly PMID-only PubMed and PMCID-only records."""
     ws = isolated_env
     tars = tmp_path / "tars"
     tars.mkdir()
@@ -475,7 +475,7 @@ def test_update_of_revised_member_keeps_a_pmid_owned_by_another_paper(isolated_e
             "SELECT c.text FROM chunks c JOIN papers p ON p.id = c.paper_id "
             "WHERE p.pmcid = 'PMC777777' AND c.ord >= 0"
         ).fetchall()
-    assert papers == [("PMC article", "", "PMC777777"), ("PubMed record", "900005", "")]
+    assert papers == [("PMC article", "900005", "PMC777777")]
     assert body == [("REVISED body text.",)]
 
 
@@ -483,7 +483,6 @@ def _index_args(paper_index):
     return ["--chunks-index", "flat", "--papers-index", paper_index]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#7: reappearing PMCID duplicated")
 @pytest.mark.parametrize("paper_index", PAPER_INDEXES)
 def test_update_same_pmcid_in_new_tar_does_not_duplicate(isolated_env, corpus_dir, paper_index):
     ws = isolated_env
@@ -523,7 +522,6 @@ def _assert_db_matches_indexes(ws):
     assert _ntotal(ws, "chunks.faiss") == _count(ws, "SELECT COUNT(*) FROM chunks")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#7: same PMCID in two tars")
 @pytest.mark.parametrize(
     "batch",
     [
@@ -1763,7 +1761,7 @@ def test_progressive_retrieval_cli_json_and_payload_bounds(tmp_path, monkeypatch
     tars = tmp_path / "tars"
     tars.mkdir()
     kras_xml = """<?xml version="1.0"?>
-    <article>
+    <article article-type="research-article">
       <front>
         <journal-meta><journal-title-group><journal-title>Nature</journal-title></journal-title-group></journal-meta>
         <article-meta>
@@ -1775,6 +1773,7 @@ def test_progressive_retrieval_cli_json_and_payload_bounds(tmp_path, monkeypatch
             <contrib contrib-type="author"><name><surname>Hlavacek</surname><given-names>William S.</given-names></name></contrib>
           </contrib-group>
           <pub-date pub-type="ppub"><year>2022</year></pub-date>
+          <related-article related-article-type="retraction-forward"/>
           <abstract><p>Kinetic characterization of KRAS G12C with SOS1 and SHP-2 inhibitors.</p></abstract>
         </article-meta>
       </front>
@@ -1927,3 +1926,7 @@ def test_progressive_retrieval_cli_json_and_payload_bounds(tmp_path, monkeypatch
     assert 1 <= leg_data["count"] <= 2
     assert sum(len(r["text"]) for r in leg_data["results"]) <= 150
     assert all("citation_handle" in r for r in leg_data["results"])
+    evidence = [r for r in leg_data["results"] if r["pmcid"] == "PMC555001"]
+    assert evidence and all(r["retracted"] and "research" in r["types"] for r in evidence)
+    packed = _ok(litkit(ws, "KRAS G12C", "--no-llm", "--limit", "2"))
+    assert "RETRACTED" in packed.stdout

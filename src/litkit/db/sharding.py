@@ -15,7 +15,8 @@ from litkit.concurrent.locking import FileLock
 from litkit.db.connection import commit_transaction, rollback_transaction
 from litkit.db.handoff import consumed_output, finish_handoff, merged_checkpoints, readable_database, staged_shards, verify_checkpoint_revision, verify_output_markers
 from litkit.db.publication import unpublished_shards
-from litkit.db.queries import available_citation_ids
+from litkit.db.queries import available_citation_ids, consolidate_owners, linked_owners, record_citation_link
+from litkit.db.normalization import normalize_doi
 from litkit.db.schema import (
     DEFAULT_STAGE1_MODE,
     ensure_in_index_columns,
@@ -225,9 +226,10 @@ def _merge_revised_papers(conn, shard, mapping, since):
     c_cols_bare = optional_chunk_columns(conn, shard, alias="")
     inserted = 0
     revisions = conn.execute(f"""
-        SELECT m.main_pid, p.id, dest.doc_id, p.pmid, p.pmcid, p.title, p.abstract,
+        SELECT m.history_only, m.new_alias, p.doc_id, m.main_pid, p.id, dest.doc_id, p.pmid, p.pmcid, p.title, p.abstract,
                {p_cols['source_path']}, {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']}, {p_cols['references_json']},
                {p_cols['license']}, {p_cols['license_url']}, {p_cols['build_member']},
+               {p_cols['publication_source']}, {p_cols['article_type']}, {p_cols['publication_types']}, {p_cols['retracted']},
                COALESCE(p.embedding_text, (SELECT c.text FROM {shard}.chunks c
                           WHERE c.paper_id=p.id AND c.ord=-1 ORDER BY c.id DESC LIMIT 1))
         FROM {shard}.papers p JOIN {mapping} m ON m.shard_pid=p.id
@@ -238,6 +240,7 @@ def _merge_revised_papers(conn, shard, mapping, since):
         ORDER BY m.main_pid, (SELECT MAX(c.id) FROM {shard}.chunks c WHERE c.paper_id=p.id)
     """, (since,))
     for (
+        history_only, new_alias, source_doc,
         main_id,
         local_id,
         doc_id,
@@ -252,21 +255,48 @@ def _merge_revised_papers(conn, shard, mapping, since):
         journal,
         references_json,
         license_name, license_url, build_member,
+        publication_source, article_type, publication_types, retracted,
         embedding_text,
     ) in revisions:
-        pmid, pmcid = available_citation_ids(doc_id, pmid, pmcid, conn)
+        if (history_only or new_alias) and doi and not (pmid and pmcid):
+            # A preceding alias in this ordered batch may just have supplied
+            # the DOI. Check the current row before accepting another value.
+            known_pmid, known_pmcid, known_doi = conn.execute(
+                "SELECT pmid,pmcid,doi FROM papers WHERE id=?", (main_id,)
+            ).fetchone()
+            if known_pmid and known_pmcid and known_doi and normalize_doi(doi) != normalize_doi(known_doi):
+                raise ValueError(
+                    f"Conflicting citation metadata for PMID {known_pmid}, PMCID {known_pmcid}: "
+                    f"{source_doc} has DOI {doi}, while {doc_id} has DOI {known_doi}."
+                )
         conn.execute("INSERT OR IGNORE INTO merged_paper_revisions(paper_id) VALUES (?)", (main_id,))
+        if history_only:
+            # Import any citation fields the bridge lacked but preserve its text,
+            # passages, and bibliography. The files mapping below retains the archive.
+            conn.execute("""UPDATE papers SET doi=COALESCE(NULLIF(doi,''),?),
+                year=COALESCE(year,?), authors=COALESCE(NULLIF(authors,''),?),
+                journal=COALESCE(NULLIF(journal,''),?) WHERE id=?""",
+                (doi, year, authors, journal, main_id))
+            continue
+        pmid, pmcid = available_citation_ids(doc_id, pmid, pmcid, conn)
+        # Status belongs to the revision supplying the text. A legacy
+        # revision has unknown status and cannot authorize an earlier sidecar.
         conn.execute("""
             UPDATE papers SET in_index=CASE WHEN COALESCE(embedding_text,
                 (SELECT text FROM chunks WHERE paper_id=:id AND ord=-1 ORDER BY id DESC LIMIT 1)
             ) IS :input THEN in_index ELSE 0 END,
-                title=:title, abstract=:abstract, source_path=:source, embedding_text=:input, references_json=:refs, license=:license, license_url=:url, build_member=:member,
+                title=:title, abstract=:abstract, source_path=:source, embedding_text=:input, references_json=:refs,
+                license=:license, license_url=:url, build_member=:member,
+                publication_source=:publication_source, article_type=:article_type,
+                publication_types=:types, retracted=:retracted,
                 doi=COALESCE(NULLIF(:doi,''), doi),
                 year=COALESCE(:year, year),
                 authors=COALESCE(NULLIF(:authors,''), authors),
                 journal=COALESCE(NULLIF(:journal,''), journal),
                 pmid=COALESCE(NULLIF(pmid,''), :pmid), pmcid=COALESCE(NULLIF(pmcid,''), :pmcid) WHERE id=:id
-        """, {"title": title, "abstract": abstract, "source": source_path, "input": embedding_text, "refs": references_json, "license": license_name, "url": license_url, "member": build_member,
+        """, {"title": title, "abstract": abstract, "source": source_path, "input": embedding_text, "refs": references_json,
+              "license": license_name, "url": license_url, "member": build_member,
+              "publication_source": publication_source, "article_type": article_type, "types": publication_types, "retracted": retracted,
               "doi": doi, "year": year, "authors": authors, "journal": journal,
               "id": main_id, "pmid": pmid, "pmcid": pmcid})
         inserted += conn.execute(f"""
@@ -380,11 +410,12 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                 # Insert papers that don't already exist (by doc_id)
                 main_cur.execute(f"""
                     INSERT OR IGNORE INTO papers(
-                        doc_id, pmid, pmcid, doi, year, authors, journal, title, abstract, source_path, embedding_text, references_json, license, license_url, build_member, in_index
+                        doc_id, pmid, pmcid, doi, year, authors, journal, title, abstract, source_path, embedding_text, references_json, license, license_url, build_member, publication_source, article_type, publication_types, retracted, in_index
                     )
                     SELECT p.doc_id, p.pmid, p.pmcid, {p_cols['doi']}, {p_cols['year']}, {p_cols['authors']}, {p_cols['journal']},
                            p.title, p.abstract, {source_path}, {embedding_text}, {p_cols['references_json']},
-                           {p_cols['license']}, {p_cols['license_url']}, {p_cols['build_member']}, 0
+                           {p_cols['license']}, {p_cols['license_url']}, {p_cols['build_member']},
+                           {p_cols['publication_source']}, {p_cols['article_type']}, {p_cols['publication_types']}, {p_cols['retracted']}, 0
                     FROM {shard_alias}.papers p
                     WHERE p.doc_id IS NOT NULL
                       AND p.doc_id != ''
@@ -393,12 +424,28 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                       )
                 """)
                 
+                # A newly supplied pair may bridge two previously independent
+                # main rows. This merge transaction also journals their vector IDs.
+                bridges = main_cur.execute(f"""
+                    SELECT s.pmid,s.pmcid,{p_cols['doi'].replace('p.', 's.')}
+                    FROM {shard_alias}.papers s
+                    LEFT JOIN papers a ON a.pmid=s.pmid AND a.pmid<>''
+                    LEFT JOIN papers b ON b.pmcid=s.pmcid AND b.pmcid<>''
+                    WHERE s.pmid<>'' AND s.pmcid<>'' AND a.id IS NOT b.id
+                """).fetchall()
+                for pmid, pmcid, doi in bridges:
+                    owners, new_link = linked_owners(main_cur, pmid, pmcid, doi)
+                    if len(owners) == 2:
+                        consolidate_owners(main_cur, owners, queue_vectors=True)
+                    if new_link:
+                        record_citation_link(main_cur, owners[0][0])
+
                 # 2) BULK MERGE CHUNKS
                 # Create temp table to map shard paper_id -> main paper_id
                 main_cur.execute(f"DROP TABLE IF EXISTS {temp_map_table}")
                 main_cur.execute(f"""
                     CREATE TEMP TABLE {temp_map_table} (
-                        shard_pid INTEGER PRIMARY KEY, main_pid INTEGER NOT NULL, new_alias INTEGER DEFAULT 0
+                        shard_pid INTEGER PRIMARY KEY, main_pid INTEGER NOT NULL, new_alias INTEGER DEFAULT 0, history_only INTEGER DEFAULT 0
                     )
                 """)
                 main_cur.execute(f"""
@@ -419,7 +466,26 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                         raise RuntimeError(f"Cannot verify overlapping article {path} in {shard_db.name}. "
                                            "Rebuild this shard from the original archives before merging.")
                     known = main_cur.execute("SELECT 1 FROM files WHERE path=? AND paper_id=?", (path, main_id)).fetchone()
-                    main_cur.execute(f"INSERT INTO {temp_map_table} VALUES (?, ?, ?)", (local_id, main_id, not known))
+                    main_cur.execute(f"INSERT INTO {temp_map_table}(shard_pid,main_pid,new_alias) VALUES (?, ?, ?)", (local_id, main_id, not known))
+
+                linked_source = main_cur.execute(
+                    f"SELECT 1 FROM {shard_alias}.sqlite_master WHERE name='paper_citation_links'"
+                ).fetchone()
+                unlinked = ""
+                if linked_source:
+                    main_cur.execute("CREATE TABLE IF NOT EXISTS paper_citation_links (paper_id INTEGER PRIMARY KEY)")
+                    main_cur.execute(f"""INSERT OR IGNORE INTO paper_citation_links
+                        SELECT m.main_pid FROM {shard_alias}.paper_citation_links l
+                        JOIN {temp_map_table} m ON m.shard_pid=l.paper_id""")
+                    unlinked = f"AND shard_pid NOT IN (SELECT paper_id FROM {shard_alias}.paper_citation_links)"
+                if main_cur.execute("SELECT 1 FROM sqlite_master WHERE name='paper_citation_links'").fetchone():
+                    # An independently queued partial record cannot displace a published
+                    # bridge. Later producers that observed the link may revise it.
+                    main_cur.execute(f"""UPDATE {temp_map_table} SET history_only=1
+                        WHERE main_pid IN (SELECT paper_id FROM paper_citation_links)
+                        AND shard_pid IN (SELECT id FROM {shard_alias}.papers
+                                          WHERE NULLIF(pmid,'') IS NULL OR NULLIF(pmcid,'') IS NULL)
+                        {unlinked}""")
 
                 # Insert chunks with remapped paper_id
                 main_cur.execute("CREATE TABLE IF NOT EXISTS merged_paper_revisions (paper_id INTEGER PRIMARY KEY)")
@@ -428,7 +494,7 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                     SELECT pm.main_pid, c.ord, c.text, {page}, {section}, {optional_chunk_columns(main_conn, shard_alias)['cited_refs']}, 0
                     FROM {shard_alias}.chunks c
                     JOIN {temp_map_table} pm ON pm.shard_pid = c.paper_id
-                    WHERE NOT pm.new_alias AND pm.main_pid NOT IN (SELECT paper_id FROM merged_paper_revisions)
+                    WHERE NOT pm.history_only AND NOT pm.new_alias AND pm.main_pid NOT IN (SELECT paper_id FROM merged_paper_revisions)
                     AND NOT EXISTS (
                         SELECT 1 FROM chunks mc 
                         WHERE mc.paper_id = pm.main_pid AND mc.ord = c.ord
@@ -442,6 +508,19 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                     chunks_merged += _merge_revised_papers(
                         main_conn, shard_alias, temp_map_table, previous.get("segment_sequence", 0)
                     )
+                    if main_cur.execute(
+                        f"SELECT 1 FROM {shard_alias}.sqlite_master WHERE name='publication_refreshes'"
+                    ).fetchone():
+                        # Detached producers may have only a metadata change for
+                        # a paper already merged into the main DB. Only the
+                        # latest archive's member owns its publication metadata.
+                        main_cur.execute(f"""
+                            UPDATE papers AS p
+                            SET article_type=r.article_type, publication_types=r.types, retracted=r.retracted
+                            FROM {shard_alias}.publication_refreshes r
+                            JOIN files f ON f.path=r.path
+                            WHERE p.id=f.paper_id AND p.publication_source=r.source AND r.sequence>?
+                        """, (previous.get("segment_sequence", 0),))
                 
                 # 3) BULK MERGE FILES
                 # Insert/replace files with remapped paper_id
@@ -452,6 +531,12 @@ def _merge_locked_shards(main_conn, shard_dbs, delete_after_merge, to_record):
                     JOIN {temp_map_table} pm ON pm.shard_pid = sf.paper_id
                 """)
                 
+                if main_cur.execute(f"SELECT 1 FROM {shard_alias}.sqlite_master WHERE name='paper_doc_aliases'").fetchone():
+                    main_cur.execute("CREATE TABLE IF NOT EXISTS paper_doc_aliases (doc_id TEXT PRIMARY KEY, paper_id INTEGER NOT NULL)")
+                    main_cur.execute(f"""INSERT OR REPLACE INTO paper_doc_aliases
+                        SELECT a.doc_id, m.main_pid FROM {shard_alias}.paper_doc_aliases a
+                        JOIN {temp_map_table} m ON m.shard_pid=a.paper_id""")
+
                 # Drop temp table immediately after use
                 main_cur.execute(f"DROP TABLE IF EXISTS {temp_map_table}")
 
