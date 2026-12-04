@@ -154,6 +154,7 @@ def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=No
         return fetch_article(identifier)
 
     with readable_database(release / "mapping.sqlite3") as mapping:
+        articles.prepare_shared_editions(mapping)
         for rank, (cid, score) in enumerate(zip(ids, scores, strict=True)):
             row = mapping.execute(
                 """SELECT p.paper_id,p.ord,p.digest,a.current_file,a.metadata FROM passages p
@@ -168,7 +169,9 @@ def search_vectors(release, query, *, cache, limit=10, mode="semantic", fetch=No
         available = []
         for pid, hits in by_paper.items():
             metadata = json.loads(hits[0][-1])
-            settings = articles.settings_for_article(mapping, pid, configs)
+            settings = articles.settings_for_article(
+                pid, articles.article_sources(mapping, pid), configs
+            )
             try:
                 by_ord = verified_hits(
                     download, mapping, pid, metadata, settings, manifest, cache, hits

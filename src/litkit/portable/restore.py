@@ -71,6 +71,9 @@ class Rebuild:
             CREATE UNIQUE INDEX temp.owner_pmcid ON owners(pmcid) WHERE pmcid IS NOT NULL;
             CREATE TEMP TABLE picked(pid INTEGER PRIMARY KEY, priority INTEGER, verified INTEGER,
                                      uri TEXT, content_sha BLOB);
+            CREATE TEMP TABLE shared(pid INTEGER PRIMARY KEY, source TEXT, member TEXT, uri TEXT,
+                                     metadata TEXT, size INTEGER DEFAULT 0, mtime REAL DEFAULT 0);
+            CREATE INDEX temp.shared_location ON shared(source,member);
         """
         )
         db.executemany(
@@ -84,6 +87,15 @@ class Rebuild:
             ),
         )
         db.execute(SOURCE_SCHEMA)
+        articles.prepare_shared_editions(mapping)
+        db.executemany(
+            "INSERT INTO shared(pid,source,member,uri,metadata) VALUES (?,?,?,?,?)",
+            mapping.execute(
+                """SELECT a.id,e.source,e.member,a.current_file,a.metadata FROM shared_editions e
+                   JOIN articles a ON a.id=e.paper_id"""
+            ),
+        )
+        self.has_shared_editions = db.execute("SELECT 1 FROM shared LIMIT 1").fetchone() is not None
 
     def resolve(self, name, member, meta, content_sha, unchanged):
         """A citation ID follows a renamed member; a reused filename cannot steal another ID."""
@@ -94,15 +106,42 @@ class Rebuild:
                FROM files f JOIN articles a ON a.id=f.paper_id WHERE source=? AND member=?""",
             (name, member),
         ).fetchone()
-        if unchanged or (
+        registered = (match[0], match[1], True) if match else None
+        if unchanged and not self.has_shared_editions:
+            return registered
+        if (
             match
             and match[1] == 4
             and json.loads(match[3]).get("publication_source")
             == publication_source(match[2], content_sha).hex()
         ):
+            return registered
+        shared = {}
+        if self.has_shared_editions:
+            for pid, uri, value in self.db.execute(
+                "SELECT pid,uri,metadata FROM shared WHERE source=? AND member=?", (name, member)
+            ):
+                metadata = json.loads(value)
+                fingerprint = metadata.get("publication_source")
+                if fingerprint and fingerprint == publication_source(uri, content_sha).hex():
+                    return pid, 4, match is None
+                shared[pid] = metadata
+            if unchanged:
+                # Legacy workspaces may lack raw XML fingerprints. Require both
+                # a matching citation and the entire published set of text hashes.
+                for pid, metadata in shared.items():
+                    identifiers = [(meta.get(key), metadata.get(key)) for key in ("pmcid", "pmid")]
+                    if (
+                        not metadata.get("publication_source")
+                        and any(a and a == b for a, b in identifiers)
+                        and not any(a and b and a != b for a, b in identifiers)
+                        and articles.verified_article(self.mapping, pid, meta, self.settings[name])
+                    ):
+                        return pid, 4, match is None
+        if unchanged:
             # The release records the actual owner of every included member. A
             # repeated filename can have an earlier or skipped, unrelated citation.
-            return match[:2] if match else None
+            return registered
         pmid, pmcid = meta.get("pmid") or None, meta.get("pmcid") or None
         owners = self.db.execute(
             "SELECT pid,pmid,pmcid FROM owners WHERE pmid=? OR pmcid=?", (pmid, pmcid)
@@ -131,8 +170,10 @@ class Rebuild:
             self.next_paper += 1
             self.db.execute("INSERT INTO owners VALUES(?,?,?)", (pmid, pmcid, pid))
         if match and match[0] == pid:
-            return match[:2]
-        return pid, 1
+            return registered
+        if pid in shared:
+            return pid, 4, match is None
+        return pid, 1, True
 
     def ingest(
         self,
@@ -152,12 +193,17 @@ class Rebuild:
             owner = self.resolve(name, member, meta, content_sha, unchanged)
             if owner is None:
                 return
-            pid, priority = owner
+            pid, priority, register_file = owner
         else:
             pid, priority = cached_pid, 4
-        registered = self.db.execute(
-            "INSERT OR IGNORE INTO files VALUES(?,?,?,?)", (uri, size, mtime, pid)
-        )
+            file_owner = self.mapping.execute(
+                "SELECT paper_id FROM files WHERE source=? AND member=?", (name, member)
+            ).fetchone()
+            register_file = file_owner is None or file_owner[0] == pid
+        if register_file:
+            registered = self.db.execute(
+                "INSERT OR IGNORE INTO files VALUES(?,?,?,?)", (uri, size, mtime, pid)
+            )
         previous = self.db.execute(
             "SELECT priority,verified,uri,content_sha FROM picked WHERE pid=?", (pid,)
         ).fetchone()
@@ -187,7 +233,7 @@ class Rebuild:
             return
         rank = (priority, verified)
         earlier_owner = None
-        if not registered.rowcount:
+        if register_file and not registered.rowcount:
             earlier_owner = self.db.execute(
                 """SELECT f.paper_id,p.priority,p.verified,p.uri FROM files f
                    LEFT JOIN picked p ON p.pid=f.paper_id WHERE f.path=? AND f.paper_id<>?""",
@@ -213,7 +259,10 @@ class Rebuild:
             "INSERT OR REPLACE INTO picked VALUES(?,?,?,?,?)",
             (pid, priority, verified, uri, content_sha),
         )
-        self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", (uri, size, mtime, pid))
+        if register_file:
+            self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?)", (uri, size, mtime, pid))
+        else:
+            self.db.execute("UPDATE shared SET size=?,mtime=? WHERE pid=?", (size, mtime, pid))
         if earlier_owner:
             self.reassigned_file = True
         previous_doc = None
@@ -344,7 +393,9 @@ class Rebuild:
             # A repeated filename may have temporarily supplied an unrelated
             # article before we saw the verified edition. Retain its genuine aliases.
             self.db.execute(
-                "CREATE TEMP TABLE unowned AS SELECT id FROM papers EXCEPT SELECT paper_id FROM files"
+                """CREATE TEMP TABLE unowned AS SELECT id FROM papers EXCEPT SELECT paper_id FROM files
+                   EXCEPT SELECT e.pid FROM shared e JOIN picked p ON p.pid=e.pid
+                         WHERE p.priority=4 AND p.verified>=2"""
             )
             self.db.execute("DELETE FROM chunks WHERE paper_id IN (SELECT id FROM unowned)")
             self.db.execute("DELETE FROM papers WHERE id IN (SELECT id FROM unowned)")
@@ -369,7 +420,8 @@ class Rebuild:
             metadata = json.loads(row[0])
             if self.db.execute("SELECT 1 FROM picked WHERE pid=?", (pid,)).fetchone():
                 continue
-            config = articles.settings_for_article(self.mapping, pid, self.settings)
+            locations = articles.article_sources(self.mapping, pid)
+            config = articles.settings_for_article(pid, locations, self.settings)
             complete = None
             invalid = False
             primary = articles.cache_path(cache, self.manifest, pid)
@@ -401,11 +453,7 @@ class Rebuild:
                     self.report["invalid_cached_papers"].append(pid)
                 continue
             meta, content_sha = complete
-            name, member = self.mapping.execute(
-                """SELECT f.source,f.member FROM files f JOIN articles a ON a.id=f.paper_id
-                WHERE a.id=? ORDER BY (f.original=a.current_file) DESC,f.original LIMIT 1""",
-                (pid,),
-            ).fetchone()
+            name, member = locations[0]
             uri = f"tar://{safe_path(root,name)}!/{member}"
             self.ingest(name, member, uri, 0, 0, meta, config, content_sha, cached_pid=pid)
             self.report["cached_papers"].append(pid)
@@ -422,6 +470,12 @@ class Rebuild:
 
     def finish(self, release, paths):
         self.db.execute("DELETE FROM files WHERE paper_id NOT IN (SELECT id FROM papers)")
+        if self.has_shared_editions:
+            # A cached paper can be the only available occurrence of a shared path.
+            self.db.execute(
+                """INSERT OR IGNORE INTO files SELECT p.build_member,e.size,e.mtime,p.id FROM shared e
+                   JOIN papers p ON p.id=e.pid ORDER BY e.pid"""
+            )
         for table, original in (("papers", "articles"), ("chunks", "passages")):
             # Compare sorted streams in SQLite; no corpus-sized Python dictionaries.
             missing = self.report["missing_" + table]

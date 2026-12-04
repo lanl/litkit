@@ -475,6 +475,7 @@ def test_on_demand_combines_verified_hits_from_both_records_and_caches_each(tmp_
     single = search_vectors(release, query, limit=1, **options)
     assert not single["unavailable"] and [p["text"] for p in single["passages"]] == [query]
     assert calls == ["PMC31", "718"]
+
     result = search_vectors(release, query, limit=20, **options)
     assert not result["unavailable"]
     assert {p["ord"] for p in result["passages"]} == {-1, 0, 1, 2, 3}
@@ -493,6 +494,125 @@ def test_on_demand_combines_verified_hits_from_both_records_and_caches_each(tmp_
             )
     assert search_vectors(release, query, limit=20, **options) == result
     assert calls == ["PMC31", "718"]
+
+
+@pytest.mark.parametrize(
+    ("licenses", "older_catalog"), [([], False), (["CC-BY-4.0"], False), ([], True)]
+)
+def test_two_published_papers_keep_editions_at_the_same_member(
+    tmp_path, monkeypatch, licenses, older_catalog
+):
+    import json
+
+    from test_build_and_query import _ok, litkit
+
+    from conftest import FakeEmbedder
+    from litkit.portable import articles
+    from litkit.portable.restore import rebuild_from_vectors
+    from litkit.portable.search import search_vectors
+
+    sources, workspace = tmp_path / "sources", tmp_path / "original"
+    sources.mkdir()
+
+    def xml(identifier, title, license_code):
+        return licensed_article(
+            identifier, title, license_code, ("Findings from " + title + ". ") * 50
+        )
+
+    first = xml("PMC111", "Second edition A", "by")
+    second = xml("PMC222", "Third edition of B here", "by-nc")
+    write_tar(
+        sources / "old.tar",
+        {"a.xml": xml("PMC111", "Old A", "by"), "b.xml": xml("PMC222", "Old B", "by-nc")},
+    )
+    _ok(
+        litkit(
+            workspace,
+            "--build-only",
+            "--faiss-writer",
+            "--tar-dir",
+            str(sources),
+            "--papers-index",
+            "flat",
+            "--chunks-index",
+            "flat",
+        )
+    )
+    write_tar(sources / "revisions.tar", [("same.xml", first), ("same.xml", second)])
+    _ok(
+        litkit(
+            workspace,
+            "--build-only",
+            "--faiss-writer",
+            "--tar-dir",
+            str(sources),
+            "--papers-index",
+            "flat",
+            "--chunks-index",
+            "flat",
+            "--chunk-target-chars",
+            "500",
+        )
+    )
+    with closing(sqlite3.connect(workspace / "sqlite/litkit.sqlite3")) as db:
+        if older_catalog:
+            db.execute("UPDATE papers SET publication_source=NULL")
+            db.commit()
+        published = db.execute(
+            "SELECT id,pmcid,title,build_member FROM papers ORDER BY id"
+        ).fetchall()
+        assert len(published) == 2 and published[0][3] == published[1][3]
+        assert db.execute(
+            "SELECT paper_id FROM files WHERE path=?", (published[0][3],)
+        ).fetchone() == (published[1][0],)
+    expected = published[:1] if licenses else published
+    release, restored = tmp_path / "release", tmp_path / "restored"
+    manifest = export_vectors(workspace, release, licenses=licenses, settings=MODELS)
+    if older_catalog:
+        with closing(sqlite3.connect(release / "mapping.sqlite3")) as mapping:
+            mapping.execute("DROP TABLE shared_editions")
+            mapping.commit()
+        manifest["checksums"]["mapping.sqlite3"] = file_hash(release / "mapping.sqlite3")
+        (release / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert {s["name"] for s in manifest["sources"]} == {"old.tar", "revisions.tar"}
+    monkeypatch.setattr(
+        articles, "load_model", lambda *_: pytest.fail("unchanged members loaded a model")
+    )
+    assert not any(rebuild_from_vectors(release, sources, restored).values())
+    for kind in ("papers", "chunks"):
+        assert file_hash(release / f"{kind}.faiss") == file_hash(restored / f"indices/{kind}.faiss")
+    with closing(sqlite3.connect(restored / "sqlite/litkit.sqlite3")) as db:
+        assert (
+            db.execute("SELECT id,pmcid,title,build_member FROM papers ORDER BY id").fetchall()
+            == expected
+        )
+        assert db.execute(
+            "SELECT paper_id FROM files WHERE path=?", (published[0][3],)
+        ).fetchone() == (expected[-1][0],)
+    write_tar(
+        sources / "revisions.tar", [("same.xml", first), ("same.xml", second), ("note.txt", "new")]
+    )
+    drifted = tmp_path / "drifted"
+    drift = rebuild_from_vectors(release, sources, drifted)
+    assert drift.pop("changed_sources") == ["revisions.tar"] and not any(drift.values())
+    monkeypatch.setattr(articles, "load_model", lambda *_: FakeEmbedder())
+    options = dict(
+        cache=tmp_path / "cache",
+        limit=20,
+        fetch=lambda i: (first if i == "PMC111" else second).encode(),
+    )
+    hits = search_vectors(release, "findings", **options)
+    assert not hits["unavailable"] and {h["pmcid"] for h in hits["passages"]} == {
+        r[1] for r in expected
+    }
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    recovered = tmp_path / "from-cache"
+    report = rebuild_from_vectors(release, empty, recovered, cache=options["cache"])
+    assert sorted(report["cached_papers"]) == [r[0] for r in expected]
+    assert file_hash(release / "chunks.faiss") == file_hash(recovered / "indices/chunks.faiss")
+    exported_again = export_vectors(recovered, tmp_path / "from-cache-release", settings=MODELS)
+    assert [source["name"] for source in exported_again["sources"]] == ["revisions.tar"]
 
 
 def test_pmids_without_pmc_full_text_can_be_fetched_and_cached(tmp_path, monkeypatch):

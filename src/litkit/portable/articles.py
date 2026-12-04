@@ -36,13 +36,32 @@ def license_allowed(meta, manifest):
     return not manifest["licenses"] or (meta.get("license") or "unknown") in manifest["licenses"]
 
 
-def settings_for_article(mapping, paper_id, sources):
+def prepare_shared_editions(mapping):
+    # Earlier releases only recorded the final owner of each member name.
+    if not mapping.execute("SELECT 1 FROM sqlite_master WHERE name='shared_editions'").fetchone():
+        mapping.execute(
+            """CREATE TEMP VIEW IF NOT EXISTS shared_editions AS
+               SELECT a.id AS paper_id,f.source,f.member FROM articles a JOIN files f
+               ON f.original=a.current_file WHERE a.id<>f.paper_id"""
+        )
+
+
+def article_sources(mapping, paper_id):
     rows = mapping.execute(
-        """SELECT DISTINCT f.source FROM files f JOIN articles a ON a.id=f.paper_id
-           WHERE a.id=? AND (a.current_file IS NULL OR a.current_file=f.original)""",
+        """SELECT f.source,f.member FROM files f JOIN articles a ON a.id=f.paper_id
+           WHERE a.id=? AND (a.current_file IS NULL OR a.current_file=f.original) ORDER BY f.original""",
         (paper_id,),
+    ).fetchall()
+    return (
+        rows
+        or mapping.execute(
+            "SELECT source,member FROM shared_editions WHERE paper_id=?", (paper_id,)
+        ).fetchall()
     )
-    options = [sources[name] for (name,) in rows]
+
+
+def settings_for_article(paper_id, locations, sources):
+    options = [sources[name] for name, _ in locations]
     if not options or any(config != options[0] for config in options[1:]):
         raise ValueError(f"Cannot determine unique build settings for paper {paper_id}")
     return options[0]
