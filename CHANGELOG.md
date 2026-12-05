@@ -6,19 +6,29 @@ internal versions are summarized under 0.3.33.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-04
+
 ### Added
-- Index individual PMID records in PubMed baseline XML gzip files and multi-record tar members. Abstract-only papers remain searchable alongside PMC OA full text. (#73)
-- Restore released FAISS files on CPU with verified passage IDs, or fetch matching PMC full text and PubMed abstracts on demand. (#65)
+- Index individual PMID records in PubMed baseline XML gzip files and multi-record tar members. Abstract-only papers are searchable alongside PMC OA full text. (#73)
+- `litkit rebuild-from-vectors` restores a searchable workspace from a vector release on CPU, keeping the released vectors for unchanged text and re-embedding only changed or new inputs. `litkit search-vectors` searches a release before the archives are downloaded, fetching matching PMC full text and PubMed abstracts on demand and checking each passage against its recorded hash. (#65)
 - `litkit export-vectors` writes FAISS indexes, text hashes, source checksums, model revisions and per-paper attribution. Use `--license` to select licenses. (#65)
-- Paper and passage results report publication type and retraction status. Search with repeatable `--type` and `--exclude-type` filters. (#58)
+- Paper and passage results report publication type and retraction status. Search with repeatable `--type` and `--exclude-type` filters. Builds read types from JATS and PubMed records, and from a text-fetch workspace manifest given with `--publication-manifest`. (#58)
 - `litkit build-fts` indexes passage text for exact search. The optional index stays current through updates, rebuilds and shard merges. (#56)
+- LitKit indexes JATS bibliographies and links passage-level citation markers to their original references. (#63)
+- Each retrieved passage carries an `evidence_handle` derived from the passage's complete stored text. `chunk-context` and `get-paper` check a saved handle and return `stale_handle` (exit 5) when the text changed, with a replacement handle when the passage moved. The Python APIs raise `StaleHandleError`. (#62)
+- With `TRANSFORMERS_USE_SAFE_TENSORS=1`, both embedding loaders and pooled workers require local safetensors weights. The pool reports worker startup failures and unexpected exits. (#64)
+- `scripts/verify_index.py` checks a workspace's FAISS indexes against its SQLite database without changing anything, and reports duplicate or missing vectors, duplicate chunks and papers that share a DOI. (#68)
+
+### Changed
+- On macOS, LitKit pins OpenMP and MKL to one thread before loading FAISS and torch, and sets torch and FAISS to one thread when imported into a running program, including when the shell requests more. In 0.4.0 a thread count set in the environment took precedence. (#53)
+- Rebuild an existing workspace to record publication types, licenses and citation links for papers indexed earlier. An exact-search index built by 0.4.0's `build_chunks_fts()` is no longer used; run `litkit build-fts` to replace it, and until then exact search scans the passages. (#56, #58, #63)
 
 ### Fixed
 - Concurrent SQLite opens wait for a WAL mode switch up to the configured busy timeout. (#52)
-- macOS builds and queries pin OpenMP and MKL to one thread before loading FAISS and torch, including when the shell requests more. (#53)
 - Lexical retrieval skips common words capitalized for emphasis, including ROLE, DOSE and LOW. (#39)
 - Reappearing papers retain one current metadata record, set of passages and FAISS vector across writer builds, updates and restarts. (#7)
 - A later archive linking a PMID and PMCID consolidates the paper records and their file history. Conflicting identifiers or DOIs are reported for review. (#42)
+- A DOI or filename shared by several records returns `ambiguous_identifier` (exit 5) with two candidate `paper:N` handles instead of opening one of them. The Python APIs raise `AmbiguousIdentifierError`. Search results fall back to a numeric paper handle when a file handle would match several records. (#61)
 
 ## [0.4.0] - 2026-12-03
 

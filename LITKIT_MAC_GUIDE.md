@@ -81,7 +81,7 @@ If you received LitKit as a ZIP file:
 
 ```bash
 # 1. Extract the archive
-unzip litkit-v0.4.0.zip
+unzip litkit-v0.5.0.zip
 cd litkit
 
 # 2. Install all dependencies (uv.lock ensures correct versions)
@@ -109,7 +109,7 @@ uv run litkit --version
 
 ```bash
 uv run litkit --version
-# Should output: litkit 0.4.0
+# Should output: litkit 0.5.0
 
 # Verify MPS is available (Apple Silicon)
 uv run python -c "import torch; print('MPS:', torch.backends.mps.is_available())"
@@ -329,7 +329,7 @@ For development and testing, use `test_build.sh`:
 ### Expected Output
 
 ```
-[version] litkit 0.4.0
+[version] litkit 0.5.0
 [device] using mps              # or cpu on Intel Macs
 [paths] using workspace/tar_shards as source directory for tar shards
 [paths] using /path/to/litkit/workspace as writable directory
@@ -662,7 +662,7 @@ Before relying on LLM answers, use `--no-llm` to verify the right papers/chunks 
 
 ```bash
 # 1. Extract and install
-unzip litkit-v0.4.0.zip && cd litkit
+unzip litkit-v0.5.0.zip && cd litkit
 uv sync
 
 # 2. Download embedding models (once)
@@ -702,4 +702,4 @@ uv run litkit "What is the main finding?" \
 
 ---
 
-*LitKit v0.4.0 — Air-gapped RAG for Scientific Literature*
+*LitKit v0.5.0 — Air-gapped RAG for Scientific Literature*
