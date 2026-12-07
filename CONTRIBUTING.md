@@ -46,8 +46,8 @@ endpoint returns up to 250 commits. Check additional commits and
 ## Development setup
 
 LitKit uses [uv](https://docs.astral.sh/uv/) and supports Python 3.12 on macOS
-(Apple Silicon), Linux (aarch64), and Windows x64 (CPU). Install LitKit with the development tools
-(ruff, black, mypy, pytest):
+(Apple Silicon), Linux (aarch64 and x86_64), and Windows x64. Install LitKit
+with the development tools (ruff, black, mypy, pytest):
 
 ```sh
 git clone https://github.com/lanl/litkit.git
@@ -64,14 +64,17 @@ current.
 
 ## Checks
 
+Every pull request and push to `main` runs Ruff and Black on each changed
+`.py` and `.pyi` file. Both tools check the whole file using `pyproject.toml`.
+To run the same checks locally on your committed branch changes:
+
 ```sh
-uv run ruff check src/
-uv run black --check src/
+uv run python ci/lint_changed.py "$(git merge-base origin/main HEAD)"
 ```
 
-Both are configured in `pyproject.toml`. Older code doesn't pass yet, so keep
-your changes clean and don't reformat files you aren't otherwise changing:
-unrelated churn makes a pull request hard to review.
+The four `Tests` jobs (Linux ARM64, Linux x86_64, macOS ARM64 and Windows x64)
+each check the lockfile with `uv sync --locked`, lint the changed files, and
+run the default suite. All four are required checks for `main`.
 
 ## Testing
 
@@ -111,7 +114,7 @@ marker is an error.
 
 `tests/integration/` runs the real CLI in a subprocess with the fake embedders
 (`run_litkit_fake.py`): a build of the tiny corpus, `--update`, and a query.
-The Windows CI job also runs `uv run pytest -m slow tests/integration/test_cpu_install.py`.
+The Windows and Linux x86_64 CI jobs also run `uv run pytest -m slow tests/integration/test_cpu_install.py`.
 It builds and queries through the installed CLI with tiny local transformer weights on CPU.
 
 A test for a known, unfixed bug is marked

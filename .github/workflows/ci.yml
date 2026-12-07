@@ -19,12 +19,17 @@ jobs:
         include:
           - platform: Linux ARM64
             runner: ubuntu-24.04-arm
+          - platform: Linux x86_64
+            runner: ubuntu-24.04
           - platform: macOS ARM64
             runner: macos-15
           - platform: Windows x64
             runner: windows-2022
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           version: "0.8.8"
@@ -35,8 +40,15 @@ jobs:
         if: runner.os == 'Windows'
         run: uv sync --locked --no-install-project --no-build
       - run: uv sync --locked --no-editable
+      - name: Lint changed Python files with Ruff and Black
+        env:
+          # The default PR checkout is the test merge. Its first parent is the
+          # base it was merged into. A push can contain more than one commit.
+          LINT_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        shell: bash
+        run: uv run --no-sync python ci/lint_changed.py "$LINT_BASE"
       - run: uv run --no-sync litkit --version
       - run: uv run --no-sync pytest
       - name: Build and reopen an index with the installed CPU embedders
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' || matrix.platform == 'Linux x86_64'
         run: uv run --no-sync pytest -m slow tests/integration/test_cpu_install.py
