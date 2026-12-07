@@ -1,6 +1,7 @@
 """Build and reopen a CPU index with the installed CLI and offline transformer weights."""
 
 import os
+import platform
 import subprocess
 import sys
 from importlib.metadata import requires
@@ -12,21 +13,24 @@ from packaging.requirements import Requirement
 from conftest import jats, write_tar
 
 
-@pytest.mark.parametrize("platform", ["win32", "darwin"])
-def test_laptop_wheel_requires_torch_for_specter2_weights(platform):
+@pytest.mark.parametrize(
+    ("system", "machine"), [("win32", "AMD64"), ("darwin", "arm64"), ("linux", "x86_64")]
+)
+def test_cpu_wheel_requires_torch_for_specter2_weights(system, machine):
     requirements = map(Requirement, requires("litkit"))
+    environment = {"sys_platform": system, "platform_machine": machine}
     (torch_requirement,) = [
         req
         for req in requirements
-        if req.name == "torch"
-        and (req.marker is None or req.marker.evaluate({"sys_platform": platform}))
+        if req.name == "torch" and (req.marker is None or req.marker.evaluate(environment))
     ]
     assert "2.5.1" not in torch_requirement.specifier
 
 
 @pytest.mark.slow
 def test_installed_cpu_build_and_search(tmp_path):
-    if sys.platform.startswith("linux"):
+    cluster_platform = sys.platform == "linux" and platform.machine() == "aarch64"
+    if cluster_platform:
         pytest.importorskip("torch")  # The ARM64 container supplies its own torch.
     import torch
     from transformers import BertConfig, BertModel, BertTokenizerFast
@@ -34,9 +38,9 @@ def test_installed_cpu_build_and_search(tmp_path):
     from litkit.embeddings.sbert_mpnet import SBERT_ID
     from litkit.embeddings.specter2 import SPECTER2_ID
 
-    if os.name == "nt":
+    if os.name == "nt" or (sys.platform == "linux" and platform.machine() == "x86_64"):
         assert sys.version_info[:2] == (3, 12)
-        assert torch.version.cuda is None, "the Windows install must use the CPU wheel"
+        assert torch.version.cuda is None, "the locked CPU install must use the CPU wheel"
 
     # Both production loaders use local Hugging Face snapshots. Tiny weights
     # exercise their CPU kernels, NumPy conversions and FAISS without a download.
@@ -65,7 +69,7 @@ def test_installed_cpu_build_and_search(tmp_path):
         )
         # Distributed SPECTER2 weights use pytorch_model.bin. MPNet has safetensors.
         # The Linux container supplies its own converted SPECTER2 safetensors.
-        use_bin_weights = model_id == SPECTER2_ID and sys.platform in ("win32", "darwin")
+        use_bin_weights = model_id == SPECTER2_ID and not cluster_platform
         model.save_pretrained(snapshot, safe_serialization=not use_bin_weights)
         tokenizer.save_pretrained(snapshot)
 
@@ -122,5 +126,9 @@ def test_installed_cpu_build_and_search(tmp_path):
             (repo / "refs").mkdir(exist_ok=True)
             (repo / "refs" / "main").write_text("unavailable-revision")
     for q, original in zip(("lunar rock", "basalt"), original_queries, strict=True):
-        assert run("search-passages", q, "--mode", "semantic", "--json",
-                   "--workspace", str(restored)).stdout == original
+        assert (
+            run(
+                "search-passages", q, "--mode", "semantic", "--json", "--workspace", str(restored)
+            ).stdout
+            == original
+        )

@@ -25,9 +25,10 @@ dependencies = [
   # without declaring it in its wheel metadata.
   "faiss-cpu==1.8.0; sys_platform == 'win32'",
   "packaging; sys_platform == 'win32'",
-  # Transformers needs torch 2.6+ to load SPECTER2's .bin weights on laptops.
-  "torch>=2.6; sys_platform == 'win32' or sys_platform == 'darwin'",
-  "torch>=2.5.1; sys_platform != 'win32' and sys_platform != 'darwin'",
+  # Transformers needs torch 2.6+ to load the distributed SPECTER2 .bin weights.
+  # The Linux ARM64 cluster supplies its own CUDA build and converted weights.
+  "torch>=2.6; sys_platform != 'linux' or platform_machine != 'aarch64'",
+  "torch>=2.5.1; sys_platform == 'linux' and platform_machine == 'aarch64'",
 ]
 
 # Advertise supported operating systems (informational)
@@ -107,17 +108,21 @@ human_reviewed = true
 [tool.uv]
 # Only resolve for the platform/arch/Python we actually ship.
 environments = [
-  "sys_platform == 'linux' and platform_machine == 'aarch64' and python_full_version >= '3.12' and python_full_version < '3.13'",
+  "sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
   "sys_platform == 'darwin' and platform_machine == 'arm64' and python_full_version >= '3.12' and python_full_version < '3.13'",
   "sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'x86_64')",
 ]
 
-# Linux ARM64 supplies torch in the container. Resolve torch only for laptops.
+# The Linux ARM64 container installs its own torch outside the lock.
 # Keep this lockfile override in sync with the wheel requirements above.
 override-dependencies = [
-  "torch>=2.6 ; sys_platform == 'darwin' or sys_platform == 'win32'",
+  "torch>=2.6; sys_platform != 'linux' or platform_machine != 'aarch64'",
 ]
 
-# Tell uv exactly where to get torch. This enforces our CUDA 12.5.0 build.
-# [tool.uv.sources]
-# torch = { path = "wheels/torch-2.5.1-cp312-cp312-linux_aarch64.whl" }
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]

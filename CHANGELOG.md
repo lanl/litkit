@@ -6,6 +6,9 @@ internal versions are summarized under 0.3.33.
 
 ## [Unreleased]
 
+### Added
+- Linux x86_64 CPU installations with Python 3.12 and `uv sync`. (#18)
+
 ## [0.5.0] - 2026-12-04
 
 ### Added

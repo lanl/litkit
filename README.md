@@ -46,6 +46,9 @@ cd litkit
 uv sync
 ```
 
+On Linux x86_64, `uv sync` installs the CPU build of PyTorch from the official
+PyTorch wheel index. Run `uv run litkit` to use that environment.
+
 On Windows x64, run the same install commands in PowerShell. Use Python 3.12 and
 `uv run litkit` to invoke the CPU build in the project environment. When you pipe
 query output to another program, read it as UTF-8 unless you set `PYTHONIOENCODING`.
