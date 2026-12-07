@@ -4,17 +4,16 @@ import os
 import subprocess
 import sys
 from itertools import batched
-from pathlib import Path
 
 
 def main(base: str) -> None:
-    names = subprocess.check_output(
+    changes = subprocess.check_output(
         [
             "git",
             "diff",
             "--no-renames",
             "--diff-filter=AMT",
-            "--name-only",
+            "--raw",
             "-z",
             base,
             "HEAD",
@@ -23,8 +22,13 @@ def main(base: str) -> None:
             "*.pyi",
         ]
     )
-    files = [Path(os.fsdecode(name)) for name in names.split(b"\0") if name]
-    paths = [f"./{path}" for path in files if path.is_file() and not path.is_symlink()]
+    # With renames disabled each raw record has one header and one path.
+    # Use Git's destination mode: a Windows checkout can store a symlink as text.
+    paths = [
+        f"./{os.fsdecode(name)}"
+        for header, name in batched(changes.split(b"\0")[:-1], 2)
+        if header.split()[1] in (b"100644", b"100755")
+    ]
     # Keep the command line within Windows' limit even on a large PR.
     for batch in batched(paths, 32):
         subprocess.run(

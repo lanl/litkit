@@ -7,7 +7,7 @@ def test_changed_file_lint(tmp_path):
     script = Path(__file__).resolve().parents[1] / "ci" / "lint_changed.py"
 
     def git(*args):
-        subprocess.run(
+        return subprocess.run(
             ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
             cwd=tmp_path,
             check=True,
@@ -28,6 +28,14 @@ def test_changed_file_lint(tmp_path):
     (tmp_path / "old.py").write_text("x = 1\n")
     commit()
     (tmp_path / "README.md").touch()
+    commit()
+    assert lint().returncode == 0
+
+    # Git for Windows can materialize a committed symlink as its target text.
+    git("config", "core.symlinks", "false")
+    (tmp_path / "alias.py").write_bytes(b"legacy.py")
+    blob = git("hash-object", "-w", "alias.py").stdout.decode().strip()
+    git("update-index", "--add", "--cacheinfo", f"120000,{blob},alias.py")
     commit()
     assert lint().returncode == 0
 
