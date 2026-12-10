@@ -170,8 +170,18 @@ def _add_paper_filter_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--doi", type=str, default=None, help="Filter by exact DOI.")
     parser.add_argument("--pmcid", type=str, default=None, help="Filter by exact PMCID.")
     parser.add_argument("--pmid", type=str, default=None, help="Filter by exact PMID.")
-    parser.add_argument("--type", dest="types", action="append", help="Include papers with any listed publication type (repeatable).")
-    parser.add_argument("--exclude-type", dest="exclude_types", action="append", help="Exclude papers with a listed publication type (repeatable).")
+    parser.add_argument(
+        "--type",
+        dest="types",
+        action="append",
+        help="Include papers with any listed publication type (repeatable).",
+    )
+    parser.add_argument(
+        "--exclude-type",
+        dest="exclude_types",
+        action="append",
+        help="Exclude papers with a listed publication type (repeatable).",
+    )
     parser.add_argument("--journal", type=str, default=None, help="Filter by journal name.")
 
 
@@ -198,7 +208,17 @@ def _print_publication_types(row):
 
 def _collect_filters(args: argparse.Namespace) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for key in ("year_from", "year_to", "author", "doi", "pmcid", "pmid", "journal", "types", "exclude_types"):
+    for key in (
+        "year_from",
+        "year_to",
+        "author",
+        "doi",
+        "pmcid",
+        "pmid",
+        "journal",
+        "types",
+        "exclude_types",
+    ):
         val = getattr(args, key, None)
         if val is not None and val != "":
             out[key] = val
@@ -274,7 +294,8 @@ def _run_search_papers(argv: list[str]) -> int:
                 paper_embedder, _ = make_chunk_embedder(
                     devices=args.embed_devices,
                     workers=args.embed_workers,
-                    force_devices=args.force_embed_devices, db_path=paths.db_path,
+                    force_devices=args.force_embed_devices,
+                    db_path=paths.db_path,
                 )
             else:
                 paper_embedder, _ = make_paper_embedder(db_path=paths.db_path)
@@ -420,7 +441,8 @@ def _run_search_passages(argv: list[str]) -> int:
         chunk_embedder, _ = make_chunk_embedder(
             devices=args.embed_devices,
             workers=args.embed_workers,
-            force_devices=args.force_embed_devices, db_path=paths.db_path,
+            force_devices=args.force_embed_devices,
+            db_path=paths.db_path,
         )
         if stage1_mode != "none" and paths.paper_index_path.is_file():
             paper_index_path = paths.paper_index_path
