@@ -831,6 +831,7 @@ def test_ambiguous_lookup_and_literal_hash_in_source(tmp_path, capsys):
 def test_build_fts_command_tracks_replacements_and_rollback(tmp_path, monkeypatch, capsys):
     import sys
     from contextlib import closing
+
     from litkit.cli import main
     from litkit.db.connection import connect_db
 
@@ -883,6 +884,7 @@ def test_fts_build_allows_an_active_writer_to_publish(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import closing
     from threading import Event
+
     from litkit.cli import main
     from litkit.concurrent.locking import FileLock
 
