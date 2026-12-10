@@ -40,17 +40,33 @@ PROGRESSIVE_SUBCOMMANDS: dict[str, str] = {
     "paper": "get-paper",
 }
 
+# Error codes and the exit status of each. Both are part of the interface,
+# and the statuses are shared with chatty and text-fetch: an error code exits
+# with the same status in every tool of the suite. Add codes, but don't
+# renumber them, and give a new code a status the other tools don't use for
+# something else.
+EXIT_CODES: dict[str, int] = {
+    "invalid_argument": 2,
+    "not_found": 3,
+    "index_not_built": 4,
+    "ambiguous_identifier": 5,
+    "stale_handle": 5,
+}
+
 
 def emit_cli_error(
     code: str,
     message: str,
     *,
     as_json: bool,
-    exit_code: int = 2,
+    exit_code: int | None = None,
     details: dict[str, Any] | None = None,
     remedies: list[dict[str, Any]] | None = None,
 ) -> NoReturn:
-    """Emit a plain or structured JSON error to stderr and exit with `exit_code`."""
+    """Emit a plain or structured JSON error to stderr and exit.
+
+    The exit status is the code's status in `EXIT_CODES` unless `exit_code` is given.
+    """
     if as_json:
         error: dict[str, Any] = {"code": code, "message": message}
         if details is not None:
@@ -60,7 +76,7 @@ def emit_cli_error(
         sys.stderr.write(json.dumps({"error": error}) + "\n")
     else:
         sys.stderr.write(f"[error] {message}\n")
-    sys.exit(exit_code)
+    sys.exit(EXIT_CODES.get(code, 2) if exit_code is None else exit_code)
 
 
 def _emit_ambiguous_error(
@@ -70,7 +86,6 @@ def _emit_ambiguous_error(
         "ambiguous_identifier",
         str(exc),
         as_json=as_json,
-        exit_code=5,
         details={"identifier": identifier, "candidates": exc.candidates},
     )
 
@@ -81,7 +96,6 @@ def _emit_stale_error(exc: StaleHandleError, as_json: bool) -> NoReturn:
         "stale_handle",
         str(exc),
         as_json=as_json,
-        exit_code=5,
         details={"handle": exc.handle},
         remedies=remedies,
     )
@@ -156,8 +170,18 @@ def _add_paper_filter_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--doi", type=str, default=None, help="Filter by exact DOI.")
     parser.add_argument("--pmcid", type=str, default=None, help="Filter by exact PMCID.")
     parser.add_argument("--pmid", type=str, default=None, help="Filter by exact PMID.")
-    parser.add_argument("--type", dest="types", action="append", help="Include papers with any listed publication type (repeatable).")
-    parser.add_argument("--exclude-type", dest="exclude_types", action="append", help="Exclude papers with a listed publication type (repeatable).")
+    parser.add_argument(
+        "--type",
+        dest="types",
+        action="append",
+        help="Include papers with any listed publication type (repeatable).",
+    )
+    parser.add_argument(
+        "--exclude-type",
+        dest="exclude_types",
+        action="append",
+        help="Exclude papers with a listed publication type (repeatable).",
+    )
     parser.add_argument("--journal", type=str, default=None, help="Filter by journal name.")
 
 
@@ -184,7 +208,17 @@ def _print_publication_types(row):
 
 def _collect_filters(args: argparse.Namespace) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for key in ("year_from", "year_to", "author", "doi", "pmcid", "pmid", "journal", "types", "exclude_types"):
+    for key in (
+        "year_from",
+        "year_to",
+        "author",
+        "doi",
+        "pmcid",
+        "pmid",
+        "journal",
+        "types",
+        "exclude_types",
+    ):
         val = getattr(args, key, None)
         if val is not None and val != "":
             out[key] = val
@@ -260,7 +294,8 @@ def _run_search_papers(argv: list[str]) -> int:
                 paper_embedder, _ = make_chunk_embedder(
                     devices=args.embed_devices,
                     workers=args.embed_workers,
-                    force_devices=args.force_embed_devices, db_path=paths.db_path,
+                    force_devices=args.force_embed_devices,
+                    db_path=paths.db_path,
                 )
             else:
                 paper_embedder, _ = make_paper_embedder(db_path=paths.db_path)
@@ -406,7 +441,8 @@ def _run_search_passages(argv: list[str]) -> int:
         chunk_embedder, _ = make_chunk_embedder(
             devices=args.embed_devices,
             workers=args.embed_workers,
-            force_devices=args.force_embed_devices, db_path=paths.db_path,
+            force_devices=args.force_embed_devices,
+            db_path=paths.db_path,
         )
         if stage1_mode != "none" and paths.paper_index_path.is_file():
             paper_index_path = paths.paper_index_path
@@ -523,7 +559,6 @@ def _run_chunk_context(argv: list[str]) -> int:
             "not_found",
             f"Chunk context not found for paper={args.paper_id!r}, ord={args.ord}.",
             as_json=args.json,
-            exit_code=1,
         )
 
     if args.json:
@@ -599,7 +634,6 @@ def _run_get_paper(argv: list[str]) -> int:
             "not_found",
             f"Paper not found: {args.identifier!r}",
             as_json=args.json,
-            exit_code=1,
         )
 
     if args.json:

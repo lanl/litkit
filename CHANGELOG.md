@@ -9,6 +9,9 @@ internal versions are summarized under 0.3.33.
 ### Added
 - Linux x86_64 CPU installations with Python 3.12 and `uv sync`. (#18)
 
+### Changed
+- **Breaking:** the retrieval commands' `not_found` error now exits with status 3 instead of 1, and `index_not_built` with 4 instead of 2, so that each error code exits with the same status in LitKit, chatty and text-fetch. The error codes and the other statuses are unchanged. A script that branches on the old numbers should read `error.code` from the JSON error on stderr instead.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added

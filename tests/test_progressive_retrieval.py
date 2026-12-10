@@ -678,8 +678,12 @@ def test_progressive_apis_work_on_readonly_legacy_db_without_new_columns(tmp_pat
         with pytest.warns(UserWarning, match="lacks publication types"):
             assert search_papers(types="review", conn=ro) == []
         warnings = []
-        assert search_passages("KRAS", exclude_types="review", mode="exact", conn=ro,
-                               result_warnings=warnings) == []
+        assert (
+            search_passages(
+                "KRAS", exclude_types="review", mode="exact", conn=ro, result_warnings=warnings
+            )
+            == []
+        )
         assert len(warnings) == 1 and "publication types" in warnings[0]
         assert search_papers(filters={"year_from": 2020}, conn=ro) == []
         assert search_papers(filters={"author": "Smith"}, conn=ro) == []
@@ -831,6 +835,7 @@ def test_ambiguous_lookup_and_literal_hash_in_source(tmp_path, capsys):
 def test_build_fts_command_tracks_replacements_and_rollback(tmp_path, monkeypatch, capsys):
     import sys
     from contextlib import closing
+
     from litkit.cli import main
     from litkit.db.connection import connect_db
 
@@ -840,10 +845,14 @@ def test_build_fts_command_tracks_replacements_and_rollback(tmp_path, monkeypatc
     assert "Indexed 12 passages" in capsys.readouterr().out
     with closing(connect_db(db_path)) as conn:
         row_id, paper_id = conn.execute("SELECT id,paper_id FROM chunks LIMIT 1").fetchone()
-        conn.execute("UPDATE chunks SET text='βＧ１２Ｃγ test-one rate\u2028constant' WHERE id=?", (row_id,))
+        conn.execute(
+            "UPDATE chunks SET text='βＧ１２Ｃγ test-one rate\u2028constant' WHERE id=?", (row_id,)
+        )
         conn.commit()
+
         def hits(query):
             return {row["chunk_id"] for row in search_passages(query, mode="exact", conn=conn)}
+
         assert row_id in hits("G12C")
         assert row_id in hits("one")
         assert row_id in hits('"rate constant"')
@@ -857,11 +866,17 @@ def test_build_fts_command_tracks_replacements_and_rollback(tmp_path, monkeypatc
         assert row_id in hits("G12C")
         assert hits("othermarker") == set()
         from litkit.retrieval.progressive import _exact_passage_search
+
         sql = []
         conn.set_trace_callback(sql.append)
         scoped = _exact_passage_search(
-            conn, "G12C", requested_sections=[], filter_clauses=[], filter_params={},
-            limit=3, paper_ids={paper_id},
+            conn,
+            "G12C",
+            requested_sections=[],
+            filter_clauses=[],
+            filter_params={},
+            limit=3,
+            paper_ids={paper_id},
         )
         conn.set_trace_callback(None)
         assert row_id in [hit[0] for hit in scoped]
@@ -870,6 +885,7 @@ def test_build_fts_command_tracks_replacements_and_rollback(tmp_path, monkeypatc
         conn.execute("CREATE TEMP TABLE pragma_module_list(name TEXT)")
         assert row_id in hits("G12C")
         from litkit.retrieval.progressive import _has_synced_chunks_fts
+
         assert not _has_synced_chunks_fts(conn)
         conn.execute("DROP TABLE temp.pragma_module_list")
         # A stale same-count index from the earlier implementation must fall back.
@@ -883,6 +899,7 @@ def test_fts_build_allows_an_active_writer_to_publish(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import closing
     from threading import Event
+
     from litkit.cli import main
     from litkit.concurrent.locking import FileLock
 
@@ -907,3 +924,53 @@ def test_fts_build_allows_an_active_writer_to_publish(tmp_path, monkeypatch):
         finally:
             writer.rollback()
         job.result(timeout=10)
+
+
+def test_cli_errors_exit_with_the_suite_status_of_their_code(tmp_path, capsys):
+    """Each error code exits with the status chatty and text-fetch give the same code."""
+    import ast
+    from importlib.util import find_spec
+
+    from litkit.retrieval.cli_commands import EXIT_CODES, maybe_dispatch_progressive_cli
+
+    # Every code passed to emit_cli_error has a status in the table.
+    sources = [
+        Path(find_spec(name).origin) for name in ("litkit.cli", "litkit.retrieval.cli_commands")
+    ]
+    emitted = {
+        call.args[0].value
+        for source in sources
+        for call in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+        if isinstance(call, ast.Call)
+        and getattr(call.func, "id", None) == "emit_cli_error"
+        and call.args
+        and isinstance(call.args[0], ast.Constant)
+    }
+    assert emitted and emitted <= set(EXIT_CODES)
+    assert EXIT_CODES == {
+        "invalid_argument": 2,
+        "not_found": 3,
+        "index_not_built": 4,
+        "ambiguous_identifier": 5,
+        "stale_handle": 5,
+    }
+    unbuilt = tmp_path / "unbuilt"
+    db_path = tmp_path / "sqlite" / "litkit.sqlite3"
+    db_path.parent.mkdir()
+    init_db(db_path).close()
+    capsys.readouterr()  # Discard SQLite's initialization message.
+    cases = [
+        (
+            ["search-passages", "x", "--mode", "exact", "--limit", "-1"],
+            tmp_path,
+            "invalid_argument",
+        ),
+        (["get-paper", "PMC999999"], tmp_path, "not_found"),
+        (["chunk-context", "PMC999999", "0"], tmp_path, "not_found"),
+        (["search-passages", "x", "--mode", "exact"], unbuilt, "index_not_built"),
+    ]
+    for command, workspace, code in cases:
+        with pytest.raises(SystemExit) as exited:
+            maybe_dispatch_progressive_cli([*command, "--workspace", str(workspace), "--json"])
+        assert json.loads(capsys.readouterr().err)["error"]["code"] == code
+        assert exited.value.code == EXIT_CODES[code]
