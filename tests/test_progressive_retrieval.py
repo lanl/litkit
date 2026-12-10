@@ -928,8 +928,25 @@ def test_fts_build_allows_an_active_writer_to_publish(tmp_path, monkeypatch):
 
 def test_cli_errors_exit_with_the_suite_status_of_their_code(tmp_path, capsys):
     """Each error code exits with the status chatty and text-fetch give the same code."""
+    import ast
+    from importlib.util import find_spec
+
     from litkit.retrieval.cli_commands import EXIT_CODES, maybe_dispatch_progressive_cli
 
+    # Every code passed to emit_cli_error has a status in the table.
+    sources = [
+        Path(find_spec(name).origin) for name in ("litkit.cli", "litkit.retrieval.cli_commands")
+    ]
+    emitted = {
+        call.args[0].value
+        for source in sources
+        for call in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+        if isinstance(call, ast.Call)
+        and getattr(call.func, "id", None) == "emit_cli_error"
+        and call.args
+        and isinstance(call.args[0], ast.Constant)
+    }
+    assert emitted and emitted <= set(EXIT_CODES)
     assert EXIT_CODES == {
         "invalid_argument": 2,
         "not_found": 3,

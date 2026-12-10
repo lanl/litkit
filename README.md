@@ -104,7 +104,7 @@ litkit "What mechanisms are described in these papers?"
 
 Use the Chatty CLI and its installed guide (`chatty skill`) for a suite-managed named corpus. The LitKit commands below open a workspace directly. Python applications can call the same retrieval engine in process. Each takes `--json` (errors go to
 stderr as JSON with a `code` such as `not_found` or `index_not_built`), `--max-chars`
-and `--workspace`; see `litkit <command> --help`. Each error code exits with the status that chatty and text-fetch give the same code: 2 for `invalid_argument`, 3 for `not_found`, 4 for `index_not_built`, and 5 for `ambiguous_identifier` and `stale_handle`.
+and `--workspace`; see `litkit <command> --help`. Each error code exits with the suite's shared status, the one chatty (and text-fetch, for `not_found`) gives the same code: 2 for `invalid_argument`, 3 for `not_found`, 4 for `index_not_built`, and 5 for `ambiguous_identifier` and `stale_handle`.
 
 | Command | Description |
 |--------|-------------|
