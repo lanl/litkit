@@ -907,3 +907,32 @@ def test_fts_build_allows_an_active_writer_to_publish(tmp_path, monkeypatch):
         finally:
             writer.rollback()
         job.result(timeout=10)
+
+
+def test_cli_errors_exit_with_the_suite_status_of_their_code(tmp_path, capsys):
+    """Each error code exits with the status chatty and text-fetch give the same code."""
+    from litkit.retrieval.cli_commands import EXIT_CODES, maybe_dispatch_progressive_cli
+
+    assert EXIT_CODES == {
+        "invalid_argument": 2,
+        "not_found": 3,
+        "index_not_built": 4,
+        "ambiguous_identifier": 5,
+        "stale_handle": 5,
+    }
+    unbuilt = tmp_path / "unbuilt"
+    db_path = tmp_path / "sqlite" / "litkit.sqlite3"
+    db_path.parent.mkdir()
+    init_db(db_path).close()
+    capsys.readouterr()  # Discard SQLite's initialization message.
+    cases = [
+        (["search-passages", "x", "--mode", "exact", "--limit", "-1"], tmp_path, "invalid_argument"),
+        (["get-paper", "PMC999999"], tmp_path, "not_found"),
+        (["chunk-context", "PMC999999", "0"], tmp_path, "not_found"),
+        (["search-passages", "x", "--mode", "exact"], unbuilt, "index_not_built"),
+    ]
+    for command, workspace, code in cases:
+        with pytest.raises(SystemExit) as exited:
+            maybe_dispatch_progressive_cli([*command, "--workspace", str(workspace), "--json"])
+        assert json.loads(capsys.readouterr().err)["error"]["code"] == code
+        assert exited.value.code == EXIT_CODES[code]

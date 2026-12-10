@@ -1890,13 +1890,13 @@ def test_progressive_retrieval_cli_json_and_payload_bounds(tmp_path, monkeypatch
 
     # Structured JSON error on stderr for missing paper
     miss = litkit(ws, "get-paper", "PMC999999", "--json")
-    assert miss.returncode == 1
+    assert miss.returncode == 3
     assert json.loads(miss.stderr)["error"]["code"] == "not_found"
 
     # Structured JSON error on stderr for unbuilt workspace (does not create dirs)
     empty_ws = tmp_path / "unbuilt_ws"
     unbuilt = litkit(empty_ws, "search-passages", "G12C", "--mode", "exact", "--json")
-    assert unbuilt.returncode == 2
+    assert unbuilt.returncode == 4
     assert json.loads(unbuilt.stderr)["error"]["code"] == "index_not_built"
     assert not (empty_ws / "sqlite").exists()
 
