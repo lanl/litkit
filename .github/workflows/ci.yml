@@ -30,6 +30,15 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check out the suite's exit-status table
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: lanl/chatty
+          ref: 4e4676b2e4a6e2d73f202f2be63a932c52d1f244
+          path: .suite-contract
+          sparse-checkout: docs/agent-skill/SKILL.md
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           version: "0.8.8"
@@ -49,6 +58,8 @@ jobs:
         run: uv run --no-sync python ci/lint_changed.py "$LINT_BASE"
       - run: uv run --no-sync litkit --version
       - run: uv run --no-sync pytest
+        env:
+          CHATTY_SUITE_GUIDE: ${{ github.workspace }}/.suite-contract/docs/agent-skill/SKILL.md
       - name: Build and reopen an index with the installed CPU embedders
         if: runner.os == 'Windows' || matrix.platform == 'Linux x86_64'
         run: uv run --no-sync pytest -m slow tests/integration/test_cpu_install.py

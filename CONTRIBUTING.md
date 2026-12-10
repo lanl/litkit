@@ -87,6 +87,13 @@ or corpus data. Every test gets a fresh workspace under a temporary directory,
 with `LITKIT_*`, `HF_*` and `OPENAI_*` environment variables cleared, so the
 suite never touches a real workspace.
 
+CI checks the CLI's error codes against the pinned Chatty agent guide. To run
+the same check offline with a local Chatty checkout:
+
+```sh
+CHATTY_SUITE_GUIDE=../chatty/docs/agent-skill/SKILL.md uv run pytest tests/test_suite_exit_statuses.py
+```
+
 Tests that need more are marked and excluded by default:
 
 | Marker | Needs | Run with |
