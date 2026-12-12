@@ -27,6 +27,31 @@ def test_cpu_wheel_requires_torch_for_specter2_weights(system, machine):
     assert "2.5.1" not in torch_requirement.specifier
 
 
+@pytest.mark.parametrize(
+    ("system", "machine"),
+    [("win32", "AMD64"), ("darwin", "arm64"), ("linux", "x86_64"), ("linux", "aarch64")],
+)
+@pytest.mark.parametrize("python", ["3.12", "3.13", "3.14"])
+def test_each_python_gets_one_numpy_faiss_and_lxml(system, machine, python):
+    environment = {
+        "sys_platform": system,
+        "platform_machine": machine,
+        "python_version": python,
+        "python_full_version": f"{python}.0",
+    }
+    applicable = {}
+    for req in map(Requirement, requires("litkit")):
+        if req.marker is None or req.marker.evaluate(environment):
+            applicable.setdefault(req.name, []).append(req.specifier)
+    for name in ("numpy", "faiss-cpu", "lxml"):
+        assert len(applicable[name]) == 1, (name, applicable[name])
+    # Python 3.12 keeps the releases the cluster and Windows were validated on.
+    (numpy,) = applicable["numpy"]
+    (faiss,) = applicable["faiss-cpu"]
+    assert numpy.contains("1.26.4") == (python == "3.12")
+    assert faiss.contains("1.8.0") == (python == "3.12")
+
+
 @pytest.mark.slow
 def test_installed_cpu_build_and_search(tmp_path):
     cluster_platform = sys.platform == "linux" and platform.machine() == "aarch64"

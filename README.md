@@ -30,11 +30,15 @@ LitKit uses a **two-stage retrieval** approach:
 
 ### Prerequisites
 
-- **Python 3.12 or later.** `uv sync` uses Python 3.12, which the HPC container also
-  uses. Run `uv sync --python 3.14` (or 3.13) to use a newer Python; LitKit then
-  installs NumPy 2 and newer FAISS, lxml and PyTorch releases, because the
-  versions locked for 3.12 publish no wheels for 3.13 or later. On a Mac,
-  Python 3.13 or later needs macOS 15 or later.
+- **Python 3.12 or later.** `uv sync` and `uv run` use Python 3.12, which the HPC
+  container also uses, because the checkout's `.python-version` says so. To use
+  3.13 or 3.14, set `UV_PYTHON=3.14` (or 3.13) in the shell before running them:
+  a `--python` flag on one command is undone by the next `uv run` without it.
+  On those Pythons LitKit installs NumPy 2 and newer FAISS, lxml and PyTorch
+  releases, because the versions locked for 3.12 publish no wheels for 3.13 or
+  later. Their FAISS wheels need macOS 15 or later on a Mac and glibc 2.28 or
+  later on Linux. `pip install` ignores `.python-version` and uses the Python
+  it runs on.
 - **uv** package manager
 
 ```bash

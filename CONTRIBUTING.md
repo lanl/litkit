@@ -47,8 +47,8 @@ endpoint returns up to 250 commits. Check additional commits and
 
 LitKit uses [uv](https://docs.astral.sh/uv/) and supports Python 3.12 through
 3.14 on macOS (Apple Silicon), Linux (aarch64 and x86_64), and Windows x64.
-`.python-version` makes `uv sync` use 3.12; CI also tests 3.14 on Linux x86_64,
-macOS and Windows. Install LitKit with the development tools (ruff, black,
+`.python-version` makes `uv sync` use 3.12; set `UV_PYTHON` to work on another.
+CI also tests 3.13 on Linux x86_64 and 3.14 on every platform. Install LitKit with the development tools (ruff, black,
 mypy, pytest):
 
 ```sh

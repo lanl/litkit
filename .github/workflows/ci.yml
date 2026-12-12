@@ -25,7 +25,14 @@ jobs:
             runner: macos-15
           - platform: Windows x64
             runner: windows-2022
-          # The newest Python resolves NumPy 2 and newer FAISS, lxml and torch.
+          # Python 3.13 and later resolve NumPy 2 and newer FAISS, lxml and torch.
+          # These jobs are not required by the ruleset on main.
+          - platform: Linux ARM64
+            runner: ubuntu-24.04-arm
+            python: "3.14"
+          - platform: Linux x86_64
+            runner: ubuntu-24.04
+            python: "3.13"
           - platform: Linux x86_64
             runner: ubuntu-24.04
             python: "3.14"
@@ -49,6 +56,12 @@ jobs:
           sparse-checkout: docs/agent-skill/SKILL.md
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      # uv 0.8.8 would otherwise download a 3.14 release candidate where the
+      # runner image has no 3.14 of its own.
+      - if: matrix.python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           version: "0.8.8"
@@ -69,7 +82,7 @@ jobs:
       - name: Check that the environment uses the requested Python
         env:
           WANT_PYTHON: ${{ matrix.python || '3.12' }}
-        run: uv run --no-sync python -c "import os, sys; assert '%d.%d' % sys.version_info[:2] == os.environ['WANT_PYTHON'], sys.version"
+        run: uv run --no-sync python -c "import os, sys; v = sys.version_info; assert '%d.%d' % v[:2] == os.environ['WANT_PYTHON'] and v.releaselevel == 'final', sys.version"
       - run: uv run --no-sync litkit --version
       - run: uv run --no-sync pytest
         env:
