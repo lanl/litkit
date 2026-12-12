@@ -36,8 +36,8 @@ LitKit uses a **two-stage retrieval** approach:
   a `--python` flag on one command is undone by the next `uv run` without it.
   On those Pythons LitKit installs NumPy 2 and newer FAISS, lxml and PyTorch
   releases, because the versions locked for 3.12 publish no wheels for 3.13 or
-  later. Their FAISS wheels need macOS 15 or later on a Mac and glibc 2.28 or
-  later on Linux. `pip install` ignores `.python-version` and uses the Python
+  later. Those wheels need macOS 15 or later on a Mac (for FAISS) and glibc 2.28
+  or later on Linux (for PyTorch on x86_64). `pip install` ignores `.python-version` and uses the Python
   it runs on.
 - **uv** package manager
 
