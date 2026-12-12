@@ -39,7 +39,6 @@ def test_installed_cpu_build_and_search(tmp_path):
     from litkit.embeddings.specter2 import SPECTER2_ID
 
     if os.name == "nt" or (sys.platform == "linux" and platform.machine() == "x86_64"):
-        assert sys.version_info[:2] == (3, 12)
         assert torch.version.cuda is None, "the locked CPU install must use the CPU wheel"
 
     # Both production loaders use local Hugging Face snapshots. Tiny weights

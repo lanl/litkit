@@ -537,7 +537,9 @@ def process_tar_files(
                         if count == 0:
                             working.reset()
                         else:
-                            supplied._litkit_failed_batch = True
+                            # Newer FAISS wrappers reject unknown attributes on
+                            # an Index, which would replace the batch's error.
+                            object.__setattr__(supplied, "_litkit_failed_batch", True)
                     raise
         else:
             commit_transaction(conn)
