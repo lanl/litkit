@@ -121,7 +121,7 @@ fi
 ### ----- CLUSTER PATHS --------------------------------------------------------
 BASE="${BASE:-/path/to}"                 # CUSTOMIZE: root holding litkit/, cdi-*/, cuda-12.5-host/, hf_cache_persist/
 LITKIT_DIR="$BASE/litkit"
-IMG="$LITKIT_DIR/sqfs/litkit-v0.5.0-aarch64-lean.sqfs"   # keep in sync with your image
+IMG="$LITKIT_DIR/sqfs/litkit-v0.6.0-aarch64-lean.sqfs"   # keep in sync with your image
 if [[ "$TARGET" == "gh" ]]; then
   CDI_SPEC_DIR="$BASE/cdi-grace"
 else
