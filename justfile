@@ -51,7 +51,7 @@ set shell := ['bash', '-l', '-c']
 # ---- Paths & tags ----
 arch := env("ARCH", "aarch64")
 flavor := env("FLAVOR", "lean")           # fat | lean
-tag := "v0.5.0-" + arch + "-" + flavor
+tag := "v0.6.0-" + arch + "-" + flavor
 name := "litkit"
 sqfs-path := "./sqfs" / name + "-" + tag + ".sqfs"
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "litkit"
-version = "0.5.0"
+version = "0.6.0"
 description = "Index JATS corpora of papers and documents for two-stage retrieval of cited passages on laptops and HPC clusters."
 keywords = ["document retrieval", "scientific literature", "JATS", "embeddings", "FAISS", "citations", "RAG"]
 readme = "README.md"
