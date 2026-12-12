@@ -47,7 +47,7 @@ LitKit uses a **two-stage retrieval** approach:
 - **Disk**: ~5 GB for models + index storage (varies with corpus size)
 
 ### Software
-- **Python 3.12** (exact version required)
+- **Python 3.12 or later** (`uv sync` uses 3.12; Python 3.13 or later needs macOS 15 or later)
 - **uv** (Python package manager) — recommended
 
 ### Install uv
@@ -63,10 +63,10 @@ uv --version
 ### Check Your Python Version
 ```bash
 python3 --version
-# Should output: Python 3.12.x
+# Should output Python 3.12 or later
 ```
 
-If you don't have Python 3.12, install it via Homebrew:
+If you don't have Python 3.12 or later, install it via Homebrew:
 ```bash
 brew install python@3.12
 ```

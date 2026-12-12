@@ -8,6 +8,7 @@ internal versions are summarized under 0.3.33.
 
 ### Added
 - Linux x86_64 CPU installations with Python 3.12 and `uv sync`. (#18)
+- Python 3.13 and 3.14. LitKit no longer caps `requires-python` below 3.13. On those Pythons it installs NumPy 2 and the newer FAISS, lxml and PyTorch releases that publish wheels for them; Python 3.12 keeps NumPy 1, FAISS 1.8 and lxml 5. `uv sync` still uses Python 3.12 unless `UV_PYTHON` names another. On those Pythons, the locked wheels need macOS 15 or later on a Mac and glibc 2.28 or later on Linux. (#84)
 
 ### Changed
 - **Breaking:** the retrieval commands' `not_found` error now exits with status 3 instead of 1, and `index_not_built` with 4 instead of 2, so that each error code exits with the same status in LitKit, chatty and text-fetch. The error codes and the other statuses are unchanged. A script that branches on the old numbers should read `error.code` from the JSON error on stderr instead.

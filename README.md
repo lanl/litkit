@@ -30,7 +30,15 @@ LitKit uses a **two-stage retrieval** approach:
 
 ### Prerequisites
 
-- **Python 3.12** (exact version required)
+- **Python 3.12 or later.** `uv sync` and `uv run` use Python 3.12, which the HPC
+  container also uses, because the checkout's `.python-version` says so. To use
+  3.13 or 3.14, set `UV_PYTHON=3.14` (or 3.13) in the shell before running them:
+  a `--python` flag on one command is undone by the next `uv run` without it.
+  On those Pythons LitKit installs NumPy 2 and newer FAISS, lxml and PyTorch
+  releases, because the versions locked for 3.12 publish no wheels for 3.13 or
+  later. Those wheels need macOS 15 or later on a Mac (for FAISS) and glibc 2.28
+  or later on Linux (for PyTorch on x86_64). `pip install` ignores `.python-version` and uses the Python
+  it runs on.
 - **uv** package manager
 
 ```bash
@@ -49,7 +57,7 @@ uv sync
 On Linux x86_64, `uv sync` installs the CPU build of PyTorch from the official
 PyTorch wheel index. Run `uv run litkit` to use that environment.
 
-On Windows x64, run the same install commands in PowerShell. Use Python 3.12 and
+On Windows x64, run the same install commands in PowerShell, and use
 `uv run litkit` to invoke the CPU build in the project environment. When you pipe
 query output to another program, read it as UTF-8 unless you set `PYTHONIOENCODING`.
 
