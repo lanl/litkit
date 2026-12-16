@@ -1,6 +1,30 @@
+![LitKit — great horned owl with a gold heartline](docs/assets/litkit-card.svg)
+
 # LitKit
 
-A scalable two-stage RAG (Retrieval-Augmented Generation) pipeline for scientific literature. Build searchable vector indices from JATS/NXML XML corpora and query with natural language questions.
+Index scientific papers and other documents, then search for passages you
+can cite. LitKit reads JATS XML from [text-fetch](https://github.com/lanl/text-fetch)
+or other sources. Use its command line or Python API directly, or search a
+named collection through Chatty.
+
+**[Install Chatty Suite](https://github.com/lanl/chatty#installation)** to get
+`litkit`, `text-fetch` and `chatty` together. Try the
+[offline example](https://github.com/lanl/chatty/blob/main/docs/laptop-quickstart.md)
+or follow the [standalone setup](#quick-start) to build your own index.
+
+## For AI agents
+
+For a named collection, run `chatty skill` in a suite installation. If you
+already have a LitKit workspace, search it directly without a chat model.
+Replace `./workspace` with the directory containing your index.
+
+```sh
+litkit search-passages "hotplates" --mode exact --workspace ./workspace --max-chars 2000 --json
+```
+
+Give `litkit chunk-context` the result’s `evidence_handle` and `ord` to
+read the surrounding passages before quoting. See [progressive retrieval](#progressive-retrieval)
+for identifiers, error codes and the equivalent Python calls.
 
 ## Key Features
 
@@ -65,13 +89,13 @@ query output to another program, read it as UTF-8 unless you set `PYTHONIOENCODI
 
 ```bash
 # Place tar archives in workspace/tar_shards/
-litkit --build-only --faiss-writer --tar-dir workspace/tar_shards
+uv run litkit --build-only --faiss-writer --tar-dir workspace/tar_shards
 ```
 
 ### Query
 
 ```bash
-litkit "What mechanisms are described in these papers?"
+uv run litkit "What mechanisms are described in these papers?"
 ```
 
 ## ⚠️ Important: Data Preparation
@@ -205,6 +229,7 @@ For a large index, such as one built from all of PMC OA, run it on a compute or 
 
 ## Documentation
 
+- [Chatty Suite documentation](https://lanl.github.io/chatty/)
 - **Platform Guides:** See [LITKIT_CLUSTER_GUIDE.md](LITKIT_CLUSTER_GUIDE.md) and [LITKIT_MAC_GUIDE.md](LITKIT_MAC_GUIDE.md)
 - **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and the [contributor list](CONTRIBUTORS.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
