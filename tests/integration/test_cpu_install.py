@@ -17,7 +17,7 @@ from conftest import jats, write_tar
     ("system", "machine"), [("win32", "AMD64"), ("darwin", "arm64"), ("linux", "x86_64")]
 )
 def test_cpu_wheel_requires_torch_for_specter2_weights(system, machine):
-    requirements = map(Requirement, requires("litkit"))
+    requirements = map(Requirement, requires("chatty-litkit"))
     environment = {"sys_platform": system, "platform_machine": machine}
     (torch_requirement,) = [
         req
@@ -40,7 +40,7 @@ def test_each_python_gets_one_numpy_faiss_and_lxml(system, machine, python):
         "python_full_version": f"{python}.0",
     }
     applicable = {}
-    for req in map(Requirement, requires("litkit")):
+    for req in map(Requirement, requires("chatty-litkit")):
         if req.marker is None or req.marker.evaluate(environment):
             applicable.setdefault(req.name, []).append(req.specifier)
     for name in ("numpy", "faiss-cpu", "lxml"):

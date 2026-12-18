@@ -3,11 +3,11 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "litkit"
+name = "chatty-litkit"
 version = "0.6.0"
 description = "Index JATS corpora of papers and documents for two-stage retrieval of cited passages on laptops and HPC clusters."
 keywords = ["document retrieval", "scientific literature", "JATS", "embeddings", "FAISS", "citations", "RAG"]
-readme = "README.md"
+readme = "PYPI.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "William S. Hlavacek", email = "hlavacek@lanl.gov" }]
@@ -57,7 +57,7 @@ dev = ["black", "ruff", "mypy", "pytest"]
 
 [dependency-groups]
 # uv installs this group by default, so a bare `uv sync` or `uv run pytest` gets the dev tools.
-dev = ["litkit[dev]"]
+dev = ["chatty-litkit[dev]"]
 
 [project.scripts]
 litkit = "litkit.cli:main"
