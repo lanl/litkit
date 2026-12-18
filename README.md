@@ -2,15 +2,31 @@
 
 # LitKit
 
+[![PyPI chatty-litkit](https://img.shields.io/pypi/v/chatty-litkit?label=PyPI%20chatty-litkit)](https://pypi.org/project/chatty-litkit/)
+[![PyPI chatty-suite](https://img.shields.io/pypi/v/chatty-suite?label=PyPI%20chatty-suite)](https://pypi.org/project/chatty-suite/)
+
 Index scientific papers and other documents, then search for passages you
 can cite. LitKit reads JATS XML from [text-fetch](https://github.com/lanl/text-fetch)
 or other sources. Use its command line or Python API directly, or search a
 named collection through Chatty.
 
-**[Install Chatty Suite](https://github.com/lanl/chatty#installation)** to get
-`litkit`, `text-fetch` and `chatty` together. Try the
-[offline example](https://github.com/lanl/chatty/blob/main/docs/laptop-quickstart.md)
-or follow the [standalone setup](#quick-start) to build your own index.
+## Install from PyPI
+
+For LitKit alone, run these commands in a fresh Python 3.12+ virtual environment.
+The [distribution](https://pypi.org/project/chatty-litkit/) is `chatty-litkit`.
+Use `litkit` at the terminal and `import litkit` in Python.
+
+```sh
+python -m pip install chatty-litkit
+litkit --version
+```
+
+To get `litkit`, `text-fetch` and `chatty` together, run
+`python -m pip install chatty-suite` instead. On Linux, pip may download CUDA
+libraries. The [managed suite installer](https://github.com/lanl/chatty#installation)
+includes a private Python and CPU builds. Try the
+[offline example](https://lanl.github.io/chatty/laptop-quickstart/) with the
+suite or [build your own index](#build-index) with LitKit.
 
 ## For AI agents
 
@@ -54,6 +70,10 @@ LitKit uses a **two-stage retrieval** approach:
 
 ### Prerequisites
 
+With a [PyPI installation](#install-from-pypi), keep your virtual environment
+active and skip to [Build Index](#build-index). The following setup is for a
+source checkout.
+
 - **Python 3.12 or later.** `uv sync` and `uv run` use Python 3.12, which the HPC
   container also uses, because the checkout's `.python-version` says so. To use
   3.13 or 3.14, set `UV_PYTHON=3.14` (or 3.13) in the shell before running them:
@@ -87,15 +107,18 @@ query output to another program, read it as UTF-8 unless you set `PYTHONIOENCODI
 
 ### Build Index
 
+From a source checkout, prefix the commands below with `uv run`.
+The first build downloads the embedding models unless you have cached them.
+
 ```bash
 # Place tar archives in workspace/tar_shards/
-uv run litkit --build-only --faiss-writer --tar-dir workspace/tar_shards
+litkit --build-only --faiss-writer --tar-dir workspace/tar_shards
 ```
 
 ### Query
 
 ```bash
-uv run litkit "What mechanisms are described in these papers?"
+litkit "What mechanisms are described in these papers?"
 ```
 
 ## ⚠️ Important: Data Preparation
