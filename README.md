@@ -107,18 +107,50 @@ query output to another program, read it as UTF-8 unless you set `PYTHONIOENCODI
 
 ### Build Index
 
-From a source checkout, prefix the commands below with `uv run`.
-The first build downloads the embedding models unless you have cached them.
+LitKit reads embedding models from a local cache. Choose a writable workspace
+and a cache in the same shell you'll use for the build and query. In a new
+terminal, set these paths again. From a source checkout, prefix the `python`
+and `litkit` commands below with `uv run`.
+
+**Linux or macOS**
 
 ```bash
-# Place tar archives in workspace/tar_shards/
-litkit --build-only --faiss-writer --tar-dir workspace/tar_shards
+export LITKIT_WORKSPACE="$PWD/workspace"
+export HF_HOME="$HOME/.cache/chatty-suite/hf_cache"
+```
+
+**Windows PowerShell**
+
+```powershell
+$env:LITKIT_WORKSPACE = Join-Path $PWD 'workspace'
+$env:HF_HOME = Join-Path $HOME '.cache\chatty-suite\hf_cache'
+```
+
+**All platforms**
+
+Before the first build, download SPECTER2 and all-MPNet-base-v2 from
+Hugging Face (about 880 MB). Skip this step if both models are already
+in the cache. With Chatty Suite, you can run `chatty models --download`
+in place of these two commands.
+
+```sh
+python -c "from transformers import AutoTokenizer, AutoModel; AutoTokenizer.from_pretrained('allenai/specter2_base'); AutoModel.from_pretrained('allenai/specter2_base')"
+python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-mpnet-base-v2')"
+```
+
+Put tar archives containing JATS XML in a folder called `tar_shards` in
+the current directory. For a small collection, build flat indexes.
+
+```sh
+litkit --build-only --faiss-writer --tar-dir ./tar_shards --papers-index flat --chunks-index flat
 ```
 
 ### Query
 
+Retrieve passages from the index without sending them to a chat model.
+
 ```bash
-litkit "What mechanisms are described in these papers?"
+litkit --no-llm "What mechanisms are described in these papers?"
 ```
 
 ## ⚠️ Important: Data Preparation
