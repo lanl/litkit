@@ -37,7 +37,7 @@ logging.getLogger(__name__).addHandler(logging.NullHandler())
 # Single source of truth: version comes from package metadata.
 try:
 
-    __version__ = version("litkit")
+    __version__ = version("chatty-litkit")
 except PackageNotFoundError:
     __version__ = "0+unknown"
 

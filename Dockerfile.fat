@@ -187,7 +187,7 @@ RUN set -e; \
   done
 
 # ---------- Project source ----------
-COPY pyproject.toml /app
+COPY pyproject.toml PYPI.md LICENSE /app/
 COPY uv.lock /app
 COPY src /app/src
 RUN touch /app/README.md
@@ -197,7 +197,10 @@ RUN mkdir -p /app/wheels \
  && cp -L /opt/wheels/torch-2.5.1-cp312-cp312-linux_aarch64.whl /app/wheels/
 
 # Create litkit tool env (uv 0.9.0 doesn't support --locked here)
-RUN (cd /app; uv tool install --python 3.12 --reinstall .)
+# Keep the path used by cluster scripts and existing job templates.
+RUN (cd /app && uv tool install --python 3.12 --reinstall .) \
+ && ln -s chatty-litkit /root/.local/share/uv/tools/litkit \
+ && test -x /root/.local/share/uv/tools/litkit/bin/litkit
 
 # Install from local wheels; Torch without deps to avoid stray versions
 RUN uv pip install \

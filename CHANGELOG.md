@@ -6,6 +6,9 @@ internal versions are summarized under 0.3.33.
 
 ## [Unreleased]
 
+### Changed
+- The Python distribution is now `chatty-litkit`. The command remains `litkit` and the Python import remains `litkit`.
+
 ## [0.6.0] - 2026-12-12
 
 ### Added
