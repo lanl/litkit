@@ -2,15 +2,31 @@
 
 # LitKit
 
+[![PyPI chatty-litkit](https://img.shields.io/pypi/v/chatty-litkit?label=PyPI%20chatty-litkit)](https://pypi.org/project/chatty-litkit/)
+[![PyPI chatty-suite](https://img.shields.io/pypi/v/chatty-suite?label=PyPI%20chatty-suite)](https://pypi.org/project/chatty-suite/)
+
 Index scientific papers and other documents, then search for passages you
 can cite. LitKit reads JATS XML from [text-fetch](https://github.com/lanl/text-fetch)
 or other sources. Use its command line or Python API directly, or search a
 named collection through Chatty.
 
-**[Install Chatty Suite](https://github.com/lanl/chatty#installation)** to get
-`litkit`, `text-fetch` and `chatty` together. Try the
-[offline example](https://github.com/lanl/chatty/blob/main/docs/laptop-quickstart.md)
-or follow the [standalone setup](#quick-start) to build your own index.
+## Install from PyPI
+
+For LitKit alone, run these commands in a fresh Python 3.12+ virtual environment.
+The [distribution](https://pypi.org/project/chatty-litkit/) is `chatty-litkit`.
+Use `litkit` at the terminal and `import litkit` in Python.
+
+```sh
+python -m pip install chatty-litkit
+litkit --version
+```
+
+To get `litkit`, `text-fetch` and `chatty` together, run
+`python -m pip install chatty-suite` instead. On Linux, pip may download CUDA
+libraries. The [managed suite installer](https://github.com/lanl/chatty#installation)
+includes a private Python and CPU builds. Try the
+[offline example](https://lanl.github.io/chatty/laptop-quickstart/) with the
+suite or [build your own index](#build-index) with LitKit.
 
 ## For AI agents
 
@@ -54,6 +70,10 @@ LitKit uses a **two-stage retrieval** approach:
 
 ### Prerequisites
 
+With a [PyPI installation](#install-from-pypi), keep your virtual environment
+active and skip to [Build Index](#build-index). The following setup is for a
+source checkout.
+
 - **Python 3.12 or later.** `uv sync` and `uv run` use Python 3.12, which the HPC
   container also uses, because the checkout's `.python-version` says so. To use
   3.13 or 3.14, set `UV_PYTHON=3.14` (or 3.13) in the shell before running them:
@@ -87,15 +107,50 @@ query output to another program, read it as UTF-8 unless you set `PYTHONIOENCODI
 
 ### Build Index
 
+LitKit reads embedding models from a local cache. Choose a writable workspace
+and a cache in the same shell you'll use for the build and query. In a new
+terminal, set these paths again. From a source checkout, prefix the `python`
+and `litkit` commands below with `uv run`.
+
+**Linux or macOS**
+
 ```bash
-# Place tar archives in workspace/tar_shards/
-uv run litkit --build-only --faiss-writer --tar-dir workspace/tar_shards
+export LITKIT_WORKSPACE="$PWD/workspace"
+export HF_HOME="$HOME/.cache/chatty-suite/hf_cache"
+```
+
+**Windows PowerShell**
+
+```powershell
+$env:LITKIT_WORKSPACE = Join-Path $PWD 'workspace'
+$env:HF_HOME = Join-Path $HOME '.cache\chatty-suite\hf_cache'
+```
+
+**All platforms**
+
+Before the first build, download SPECTER2 and all-MPNet-base-v2 from
+Hugging Face (about 880 MB). Skip this step if both models are already
+in the cache. With Chatty Suite, you can run `chatty models --download`
+in place of these two commands.
+
+```sh
+python -c "from transformers import AutoTokenizer, AutoModel; AutoTokenizer.from_pretrained('allenai/specter2_base'); AutoModel.from_pretrained('allenai/specter2_base')"
+python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-mpnet-base-v2')"
+```
+
+Put tar archives containing JATS XML in a folder called `tar_shards` in
+the current directory. For a small collection, build flat indexes.
+
+```sh
+litkit --build-only --faiss-writer --tar-dir ./tar_shards --papers-index flat --chunks-index flat
 ```
 
 ### Query
 
+Retrieve passages from the index without sending them to a chat model.
+
 ```bash
-uv run litkit "What mechanisms are described in these papers?"
+litkit --no-llm "What mechanisms are described in these papers?"
 ```
 
 ## ⚠️ Important: Data Preparation
