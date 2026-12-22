@@ -8,6 +8,7 @@ Design principles:
 - Sensible defaults match cli.py module constants
 - Immutable after construction (frozen=True optional for debugging)
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -21,10 +22,10 @@ if TYPE_CHECKING:
 @dataclass
 class BuildConfig:
     """Configuration for build_or_update_indices() and related functions.
-    
+
     All paths must be provided explicitly. The cli.py thin wrapper is responsible
     for calling get_runtime() and populating these from bound globals.
-    
+
     Attributes:
         # --- Mode flags ---
         rebuild: Wipe DB & indices, rebuild from scratch
@@ -35,11 +36,11 @@ class BuildConfig:
         faiss_writer: This process can mutate and save FAISS indices
         embed_producer: Producer mode - write segments instead of mutating FAISS
         consume_segments: Writer should also consume pending segment files
-        
+
         # --- Shard settings ---
         shard_id: This process's shard id (0-indexed)
         num_shards: Total number of shards
-        
+
         # --- Index parameters ---
         papers_index: Index type for papers ("hnsw" or "flat")
         chunks_index: Index type for chunks ("ivfpq" or "flat")
@@ -50,12 +51,12 @@ class BuildConfig:
         pq_m: PQ subquantizer count
         nprobe: IVF probe count (None = auto)
         ivf_nlist_forced: User explicitly set --ivf-nlist
-        
+
         # --- Chunking parameters ---
         chunk_target_chars: Target characters per chunk
         chunk_min_chars: Minimum characters per chunk
         chunk_overlap: Character overlap between chunks
-        
+
         # --- Embedding parameters ---
         embed_devices: Device string for SBERT ("auto", "cpu", "cuda:0", etc.)
         embed_workers: Number of worker processes for multi-GPU
@@ -63,11 +64,11 @@ class BuildConfig:
         paper_embed_bs: Batch size for SPECTER2 (papers)
         chunk_embed_bs: Batch size for SBERT (chunks)
         parse_workers: Number of parallel XML parsing workers
-        
+
         # --- SQLite parameters ---
         sqlite_journal_mode: Journal mode ("TRUNCATE" or "WAL")
         sqlite_busy_timeout_ms: Busy timeout in milliseconds
-        
+
         # --- Paths (all explicit, no globals) ---
         db_path: Path to main SQLite database
         sqlite_dir: Directory containing SQLite files
@@ -79,16 +80,16 @@ class BuildConfig:
         ckpt_path: Path to checkpoint file
         ckpt_lock: Path to checkpoint lock file
         embed_segments_dir: Directory for embedding segments
-        
+
         # --- Optional paths (may be None) ---
         tar_dir: Directory containing tar shards (optional if using manifest)
         tar_manifest: Path to manifest file listing tar paths
         embed_outdir: Override for embed_segments_dir (producer output)
-        
+
         # --- Misc ---
         quiet: Suppress verbose output
     """
-    
+
     # Mode flags
     rebuild: bool = False
     update: bool = False
@@ -98,11 +99,11 @@ class BuildConfig:
     faiss_writer: bool = False
     embed_producer: bool = False
     consume_segments: bool = False
-    
+
     # Shard settings
     shard_id: int = 0
     num_shards: int = 1
-    
+
     # Index parameters
     papers_index: str = "hnsw"
     chunks_index: str = "ivfpq"
@@ -113,7 +114,7 @@ class BuildConfig:
     pq_m: int = 64
     nprobe: int | None = None
     ivf_nlist_forced: bool = False
-    
+
     # Chunking parameters
     chunk_target_chars: int = 1200
     chunk_min_chars: int = 300
@@ -121,7 +122,7 @@ class BuildConfig:
     include_tables: bool = False
     max_table_chars: int = 4000
     stage1_mode: str = "specter2"
-    
+
     # Embedding parameters
     embed_devices: str = "auto"
     embed_workers: int = 1
@@ -129,11 +130,11 @@ class BuildConfig:
     paper_embed_bs: int = 16
     chunk_embed_bs: int = 64
     parse_workers: int = 8
-    
+
     # SQLite parameters
     sqlite_journal_mode: str = "TRUNCATE"
     sqlite_busy_timeout_ms: int = 120000
-    
+
     # Paths (required - must be set explicitly)
     db_path: Path = field(default_factory=lambda: Path("litkit.db"))
     sqlite_dir: Path = field(default_factory=lambda: Path("sqlite"))
@@ -145,30 +146,30 @@ class BuildConfig:
     ckpt_path: Path = field(default_factory=lambda: Path("checkpoint.json"))
     ckpt_lock: Path = field(default_factory=lambda: Path(".ckpt.lock"))
     embed_segments_dir: Path = field(default_factory=lambda: Path("emb_segments"))
-    
+
     # Optional paths
     tar_dir: Path | None = None
     tar_manifest: Path | None = None
     embed_outdir: Path | None = None
-    
+
     # Misc
     quiet: bool = False
-    
+
     @property
     def is_multi_node(self) -> bool:
         """True if this is a multi-node build (sharded or producer/consumer)."""
         return self.num_shards > 1 or self.embed_producer or self.consume_only
-    
+
     @property
     def build_mode(self) -> str:
         """Return 'multi' or 'single' based on configuration."""
         return "multi" if self.is_multi_node else "single"
-    
+
     @property
     def effective_embed_outdir(self) -> Path:
         """Return the effective embedding output directory."""
         return self.embed_outdir if self.embed_outdir is not None else self.embed_segments_dir
-    
+
     def needs_corpus(self) -> bool:
         """Return True if this build mode requires corpus (tar) access."""
         # consume_only doesn't need corpus (only ingests pre-computed segments)
@@ -177,10 +178,10 @@ class BuildConfig:
             return False
         # Other modes that modify indices need corpus
         return self.rebuild or self.update or self.build_only or self.embed_producer
-    
+
     def validate(self) -> None:
         """Validate configuration for consistency.
-        
+
         Raises:
             ValueError: If configuration is invalid or inconsistent.
         """
@@ -204,7 +205,7 @@ class BuildConfig:
             raise ValueError("--consume-only requires --faiss-writer.")
         if self.init_indices_only and not self.faiss_writer:
             raise ValueError("--init-indices-only requires --faiss-writer.")
-        
+
         # Stage-1 and table guardrails
         if self.stage1_mode not in ("specter2", "mpnet", "none"):
             raise ValueError(
@@ -215,24 +216,22 @@ class BuildConfig:
 
         # Corpus checks
         if self.needs_corpus() and self.tar_dir is None and self.tar_manifest is None:
-            raise ValueError(
-                "No corpus source specified. Provide --tar-dir or --tar-manifest."
-            )
+            raise ValueError("No corpus source specified. Provide --tar-dir or --tar-manifest.")
 
 
 def build_config_from_args(args, *, paths: dict[str, Path]) -> BuildConfig:
     """Create a BuildConfig from an argparse Namespace and runtime paths.
-    
+
     Args:
         args: argparse Namespace from cli.py
         paths: Dictionary mapping path names to Path objects (from get_runtime())
                Expected keys: db_path, sqlite_dir, paper_index_path, chunk_index_path,
-               chunk_trained_flag, faiss_lock, db_lock, ckpt_path, ckpt_lock, 
+               chunk_trained_flag, faiss_lock, db_lock, ckpt_path, ckpt_lock,
                embed_segments_dir
-    
+
     Returns:
         BuildConfig: Populated configuration object
-    
+
     Example:
         >>> get_runtime()  # Ensure globals are bound
         >>> paths = {
@@ -253,11 +252,9 @@ def build_config_from_args(args, *, paths: dict[str, Path]) -> BuildConfig:
         faiss_writer=getattr(args, "faiss_writer", False),
         embed_producer=getattr(args, "embed_producer", False),
         consume_segments=getattr(args, "consume_segments", False),
-        
         # Shard settings
         shard_id=getattr(args, "shard_id", 0),
         num_shards=getattr(args, "num_shards", 1),
-        
         # Index parameters
         papers_index=getattr(args, "papers_index", "hnsw"),
         chunks_index=getattr(args, "chunks_index", "ivfpq"),
@@ -268,7 +265,6 @@ def build_config_from_args(args, *, paths: dict[str, Path]) -> BuildConfig:
         pq_m=getattr(args, "pq_m", 64),
         nprobe=getattr(args, "nprobe", None),
         ivf_nlist_forced=getattr(args, "_ivf_nlist_forced", False),
-        
         # Chunking parameters
         chunk_target_chars=getattr(args, "chunk_target_chars", 1200),
         chunk_min_chars=getattr(args, "chunk_min_chars", 300),
@@ -276,7 +272,6 @@ def build_config_from_args(args, *, paths: dict[str, Path]) -> BuildConfig:
         include_tables=getattr(args, "include_tables", False),
         max_table_chars=getattr(args, "max_table_chars", 4000),
         stage1_mode=getattr(args, "stage1_mode", None) or "specter2",
-        
         # Embedding parameters
         embed_devices=getattr(args, "embed_devices", "auto"),
         embed_workers=getattr(args, "embed_workers", 1),
@@ -284,11 +279,9 @@ def build_config_from_args(args, *, paths: dict[str, Path]) -> BuildConfig:
         paper_embed_bs=getattr(args, "paper_embed_bs", 16),
         chunk_embed_bs=getattr(args, "chunk_embed_bs", 64),
         parse_workers=getattr(args, "parse_workers", 8),
-        
         # SQLite parameters
         sqlite_journal_mode=getattr(args, "sqlite_journal_mode", "TRUNCATE"),
         sqlite_busy_timeout_ms=getattr(args, "sqlite_busy_timeout_ms", 120000),
-        
         # Paths (from runtime)
         db_path=paths["db_path"],
         sqlite_dir=paths["sqlite_dir"],
@@ -300,12 +293,10 @@ def build_config_from_args(args, *, paths: dict[str, Path]) -> BuildConfig:
         ckpt_path=paths["ckpt_path"],
         ckpt_lock=paths["ckpt_lock"],
         embed_segments_dir=paths["embed_segments_dir"],
-        
         # Optional paths (from args)
         tar_dir=getattr(args, "tar_dir", None),
         tar_manifest=getattr(args, "tar_manifest", None),
         embed_outdir=getattr(args, "embed_outdir", None),
-        
         # Misc
         quiet=getattr(args, "quiet", False),
     )

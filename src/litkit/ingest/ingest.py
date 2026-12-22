@@ -40,8 +40,6 @@ Notes:
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import gzip
 import hashlib
 import io
@@ -53,6 +51,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 from typing import IO, Any, NotRequired, TypedDict
 
 from lxml import etree
@@ -333,7 +332,9 @@ def _extract_prose_text(
                     length += 1 + int(space and length > 0)
                     space = False
             ends.append(length)
-        citations.extend((starts[a], ends[b], rid) for a, b, rid in anchors if a < b and starts[a] < ends[b])
+        citations.extend(
+            (starts[a], ends[b], rid) for a, b, rid in anchors if a < b and starts[a] < ends[b]
+        )
     return " ".join("".join(parts).split())
 
 
@@ -370,7 +371,9 @@ def _table_text(node: etree._Element, *, cell: bool = False) -> str:
     markers: list[tuple[int, int, str]] = []
     text = _extract_prose_text(node, citations=markers)
     if cell and "|" in text:
-        markers = [(a + text.count("|", 0, a), b + text.count("|", 0, b), rid) for a,b,rid in markers]
+        markers = [
+            (a + text.count("|", 0, a), b + text.count("|", 0, b), rid) for a, b, rid in markers
+        ]
         text = text.replace("|", r"\|")
     return _CitedText(text, markers) if markers else text
 
@@ -381,7 +384,7 @@ def _join_table(parts: list[str], sep: str) -> str:
     offset = 0
     for part in parts:
         if isinstance(part, _CitedText):
-            markers.extend((a+offset, b+offset, rid) for a,b,rid in part.citations)
+            markers.extend((a + offset, b + offset, rid) for a, b, rid in part.citations)
         offset += len(part) + len(sep)
     return _CitedText(text, markers) if markers else text
 
@@ -391,7 +394,7 @@ def _limit_table(text: str, limit: int) -> str:
     if isinstance(text, _CitedText) and result != text:
         # Truncation replaces the omitted suffix with an ellipsis.
         kept = len(result.removesuffix("...").rstrip())
-        return _CitedText(result, [(a,b,rid) for a,b,rid in text.citations if b <= kept])
+        return _CitedText(result, [(a, b, rid) for a, b, rid in text.citations if b <= kept])
     return result
 
 
@@ -443,7 +446,7 @@ def _linearize_table_wrap(
 
     if label and caption:
         sep = " " if label[-1] in ".:;" else ": "
-        title_line = _join_table([label,caption],sep)
+        title_line = _join_table([label, caption], sep)
     else:
         title_line = caption or label
 
@@ -486,7 +489,7 @@ def _linearize_table_wrap(
                     break
             if not cells or not any(cells):
                 return
-            row_line = _join_table(["| ",_join_table(cells, " | ")," |"], "")
+            row_line = _join_table(["| ", _join_table(cells, " | "), " |"], "")
             max_cols = max(max_cols, len(cells))
             scanned += len(row_line) + 1
             if in_thead or (all_th and not body_rows):
@@ -558,7 +561,7 @@ def _linearize_table_wrap(
     prefix_lines = [line for line in (title_line, *header_rows, sep_line) if line]
     data_lines = body_rows + foot_lines
     all_lines = prefix_lines + data_lines
-    full_text = _join_table(all_lines,"\n")
+    full_text = _join_table(all_lines, "\n")
 
     if not truncated and len(full_text) <= min(max_chars, chunk_chars):
         return [full_text]
@@ -567,7 +570,7 @@ def _linearize_table_wrap(
         if len(full_text) > max_chars:
             return [_limit_table(full_text, max_chars)]
         if truncated:
-            return [_limit_table(_join_table([full_text,"..."],"\n"), max_chars)]
+            return [_limit_table(_join_table([full_text, "..."], "\n"), max_chars)]
         return [full_text]
 
     # Split larger tables on row boundaries so each segment fits comfortably in the
@@ -640,16 +643,14 @@ def _linearize_table_wrap(
         if not last.endswith("..."):
             rem = max_chars - (total_chars - len(last))
             if len(last) + 4 <= rem:
-                segments[-1] = _join_table([last,"..."],"\n")
+                segments[-1] = _join_table([last, "..."], "\n")
             else:
-                segments[-1] = _limit_table(_join_table([last,"..."],"\n"), rem)
+                segments[-1] = _limit_table(_join_table([last, "..."], "\n"), rem)
 
     return [s for s in segments if s]
 
 
-def _source_path_from_nodes(
-    publisher_ids: list[etree._Element], member_name: str
-) -> str | None:
+def _source_path_from_nodes(publisher_ids: list[etree._Element], member_name: str) -> str | None:
     # Earlier text-fetch archives used an unmarked publisher-id and named each
     # member after the input (e.g. guides/manual.pdf.xml). Journal publisher
     # IDs otherwise have no relationship to filenames.
@@ -693,11 +694,10 @@ def _parse_year_text(raw: str) -> int | None:
 
 def _pub_date_priority(node: etree._Element) -> int:
     pub_type = (
-        node.get("pub-type")
-        or node.get("date-type")
-        or node.get("publication-format")
-        or ""
-    ).strip().lower()
+        (node.get("pub-type") or node.get("date-type") or node.get("publication-format") or "")
+        .strip()
+        .lower()
+    )
     if pub_type in ("ppub", "pub", "print"):
         return 0
     if pub_type in ("epub", "electronic", "epub-ppub"):
@@ -797,7 +797,11 @@ def _read_references(node: etree._Element) -> list[dict[str, str]] | None:
                         key, value = "doi", href
                 elif tag == "source":
                     parent = field.getparent()
-                    if parent is not None and parent.get("publication-type") in {"book", "report", "thesis"}:
+                    if parent is not None and parent.get("publication-type") in {
+                        "book",
+                        "report",
+                        "thesis",
+                    }:
                         key = "title"
                 if key and (value := value or _txt(field)):
                     item.setdefault(key, _identifier(key, value))
@@ -874,9 +878,7 @@ def parse_jats(
         pending_formula_page = None
         pending_formula_section = None
 
-    def _emit_item(
-        text: str, page: int | None, section: str | None, *, is_prose: bool
-    ) -> None:
+    def _emit_item(text: str, page: int | None, section: str | None, *, is_prose: bool) -> None:
         nonlocal prev_is_prose, prev_page, prev_section
         paras.append(text)
         pages.append(page)
@@ -1013,7 +1015,9 @@ def parse_jats(
                 nested_tables: list[etree._Element] = []
                 markers: list[tuple[int, int, str]] = []
                 text = _extract_prose_text(
-                    child, nested_tables=nested_tables if include_tables else None, citations=markers
+                    child,
+                    nested_tables=nested_tables if include_tables else None,
+                    citations=markers,
                 )
                 if text:
                     if pending_formula:
@@ -1022,7 +1026,7 @@ def parse_jats(
                             and pending_formula_section == current_section
                         ):
                             prefix = len(pending_formula) + 1
-                            markers = [(a+prefix, b+prefix, rid) for a,b,rid in markers]
+                            markers = [(a + prefix, b + prefix, rid) for a, b, rid in markers]
                             text = f"{pending_formula} {text}"
                             pending_formula = ""
                             pending_formula_page = None
@@ -1158,7 +1162,10 @@ def parse_jats(
     subjects = root.findall("{*}front/{*}article-meta/{*}article-categories//{*}subject")
     related = root.findall("{*}front/{*}article-meta/{*}related-article")
     labels = [raw_type, *(_txt(node) for node in subjects)]
-    if any(node.get("related-article-type") in {"retraction-in", "retraction-forward"} for node in related):
+    if any(
+        node.get("related-article-type") in {"retraction-in", "retraction-forward"}
+        for node in related
+    ):
         labels.append("retracted")
     meta["article_type"] = raw_type
     meta["publication_types"], meta["retracted"] = classify(labels)
@@ -1192,23 +1199,44 @@ def parse_pubmed(tree: etree._ElementTree) -> ArticleMeta:
     records = tree.xpath('(//*[local-name()="PubmedArticle"])[1]')
     article = records[0] if records else tree.getroot()
     xp = article.xpath
-    if _localname(article.tag) == "PubmedBookArticle" or (_localname(article.tag)=="PubmedArticleSet" and not records):
+    if _localname(article.tag) == "PubmedBookArticle" or (
+        _localname(article.tag) == "PubmedArticleSet" and not records
+    ):
         books = article.xpath("descendant-or-self::*[local-name()='PubmedBookArticle']")
         if books:
             xp = books[0].xpath
-            title = xp("string(.//*[local-name()='BookDocument']/*[local-name()='Book']/*[local-name()='BookTitle'])")
-            title = xp("string(.//*[local-name()='BookDocument']/*[local-name()='ArticleTitle'])") or title
-            abstract = " ".join(_txt(n) for n in xp(".//*[local-name()='BookDocument']/*[local-name()='Abstract']/*[local-name()='AbstractText']"))
-            return {"pmid": xp("string(.//*[local-name()='BookDocument']/*[local-name()='PMID'])").strip(),
-                    "pmcid": "", "title": title.strip(), "abstract": abstract.strip(), "paragraphs": [],
-                    "text_source": "pubmed"}
+            title = xp(
+                "string(.//*[local-name()='BookDocument']/*[local-name()='Book']/*[local-name()='BookTitle'])"
+            )
+            title = (
+                xp("string(.//*[local-name()='BookDocument']/*[local-name()='ArticleTitle'])")
+                or title
+            )
+            abstract = " ".join(
+                _txt(n)
+                for n in xp(
+                    ".//*[local-name()='BookDocument']/*[local-name()='Abstract']/*[local-name()='AbstractText']"
+                )
+            )
+            return {
+                "pmid": xp(
+                    "string(.//*[local-name()='BookDocument']/*[local-name()='PMID'])"
+                ).strip(),
+                "pmcid": "",
+                "title": title.strip(),
+                "abstract": abstract.strip(),
+                "paragraphs": [],
+                "text_source": "pubmed",
+            }
     pmid = xp('string(.//*[local-name()="MedlineCitation"]/*[local-name()="PMID"][1])').strip()
     title = xp('string(.//*[local-name()="Article"]/*[local-name()="ArticleTitle"][1])').strip()
     abs_nodes = xp(
         './/*[local-name()="Article"]/*[local-name()="Abstract"]/*[local-name()="AbstractText"]'
     )
     if not abs_nodes:
-        abs_nodes = xp('.//*[local-name()="MedlineCitation"]/*[local-name()="OtherAbstract"]/*[local-name()="AbstractText"]')
+        abs_nodes = xp(
+            './/*[local-name()="MedlineCitation"]/*[local-name()="OtherAbstract"]/*[local-name()="AbstractText"]'
+        )
     abstract = " ".join(_txt(n) for n in abs_nodes).strip()
     # The article's own IDs only: PubmedData/ReferenceList/Reference/ArticleIdList
     # holds the DOIs of cited papers.
@@ -1222,21 +1250,29 @@ def parse_pubmed(tree: etree._ElementTree) -> ArticleMeta:
         ).strip()
     )
     year_raw = (
-        xp('string(.//*[local-name()="JournalIssue"]/*[local-name()="PubDate"]/*[local-name()="Year"][1])').strip()
+        xp(
+            'string(.//*[local-name()="JournalIssue"]/*[local-name()="PubDate"]/*[local-name()="Year"][1])'
+        ).strip()
         or xp(
             'string(.//*[local-name()="JournalIssue"]/*[local-name()="PubDate"]/*[local-name()="MedlineDate"][1])'
         ).strip()
     )
     year = _parse_year_text(year_raw)
     journal = (
-        xp('string(.//*[local-name()="Article"]/*[local-name()="Journal"]/*[local-name()="Title"][1])').strip()
+        xp(
+            'string(.//*[local-name()="Article"]/*[local-name()="Journal"]/*[local-name()="Title"][1])'
+        ).strip()
         or xp(
             'string(.//*[local-name()="Article"]/*[local-name()="Journal"]/*[local-name()="ISOAbbreviation"][1])'
         ).strip()
-        or xp('string(.//*[local-name()="MedlineJournalInfo"]/*[local-name()="MedlineTA"][1])').strip()
+        or xp(
+            'string(.//*[local-name()="MedlineJournalInfo"]/*[local-name()="MedlineTA"][1])'
+        ).strip()
     )
     authors_list: list[str] = []
-    for author_el in xp('.//*[local-name()="Article"]/*[local-name()="AuthorList"]/*[local-name()="Author"]'):
+    for author_el in xp(
+        './/*[local-name()="Article"]/*[local-name()="AuthorList"]/*[local-name()="Author"]'
+    ):
         last = ""
         fore = ""
         initials = ""
@@ -1260,7 +1296,9 @@ def parse_pubmed(tree: etree._ElementTree) -> ArticleMeta:
 
     meta: ArticleMeta = {
         "pmid": pmid,
-        "pmcid": xp('string(.//*[local-name()="PubmedData"]/*[local-name()="ArticleIdList"]/*[local-name()="ArticleId"][@IdType="pmc"][1])').strip(),
+        "pmcid": xp(
+            'string(.//*[local-name()="PubmedData"]/*[local-name()="ArticleIdList"]/*[local-name()="ArticleId"][@IdType="pmc"][1])'
+        ).strip(),
         "text_source": "pubmed",
         "title": title or "",
         "abstract": abstract or "",
@@ -1272,8 +1310,10 @@ def parse_pubmed(tree: etree._ElementTree) -> ArticleMeta:
         meta["year"] = year
     from litkit.ingest.publication_types import classify
 
-    types = xp('.//*[local-name()="MedlineCitation"]/*[local-name()="Article"]'
-               '/*[local-name()="PublicationTypeList"]/*[local-name()="PublicationType"]')
+    types = xp(
+        './/*[local-name()="MedlineCitation"]/*[local-name()="Article"]'
+        '/*[local-name()="PublicationTypeList"]/*[local-name()="PublicationType"]'
+    )
     labels = [_txt(node) for node in types]
     if xp('.//*[local-name()="CommentsCorrections"][@RefType="RetractionIn"]'):
         labels.append("retracted")
@@ -1486,7 +1526,9 @@ def iter_tar_paths(
             except OSError as e:
                 # Another suffix may be readable or short enough for this filesystem.
                 error_detail = f": {e}"
-        logger.warning("[manifest] skipping unresolved entry %r (base=%s)%s", tok, base, error_detail)
+        logger.warning(
+            "[manifest] skipping unresolved entry %r (base=%s)%s", tok, base, error_detail
+        )
         return None
 
     if manifest is not None:
@@ -1502,7 +1544,6 @@ def iter_tar_paths(
                 seen.add(p)
                 yield p
         return
-
 
     # No manifest: require a directory to scan.
     if tar_dir is None:
@@ -1558,18 +1599,23 @@ def iter_tar_xml_streams(
     legacy_member: Callable[[str, IO[bytes]], bool] | None = None,
 ) -> Iterator[tuple[tarfile.TarInfo, IO[bytes]]]:
     from litkit.ingest.pubmed_bulk import member_records
+
     if str(tar_path).lower().endswith(".xml.gz"):
         path = Path(tar_path)
         stat = path.stat()
-        source = SimpleNamespace(name=path.name[:-3],size=stat.st_size,mtime=stat.st_mtime)
-        with gzip.open(path,"rb") as stream:
-            yield from member_records(source,stream,distribution=True)
+        source = SimpleNamespace(name=path.name[:-3], size=stat.st_size, mtime=stat.st_mtime)
+        with gzip.open(path, "rb") as stream:
+            yield from member_records(source, stream, distribution=True)
         return
     with _open_tar_safely(tar_path) as tf:
         if tf is None:
             return
+
         def open_legacy(info, source):
-            return tf.extractfile(info) if legacy_member and legacy_member(info.name, source) else None
+            return (
+                tf.extractfile(info) if legacy_member and legacy_member(info.name, source) else None
+            )
+
         for member in _iter_xml_members(tf, exts):
             try:
                 stream = tf.extractfile(member)
@@ -1578,7 +1624,9 @@ def iter_tar_xml_streams(
                 continue
             if stream is not None:
                 with stream:
-                    yield from member_records(member, stream, open_legacy=open_legacy if legacy_member else None)
+                    yield from member_records(
+                        member, stream, open_legacy=open_legacy if legacy_member else None
+                    )
 
 
 # -------------------------------
@@ -1643,9 +1691,17 @@ def _parse_xml_bytes(
 
 class TarMemberMeta:
     """Minimal file metadata from a tar member, used for checkpointing."""
+
     __slots__ = ("name", "size", "mtime", "content_sha256", "bulk_record")
 
-    def __init__(self, name: str, size: int, mtime: float, content_sha256: bytes | None = None, bulk_record: bool = False):
+    def __init__(
+        self,
+        name: str,
+        size: int,
+        mtime: float,
+        content_sha256: bytes | None = None,
+        bulk_record: bool = False,
+    ):
         self.name = name
         self.size = size
         self.mtime = mtime
@@ -1724,7 +1780,13 @@ def parallel_iter_tar_articles(
                     )
                 else:
                     future = pool.submit(_parse_xml_bytes, data, member.name)
-                pending[future] = TarMemberMeta(member.name, member.size, member.mtime, hashlib.sha256(data).digest(), getattr(member, "bulk_record", False))
+                pending[future] = TarMemberMeta(
+                    member.name,
+                    member.size,
+                    member.mtime,
+                    hashlib.sha256(data).digest(),
+                    getattr(member, "bulk_record", False),
+                )
 
             if not pending:
                 return

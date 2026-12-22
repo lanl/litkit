@@ -162,7 +162,10 @@ class LegacyArchives:
 
                     self.catalog.executemany(
                         "INSERT OR IGNORE INTO archive_members VALUES (?,?)",
-                        ((number, record_name(info, meta)) for info, meta in iter_tar_articles(path)),
+                        (
+                            (number, record_name(info, meta))
+                            for info, meta in iter_tar_articles(path)
+                        ),
                     )
                 else:
                     with tarfile.open(path, "r|*") as handle:
@@ -491,7 +494,8 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                 ),
             )
             for path, pid, current in db.execute(
-                f"SELECT f.path,f.paper_id,{member} FROM files f JOIN papers p ON p.id=f.paper_id" + where,
+                f"SELECT f.path,f.paper_id,{member} FROM files f JOIN papers p ON p.id=f.paper_id"
+                + where,
                 allowed,
             ):
                 original, member_name = legacy.member(path, archive_candidates(path, records))
