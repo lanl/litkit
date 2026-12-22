@@ -59,6 +59,42 @@ def test_nested_and_floated_captions_have_independent_passages():
     ]
 
 
+def test_group_caption_and_individual_panels_are_separate():
+    xml = b"""<article><body><p>See <fig-group><label>Figure 4</label>
+      <caption><p>Quartzite <xref ref-type="bibr" rid="r1">[1]</xref>.</p></caption>
+      <fig><label>A</label><graphic/></fig>
+      <fig><label>B</label><caption><p>Close-up.</p></caption></fig>
+    </fig-group>below.</p></body></article>"""
+    meta = parse_xml_fileobj(io.BytesIO(xml), include_figures=True)
+    chunks = pack_body(meta, 1200, 300, 200)
+    assert [(c.section, c[0], c.citations) for c in chunks] == [
+        (None, "See below.", ()),
+        ("Figure 4", "Figure 4: Quartzite [1].", ("r1",)),
+        ("B", "B: Close-up.", ()),
+    ]
+    # Unchanged text is required to verify passage hashes in older releases.
+    legacy = parse_xml_fileobj(io.BytesIO(xml))
+    assert legacy["paragraphs"] == ["See Figure 4 below."]
+
+
+@pytest.mark.parametrize("figures", [False, True])
+def test_inline_supplement_labels_and_tables_survive(figures):
+    xml = b"""<article><body>
+      <p>See <supplementary-material><label>Appendix S1</label></supplementary-material> for details.</p>
+      <supplementary-material>
+        <fig><caption><p>Supplementary figure.</p></caption></fig>
+        <table-wrap><label>Table S1</label><caption><p>Amplification.</p></caption>
+          <table><tbody><tr><td>1.207</td></tr></tbody></table>
+        </table-wrap>
+      </supplementary-material>
+    </body></article>"""
+    meta = parse_xml_fileobj(io.BytesIO(xml), include_figures=figures, include_tables=True)
+    assert meta["paragraphs"] == [
+        "See Appendix S1 for details.",
+        "Table S1: Amplification.\n| 1.207 |",
+    ]
+
+
 def test_figure_and_table_flags_are_independent():
     xml = b"""<article><body><p>Body.
         <fig><label>Fig 1</label><caption><p>Caption.</p></caption></fig>

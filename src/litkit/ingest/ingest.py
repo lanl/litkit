@@ -89,8 +89,7 @@ _BLOCK_TAGS = frozenset(
         "label",
     }
 )
-_FLOAT_TAGS = frozenset({"fig", "fig-group", "table-wrap", "table-wrap-group"})
-_SKIP_IN_PROSE_TAGS = _FLOAT_TAGS | {"ref-list", "caption", "supplementary-material"}
+_FLOAT_TAGS = frozenset({"fig", "table-wrap", "table-wrap-group"})
 _CLOSING_PUNCT = frozenset(".,;:!?)]}")
 _MAX_COLSPAN = 16
 
@@ -262,6 +261,7 @@ def _extract_prose_text(
     node: etree._Element,
     *,
     nested_floats: list[etree._Element] | None = None,
+    include_figures: bool = False,
     citations: list[tuple[int, int, str]] | None = None,
 ) -> str:
     """Extract normalized prose text from a JATS node, cleaning embedded math formulas."""
@@ -296,8 +296,9 @@ def _extract_prose_text(
                     parts.append(" ")
                     parts.append(math)
                     parts.append(" ")
-            elif tag in _SKIP_IN_PROSE_TAGS:
-                if nested_floats is not None and tag in _FLOAT_TAGS:
+            # Older indexes include inline group labels in the surrounding text.
+            elif tag in _FLOAT_TAGS or (include_figures and tag == "fig-group"):
+                if nested_floats is not None:
                     nested_floats.append(child)
             elif tag == "xref" and child.get("ref-type") == "bibr" and citations is not None:
                 start = len(parts)
@@ -309,7 +310,7 @@ def _extract_prose_text(
                 parts.append(" ")
                 _walk(child)
                 parts.append(" ")
-            else:
+            elif tag not in ("caption", "ref-list"):
                 _walk(child)
             if child.tail:
                 parts.append(child.tail)
@@ -900,6 +901,11 @@ def parse_jats(
             _emit_item(str(seg), page, table_section, is_prose=False)
 
     def _emit_figure(fig: etree._Element, page: int | None) -> None:
+        # Keep embedded prose and tables in supplements, but skip their figures.
+        if any(
+            _localname(parent.tag) == "supplementary-material" for parent in fig.iterancestors()
+        ):
+            return
         caption_node = fig.find("{*}caption")
         if caption_node is None or max_figure_chars <= 0:
             return
@@ -918,11 +924,12 @@ def parse_jats(
 
     def _emit_float(node: etree._Element, page: int | None) -> None:
         tag = _localname(node.tag)
-        if tag == "fig" and include_figures:
+        if include_figures and tag in ("fig", "fig-group"):
             _emit_figure(node, page)
-        elif tag == "table-wrap" and include_tables:
+        elif include_tables and tag == "table-wrap":
             _emit_table_wrap(node, page)
-        elif tag in ("fig-group", "table-wrap-group", "floats-group"):
+        # A shared group caption can coexist with individually captioned panels.
+        if tag in ("fig-group", "table-wrap-group", "floats-group"):
             for child in node:
                 _emit_float(child, page)
 
@@ -1014,7 +1021,7 @@ def parse_jats(
             if tag == "ref-list":
                 _add_references(child)
                 continue
-            if tag in ("caption", "supplementary-material"):
+            if tag == "caption":
                 continue
             if tag == "sec":
                 if child.get("sec-type") == "page":
@@ -1046,6 +1053,7 @@ def parse_jats(
                 text = _extract_prose_text(
                     child,
                     nested_floats=nested_floats if include_tables or include_figures else None,
+                    include_figures=include_figures,
                     citations=markers,
                 )
                 if text:
@@ -1065,8 +1073,8 @@ def parse_jats(
                     if markers:
                         paragraph_citations[len(paras)] = markers
                     _emit_item(text, current_page, current_section, is_prose=True)
-                for node in nested_floats:
-                    _emit_float(node, current_page)
+                for nested in nested_floats:
+                    _emit_float(nested, current_page)
             elif tag == "disp-formula":
                 eq = _extract_formula(child, display=True, allow_fallback=False)
                 if not eq:
@@ -1097,7 +1105,7 @@ def parse_jats(
                 else:
                     _flush_pending_formula()
                     _emit_item(eq, current_page, current_section, is_prose=False)
-            elif tag in _FLOAT_TAGS:
+            elif tag in ("fig", "table-wrap") or (include_figures and tag == "fig-group"):
                 _emit_float(child, current_page)
             else:
                 _walk_body(child, current_page, current_section)
