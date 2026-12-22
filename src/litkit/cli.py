@@ -12,7 +12,7 @@ This module provides the command-line interface for litkit, including:
 
 Business logic is delegated to well-organized submodules:
 - litkit.db: SQLite operations
-- litkit.index: FAISS index operations  
+- litkit.index: FAISS index operations
 - litkit.build: Build pipeline orchestration
 - litkit.retrieval: RAG retrieval pipeline
 - litkit.segments: Embedding segment I/O
@@ -45,9 +45,8 @@ def _version_banner() -> str:
 import argparse
 import logging
 import threading
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
-
 
 # Third-party import used early in XML parsing utilities.
 # from lxml import etree
@@ -56,7 +55,7 @@ from types import SimpleNamespace
 # ═══════════════════════════════════════════════════════════════════════════════
 # IMPORT STRATEGY: Stdlib + lightweight only at module level
 # ═══════════════════════════════════════════════════════════════════════════════
-# 
+#
 # Module-level imports must NOT pull in faiss, numpy, torch, lxml, transformers.
 # This ensures `python -m litkit --help` and `python -m litkit --version` work
 # even if heavy dependencies are missing.
@@ -72,19 +71,21 @@ from types import SimpleNamespace
 #   - litkit.config.paths (pure Python)
 #   - TYPE_CHECKING blocks for type hints
 # ═══════════════════════════════════════════════════════════════════════════════
+from typing import TYPE_CHECKING, Any
 
-from typing import TYPE_CHECKING
-
-from litkit.progress import (
-    eprint as _eprint,
-)
 from litkit.concurrent import (
     FileLock as _FileLockBase,
+)
+from litkit.concurrent import (
     LockManager,
+)
+from litkit.progress import (
+    eprint as _eprint,
 )
 
 # Type hints only - not imported at runtime
 if TYPE_CHECKING:
+    from litkit.config.paths import WorkspacePaths
     from litkit.embeddings.base import Embedder
     from litkit.ingest.ingest import ArticleMeta, TarMemberMeta
 # Heavy imports (litkit.db, litkit.segments, litkit.embeddings.*, litkit.ingest.*)
@@ -97,54 +98,90 @@ _deps: SimpleNamespace | None = None  # Populated by _load_heavy_deps()
 
 def _load_internal_modules() -> SimpleNamespace:
     """Load heavy litkit internal modules (db, segments, embeddings, etc).
-    
+
     This imports modules that are part of litkit itself and always succeed
     if litkit is installed correctly. These pull in torch, transformers,
     lxml, numpy etc. which is why they're deferred.
-    
+
     Separate from _probe_faiss() to make failure modes clear:
     - Internal module import failure = broken litkit install
     - FAISS probe failure = optional dependency missing
-    
+
     Returns:
         SimpleNamespace with all imported functions/classes.
     """
+    from litkit.db import (
+        DEFAULT_STAGE1_MODE as db_default_stage1_mode,
+    )
+    from litkit.db import (
+        chunk_ids_to_paper_ids as db_chunk_ids_to_paper_ids,
+    )
+    from litkit.db import (
+        connect_db as db_connect_db,
+    )
+    from litkit.db import (
+        flush_pending_marks as db_flush_pending_marks,
+    )
+    from litkit.db import (
+        get_recorded_stage1_mode as db_get_recorded_stage1_mode,
+    )
+    from litkit.db import (
+        get_stage1_mode as db_get_stage1_mode,
+    )
+    from litkit.db import (
+        init_db as db_init_db,
+    )
+    from litkit.db import (
+        init_shard_db as db_init_shard_db,
+    )
+    from litkit.db import (
+        load_temp_candidates as db_load_temp_candidates,
+    )
+    from litkit.db import (
+        set_stage1_mode as db_set_stage1_mode,
+    )
+    from litkit.db import (
+        shard_db_path as db_shard_db_path,
+    )
     from litkit.embeddings.devices import configure_threads, detect_device
     from litkit.embeddings.factory import make_chunk_embedder, make_paper_embedder
     from litkit.formatting.answers import normalize_answer_and_build_refs, render_references
+    from litkit.ingest import is_uncompressed_tar, shard_filter
     from litkit.ingest.ingest import (
         iter_tar_paths,
         iter_tar_xml_streams,
         parallel_iter_tar_articles,
         parse_xml_fileobj,
     )
-    from litkit.ingest import is_uncompressed_tar, shard_filter
-    from litkit.db import (
-        DEFAULT_STAGE1_MODE as db_default_stage1_mode,
-        init_db as db_init_db,
-        init_shard_db as db_init_shard_db,
-        connect_db as db_connect_db,
-        get_recorded_stage1_mode as db_get_recorded_stage1_mode,
-        get_stage1_mode as db_get_stage1_mode,
-        set_stage1_mode as db_set_stage1_mode,
-        shard_db_path as db_shard_db_path,
-        chunk_ids_to_paper_ids as db_chunk_ids_to_paper_ids,
-        flush_pending_marks as db_flush_pending_marks,
-        load_temp_candidates as db_load_temp_candidates,
+    from litkit.segments import (
+        ChunkSegmentWriter,
+        SegmentWriter,
+    )
+    from litkit.segments import (
+        ConsumerCoordinator as SegConsumerCoordinator,
+    )
+    from litkit.segments import (
+        ProducerCoordinator as SegProducerCoordinator,
+    )
+    from litkit.segments import (
+        has_segment_files as seg_has_segment_files,
+    )
+    from litkit.segments import (
+        ingest_chunk_segments as seg_ingest_chunk_segments,
+    )
+    from litkit.segments import (
+        ingest_paper_segments as seg_ingest_paper_segments,
+    )
+    from litkit.segments import (
+        read_build_meta as seg_read_build_meta,
     )
     from litkit.segments import (
         validate_shard_consistency as seg_validate_shard_consistency,
-        write_build_meta as seg_write_build_meta,
-        read_build_meta as seg_read_build_meta,
-        has_segment_files as seg_has_segment_files,
-        SegmentWriter,
-        ChunkSegmentWriter,
-        ProducerCoordinator as SegProducerCoordinator,
-        ConsumerCoordinator as SegConsumerCoordinator,
-        ingest_paper_segments as seg_ingest_paper_segments,
-        ingest_chunk_segments as seg_ingest_chunk_segments,
     )
-    
+    from litkit.segments import (
+        write_build_meta as seg_write_build_meta,
+    )
+
     return SimpleNamespace(
         # Embeddings
         configure_threads=configure_threads,
@@ -189,23 +226,24 @@ def _load_internal_modules() -> SimpleNamespace:
 
 def _probe_faiss() -> bool:
     """Probe FAISS availability and configure if present.
-    
+
     Returns True if faiss is importable and usable, False otherwise.
-    
+
     Side effects (if available):
     - Sets faiss.cvar.seed for reproducible IVF training
-    
+
     This is separate from _load_internal_modules() because:
     1. FAISS is optional for some operations (--help, early validation)
     2. Failure here != broken install, just missing optional dep
     3. Makes it easy to add more optional probes (torch version, cuda, etc.)
-    
+
     Does NOT raise on missing faiss - caller uses _require_faiss() for that.
     """
     # IMPORTANT: Only catch ImportError (missing faiss), NOT other exceptions.
     # A broken faiss install should fail fast, not be silently ignored.
     try:
         import faiss
+
         try:
             faiss.cvar.seed = int(os.environ.get("LITKIT_FAISS_SEED", "123456"))
         except AttributeError:
@@ -217,21 +255,21 @@ def _probe_faiss() -> bool:
 
 def _load_heavy_deps() -> None:
     """Idempotent, thread-safe loader for heavy dependencies.
-    
+
     Orchestrates loading of:
     1. Internal litkit modules (db, segments, embeddings, etc.) via _load_internal_modules()
     2. Optional third-party deps probe (FAISS) via _probe_faiss()
-    
+
     Must be called at the top of any function that uses:
     - litkit.embeddings.* (torch, transformers)
     - litkit.db.* (sqlite3 wrappers)
     - litkit.segments.* (numpy)
     - litkit.ingest.* (lxml)
     - litkit.formatting.* (answer rendering)
-    
+
     Safe to call multiple times from multiple threads; only loads once.
     Uses double-checked locking to avoid races while minimizing lock contention.
-    
+
     After loading, access dependencies via `_deps.name` (e.g., `_deps.db_connect_db`).
     """
     global _deps
@@ -240,13 +278,13 @@ def _load_heavy_deps() -> None:
     with _heavy_lock:
         if _deps is not None:  # Double-check inside lock
             return
-        
+
         # Load internal litkit modules (always required for most operations)
         modules = _load_internal_modules()
-        
+
         # Probe optional third-party dependencies
         faiss_available = _probe_faiss()
-        
+
         # Reserved keys that _load_heavy_deps() sets explicitly (not from modules)
         # If modules ever exports a conflicting name, we fail fast rather than
         # silently overriding with zero warning.
@@ -258,7 +296,7 @@ def _load_heavy_deps() -> None:
                 f"_load_internal_modules() exported reserved key(s): {collisions}. "
                 "Rename in the module to avoid namespace collision with _load_heavy_deps()."
             )
-        
+
         # Consolidate into deps namespace (collision-safe after check above)
         _deps = SimpleNamespace(
             faiss_available=faiss_available,
@@ -266,13 +304,12 @@ def _load_heavy_deps() -> None:
         )
 
 
-
 def deps() -> SimpleNamespace:
     """Load heavy dependencies (idempotent) and return the deps namespace.
-    
+
     Use this instead of accessing _deps directly to ensure deps are loaded
     and avoid NoneType crashes if someone forgets _load_heavy_deps().
-    
+
     Example:
         d = deps()
         conn = d.db_connect_db(...)
@@ -284,14 +321,14 @@ def deps() -> SimpleNamespace:
 
 def _require_faiss(context: str = "this operation") -> None:
     """Fail fast if FAISS is not available.
-    
+
     FAISS is required for build and retrieval operations:
     - Build paths: creating/updating indices (--rebuild, --update, --build-only, etc.)
     - Query paths: shortlist_papers(), search_chunks_constrained()
     - Maintenance: --reconcile-only, --consume-only
-    
+
     NOT required for: --help, --version, early validation errors, pure-SQLite queries.
-    
+
     Call this early in any code path that touches FAISS indices.
     """
     d = deps()
@@ -306,17 +343,17 @@ def _require_faiss(context: str = "this operation") -> None:
 
 def _maybe_cleanup_own_stale_guard():
     """Best-effort cleanup of a guard file left by THIS process.
-    
+
     Only removes the guard if ALL three conditions match:
     1. PID matches os.getpid()
     2. Host matches socket.gethostname()
     3. Timestamp is within a reasonable window (7 days)
-    
+
     This handles the case where the same process tries to re-create
     a guard (e.g., after a soft restart), but does NOT clean up
     guards left by crashed processes - that's handled by TTL-based
     stale detection in _create_writer_guard_or_exit.
-    
+
     Why all three checks? On busy HPC clusters, PID reuse is not rare.
     A stale guard from a dead process could have the same PID as the
     current process (after kernel PID wraparound). Requiring host match
@@ -324,7 +361,7 @@ def _maybe_cleanup_own_stale_guard():
     """
     import socket
     import time
-    
+
     get_runtime()  # ensure WRITER_GUARD is bound
     try:
         if WRITER_GUARD.exists():
@@ -332,19 +369,21 @@ def _maybe_cleanup_own_stale_guard():
             parts = WRITER_GUARD.read_text().split()
             if len(parts) < 3:
                 return  # malformed guard, don't touch
-            
+
             pid_str, host, ts_str = parts[0], parts[1], parts[2]
-            
+
             # Only cleanup if ALL three match "this process":
             # 1. PID matches current process
             # 2. Host matches current hostname (guards against PID reuse on different node)
             # 3. Timestamp is within reasonable window (7 days = 604800 sec)
             MAX_AGE_SEC = 604800  # 7 days
-            if (pid_str.isdigit() 
+            if (
+                pid_str.isdigit()
                 and int(pid_str) == os.getpid()
                 and host == socket.gethostname()
-                and ts_str.isdigit() 
-                and (time.time() - int(ts_str)) < MAX_AGE_SEC):
+                and ts_str.isdigit()
+                and (time.time() - int(ts_str)) < MAX_AGE_SEC
+            ):
                 WRITER_GUARD.unlink(missing_ok=True)
     except Exception:
         pass
@@ -352,14 +391,14 @@ def _maybe_cleanup_own_stale_guard():
 
 def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
     """Create a writer guard file or exit if another writer is active.
-    
+
     Stdlib imports (atexit, errno, signal, socket, time) are deferred to this function
     to minimize import-time side effects for --help/--version.
-    
+
     Uses a bounded retry loop (max 2 attempts) to handle stale guard cleanup.
-    
+
     DESIGN DECISIONS (cross-host TTL eviction & signal handling):
-    
+
     1. Cross-host guard handling:
        - On same host: we check PID liveness via os.kill(pid, 0) before evicting
        - On different host: we REFUSE to auto-evict (cannot verify PID liveness)
@@ -371,7 +410,7 @@ def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
          * SLURM scripts include `rm -f $WORKSPACE/sqlite/faiss_writer.guard` at job start
          * Users can manually remove stale guards if certain the other job is dead
        - Rationale: false eviction is catastrophic; manual intervention is safer
-    
+
     2. Signal handler uses os._exit(1):
        - On SIGINT/SIGTERM, we clean up the guard file then os._exit(1)
        - This bypasses normal Python shutdown (atexit, finally, destructors)
@@ -389,7 +428,7 @@ def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
     import signal
     import socket
     import time
-    
+
     paths = get_runtime()
     if os.name == "nt":
         # Windows owns the guard for the process lifetime, including crash cleanup.
@@ -420,9 +459,7 @@ def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
         try:
             # Use os.fspath() for explicit Path→str conversion (consistent with other os.* calls)
             fd = os.open(os.fspath(WRITER_GUARD), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(
-                fd, f"{os.getpid()} {socket.gethostname()} {int(time.time())}\n".encode()
-            )
+            os.write(fd, f"{os.getpid()} {socket.gethostname()} {int(time.time())}\n".encode())
             try:
                 os.fsync(fd)
             except Exception:
@@ -442,7 +479,7 @@ def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
                     # Non-writer roles (--embed-producer, query-only) do NOT get this
                     # handler - they use normal Python shutdown.
                     # ═══════════════════════════════════════════════════════════════
-                    
+
                     # HARD KILL on SIGINT/SIGTERM: clean up guard file, then os._exit(1).
                     #
                     # WHY os._exit(1) instead of sys.exit():
@@ -465,11 +502,16 @@ def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
                     # NOTE: Signal handlers are installed AFTER guard creation and fsync,
                     # so we cannot exit mid-guard-write. Logging is explicit and flushed
                     # before os._exit() per red team feedback.
-                    
+
                     def _signal_exit_handler(signum, frame):
                         """Hard exit handler with explicit logging before os._exit(1)."""
                         import signal as sig_mod  # local import to get signal names
-                        sig_name = sig_mod.Signals(signum).name if hasattr(sig_mod, 'Signals') else f"signal {signum}"
+
+                        sig_name = (
+                            sig_mod.Signals(signum).name
+                            if hasattr(sig_mod, "Signals")
+                            else f"signal {signum}"
+                        )
                         # Write to stderr and flush immediately before hard exit
                         msg = f"\n[signal] Received {sig_name}; cleaning up guard and exiting (hard exit).\n"
                         msg += "[signal] NOTE: reconcile+backfill will repair any partial state on next startup.\n"
@@ -480,7 +522,7 @@ def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
                             pass  # best effort - don't let logging failure block cleanup
                         _cleanup_guard()
                         os._exit(1)
-                    
+
                     signal.signal(signal.SIGINT, _signal_exit_handler)
                     signal.signal(signal.SIGTERM, _signal_exit_handler)
             except Exception:
@@ -500,9 +542,11 @@ def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
                 if len(parts) >= 2:
                     guard_host = parts[1]
                 if len(parts) >= 3:
-                    try: ts = int(parts[2])
-                    except ValueError: ts = 0
-                
+                    try:
+                        ts = int(parts[2])
+                    except ValueError:
+                        ts = 0
+
                 # Explicit malformed guard detection: if we couldn't parse PID or host,
                 # the guard file is corrupt (not just "another writer active").
                 # Give a targeted message instead of the confusing generic error.
@@ -515,7 +559,7 @@ def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
                         f"           rm {WRITER_GUARD}\n"
                     )
                     sys.exit(2)
-                
+
                 # TTL ≤ 0 means "never consider guards stale" (manual cleanup required).
                 if ttl_sec > 0 and ts and (time.time() - ts) > ttl_sec and attempt == 0:
                     # Guard appears stale by timestamp, but check PID liveness first
@@ -526,7 +570,9 @@ def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
                         try:
                             os.kill(guard_pid, 0)  # Signal 0 = check existence
                             is_live = True
-                            _eprint(f"[writer] Guard PID {guard_pid} is still alive (long build?). Not evicting.")
+                            _eprint(
+                                f"[writer] Guard PID {guard_pid} is still alive (long build?). Not evicting."
+                            )
                         except OSError as e:
                             # ESRCH (no such process) or EPERM (exists but we can't signal)
                             if e.errno == errno.ESRCH:
@@ -547,12 +593,16 @@ def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
                             f"           rm {WRITER_GUARD}\n"
                         )
                         sys.exit(2)
-                    
+
                     # Same host: we verified PID is dead (is_live=False), safe to evict
                     if not is_live:
-                        _eprint(f"[writer] Guard appears stale (> {ttl_sec}s, process dead): {info}. Attempting exclusive cleanup.")
+                        _eprint(
+                            f"[writer] Guard appears stale (> {ttl_sec}s, process dead): {info}. Attempting exclusive cleanup."
+                        )
                         try:
-                            stale = WRITER_GUARD.with_name(f"{WRITER_GUARD.name}.stale.{os.getpid()}")
+                            stale = WRITER_GUARD.with_name(
+                                f"{WRITER_GUARD.name}.stale.{os.getpid()}"
+                            )
                             # Atomic claim: if this replace fails, someone else is cleaning.
                             os.replace(WRITER_GUARD, stale)
                             stale.unlink(missing_ok=False)
@@ -562,16 +612,17 @@ def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
                             sys.exit(2)
             except Exception:
                 pass
-            
+
             if stale_cleaned:
                 continue  # Retry exactly once after successful cleanup
-            
+
             # Not stale, or already retried, or couldn't determine staleness
             sys.stderr.write(
                 f"[writer] Another FAISS writer appears active (guard {WRITER_GUARD} exists: {info}).\n"
                 "Stop the other job or remove the stale guard if you are sure it is dead.\n"
             )
             sys.exit(2)
+
 
 # -- Paths / offline env --
 # Path discovery and workspace configuration delegated to litkit.config.paths
@@ -583,7 +634,7 @@ def _create_writer_guard_or_exit(*, ttl_sec: int | None = None):
 # LAZY RUNTIME INITIALIZATION (Phase 2 refactor)
 # ═══════════════════════════════════════════════════════════════════════════════
 # Path discovery and filesystem I/O are deferred until first access.
-# 
+#
 # What IS deferred (lazy):
 # - Path constant resolution (via __getattr__/get_runtime())
 # - Directory creation (sqlite_dir, indices_dir)
@@ -603,12 +654,12 @@ _runtime_lock = threading.Lock()
 
 def get_runtime() -> "WorkspacePaths":
     """Thread-safe lazy initialization of runtime paths and directories.
-    
+
     Side effects (first call only):
     - Creates SQLITE_DIR and INDICES_DIR directories
     - Sets HF_HOME, HF_HUB_OFFLINE, TRANSFORMERS_OFFLINE, TOKENIZERS_PARALLELISM env vars
     - Populates module-level globals (ROOT, WORKSPACE, DB_PATH, etc.)
-    
+
     Returns:
         WorkspacePaths: Immutable container with all path constants.
     """
@@ -628,14 +679,15 @@ def get_runtime() -> "WorkspacePaths":
 def _init_runtime() -> "WorkspacePaths":
     """Perform all one-time initialization. Called only by get_runtime()."""
     from litkit.config.paths import WorkspacePaths  # deferred for future-proofing
+
     paths = WorkspacePaths.from_env_or_default()
-    
+
     # Set environment variables (safe defaults for HPC/offline use)
     paths.setup_environment()
-    
+
     # Create required directories
     paths.ensure_directories()
-    
+
     return paths
 
 
@@ -660,9 +712,28 @@ _LAZY_PATH_ATTRS = {
 }
 
 
+if TYPE_CHECKING:
+    # get_runtime() binds these module globals from _LAZY_PATH_ATTRS.
+    ROOT = get_runtime().root
+    WORKSPACE = get_runtime().workspace
+    HF_HOME = get_runtime().hf_home
+    SQLITE_DIR = get_runtime().sqlite_dir
+    INDICES_DIR = get_runtime().indices_dir
+    EMBED_SEGMENTS_DIR = get_runtime().embed_segments_dir
+    DB_PATH = get_runtime().db_path
+    CKPT_PATH = get_runtime().ckpt_path
+    DB_LOCK = get_runtime().db_lock
+    FAISS_LOCK = get_runtime().faiss_lock
+    WRITER_GUARD = get_runtime().writer_guard
+    PAPER_INDEX_PATH = get_runtime().paper_index_path
+    CHUNK_INDEX_PATH = get_runtime().chunk_index_path
+    CHUNK_TRAINED_FLAG = get_runtime().chunk_trained_flag
+    CKPT_LOCK = get_runtime().ckpt_lock
+
+
 def __getattr__(name: str):
     """Module-level __getattr__ for lazy initialization of path constants.
-    
+
     This function is called when an attribute is not found in the module namespace.
     On first access, we populate the module globals so subsequent local lookups work.
     """
@@ -685,6 +756,7 @@ def _report_paths(
     """Print paths once args are parsed, so banners reflect reality."""
     # Use is_quiet() to check env var at runtime (not frozen at import time)
     from litkit.progress import is_quiet
+
     if is_quiet():
         return
     if tar_manifest:
@@ -705,15 +777,15 @@ DEFAULT_EMBED_SEGMENT_DTYPE = os.environ.get("LITKIT_EMBED_SEGMENT_DTYPE", "fp16
 DEFAULT_BUSY_TIMEOUT_MS = int(os.environ.get("LITKIT_SQLITE_BUSY_TIMEOUT_MS", "120000"))
 
 
-
-
 # FileLock wrapper that binds the DB_LOCK and FAISS_LOCK paths at runtime
 # for lock depth tracking. Uses litkit.concurrent.FileLock as the base.
 class FileLock(_FileLockBase):
     """File lock with runtime binding of DB_LOCK and FAISS_LOCK paths."""
+
     def __init__(self, path: Path):
         get_runtime()  # ensure DB_LOCK and FAISS_LOCK are initialized
         super().__init__(path, db_lock_path=DB_LOCK, faiss_lock_path=FAISS_LOCK)
+
 
 # Always acquire in this order to avoid deadlock: DB_LOCK then FAISS_LOCK
 # (These constants are now provided via lazy __getattr__ from get_runtime())
@@ -732,11 +804,12 @@ OPENAI_TIMEOUT_SEC = int(os.environ.get("LITKIT_OPENAI_TIMEOUT_SEC", "15"))
 
 def _default_base_url_for(model: str) -> str:
     """Default base URL for OpenAI-compatible endpoints.
-    
+
     All models currently use the same default; the parameter is retained
     for future model-specific routing if needed.
     """
     return os.environ.get("OPENAI_BASE_URL", "http://localhost:1234/v1")
+
 
 def _default_api_key_for(model: str) -> str:
     """Provide an API key default appropriate for the target endpoint.
@@ -757,6 +830,7 @@ def _is_openai_cloud(url: str | None) -> bool:
         return True  # be conservative if unknown
     try:
         from urllib.parse import urlparse
+
         host = (urlparse(url).hostname or "").lower()
         return host.endswith("api.openai.com")
     except Exception:
@@ -788,6 +862,7 @@ CKPT_EVERY = 500  # checkpoint scan progress every N processed files
 BODY_MIN_CHARS = 300
 CHUNK_TARGET_CHARS = 1200
 CHUNK_OVERLAP_CHARS = 200
+MAX_FIGURE_CHARS_DEFAULT = 4000
 MAX_TABLE_CHARS_DEFAULT = 4000
 STAGE1_MODES = ("specter2", "mpnet", "none")
 DEFAULT_STAGE1_MODE = "specter2"
@@ -871,7 +946,7 @@ def _resolve_question(args) -> str | None:
         - '@path' shorthand (explicit file read)
         - a literal string otherwise
     Returns the question text (stripped) or None.
-    
+
     NOTE: Implicit file read (treating any existing file path as "read this file")
     was removed as a footgun. Use '@path' or --question-file for file input.
     """
@@ -917,11 +992,8 @@ _SAVE_MIN_SEC = int(os.environ.get("LITKIT_SAVE_EVERY_SEC", "120"))
 _last_save_ts = {"papers": 0.0, "chunks": 0.0}
 
 
-
-
-
-
 # -------------------- Embedding segment I/O (producer↔writer) --------------------
+
 
 def backfill_unindexed_vectors(
     conn,
@@ -936,9 +1008,14 @@ def backfill_unindexed_vectors(
     """Thin wrapper: delegates to litkit.build.backfill with runtime paths."""
     _load_heavy_deps()  # litkit.build pulls in faiss/numpy
     from litkit.build import backfill_unindexed_vectors as build_backfill_unindexed_vectors
+
     get_runtime()
     return build_backfill_unindexed_vectors(
-        conn, paper_embedder, chunk_embedder, paper_index, chunk_index,
+        conn,
+        paper_embedder,
+        chunk_embedder,
+        paper_index,
+        chunk_index,
         paper_index_path=PAPER_INDEX_PATH,
         chunk_index_path=CHUNK_INDEX_PATH,
         faiss_lock_path=FAISS_LOCK,
@@ -950,12 +1027,11 @@ def backfill_unindexed_vectors(
     )
 
 
-
-
 def _post_build_sanity_check(conn, args):
     """Thin wrapper: delegates to litkit.build.post_build_sanity_check with runtime paths."""
     _load_heavy_deps()  # litkit.build pulls in faiss/numpy
     from litkit.build import post_build_sanity_check as build_post_build_sanity_check
+
     get_runtime()
     return build_post_build_sanity_check(
         conn,
@@ -968,7 +1044,7 @@ def _auto_top_papers() -> int:
     """Heuristic for Stage-1 shortlist size based on corpus size."""
     d = deps()  # ensures loaded + returns namespace (consistent pattern)
     get_runtime()  # ensure path globals are initialized for library use
-    
+
     def _piecewise_heuristic(n: int) -> int:
         if n < 50_000:
             return 500
@@ -977,7 +1053,7 @@ def _auto_top_papers() -> int:
         if n < 2_000_000:
             return 2000
         return 4000
-    
+
     conn = None
     try:
         conn = d.db_connect_db(DB_PATH)
@@ -1046,12 +1122,14 @@ def iter_tar_articles(
     *,
     include_tables: bool = False,
     max_table_chars: int = MAX_TABLE_CHARS_DEFAULT,
+    include_figures: bool = False,
+    max_figure_chars: int = MAX_FIGURE_CHARS_DEFAULT,
 ) -> Iterator[tuple["TarMemberMeta | SimpleNamespace", "ArticleMeta"]]:
     """Unified iterator over articles in a tar file.
-    
+
     For uncompressed .tar files (when parse_workers > 1), uses parallel XML parsing.
     For compressed .tar.gz/.tar.bz2 files, uses sequential parsing.
-    
+
     Yields:
         (member_meta, article_meta) tuples where:
         - member_meta has .name, .size, .mtime attributes
@@ -1059,17 +1137,22 @@ def iter_tar_articles(
     """
     d = deps()  # ensures loaded + returns namespace (consistent pattern)
     use_parallel = parse_workers > 1 and d.is_uncompressed_tar(tar_path)
-    
+
     if use_parallel:
         # Parallel path for uncompressed tars
         from litkit.progress import is_quiet
+
         if not is_quiet():
-            _eprint(f"[scan] using parallel XML parsing ({parse_workers} workers) for {tar_path.name}")
+            _eprint(
+                f"[scan] using parallel XML parsing ({parse_workers} workers) for {tar_path.name}"
+            )
         for member_meta, article_meta in d.parallel_iter_tar_articles(
             tar_path,
             workers=parse_workers,
             include_tables=include_tables,
             max_table_chars=max_table_chars,
+            include_figures=include_figures,
+            max_figure_chars=max_figure_chars,
         ):
             yield member_meta, article_meta
     else:
@@ -1081,6 +1164,8 @@ def iter_tar_articles(
                     tarinfo.name,
                     include_tables=include_tables,
                     max_table_chars=max_table_chars,
+                    include_figures=include_figures,
+                    max_figure_chars=max_figure_chars,
                 )
                 if article_meta is not None:
                     # Wrap TarInfo in SimpleNamespace for consistent interface
@@ -1153,14 +1238,21 @@ def _build_or_update_indices(args):
     # transformers, lxml, etc. Only Path.exists() and args flags are used here.
     # ═══════════════════════════════════════════════════════════════════════════
     get_runtime()  # pure filesystem/env - no torch/numpy
-    
+
     # Explicit list of all flags that indicate build-related work
     # When adding new maintenance modes, ADD THEM HERE
-    BUILD_FLAGS = ("rebuild", "update", "build_only", "consume_only", "init_indices_only", "embed_producer")
-    
+    BUILD_FLAGS = (
+        "rebuild",
+        "update",
+        "build_only",
+        "consume_only",
+        "init_indices_only",
+        "embed_producer",
+    )
+
     # Check if ANY build mode explicitly requested
     explicit_build_requested = any(getattr(args, flag, False) for flag in BUILD_FLAGS)
-    
+
     if not explicit_build_requested:
         # Query-only run: skip heavy deps if store is already complete
         if _vector_store_ready():
@@ -1175,12 +1267,24 @@ def _build_or_update_indices(args):
     _require_faiss("building/updating indices")
     from litkit.build import (
         BuildConfig,
+    )
+    from litkit.build import (
         init_empty_indices as build_init_empty_indices,
-        run_consume_only_mode as build_run_consume_only_mode,
-        load_or_create_paper_index as build_load_or_create_paper_index,
+    )
+    from litkit.build import (
         load_or_create_chunk_index as build_load_or_create_chunk_index,
-        train_ivfpq_index as build_train_ivfpq_index,
+    )
+    from litkit.build import (
+        load_or_create_paper_index as build_load_or_create_paper_index,
+    )
+    from litkit.build import (
         process_tar_files as build_process_tar_files,
+    )
+    from litkit.build import (
+        run_consume_only_mode as build_run_consume_only_mode,
+    )
+    from litkit.build import (
+        train_ivfpq_index as build_train_ivfpq_index,
     )
     from litkit.index import faiss_save_force, kind_and_core
 
@@ -1189,13 +1293,13 @@ def _build_or_update_indices(args):
     is_multi_node = args.num_shards > 1 or args.embed_producer or args.consume_only
     build_mode = "multi" if is_multi_node else "single"
     seg_dir = args.embed_outdir or EMBED_SEGMENTS_DIR
-    
+
     # Bootstrap doesn't assign archives to producers or change the shard count.
     if not args.init_indices_only and (
         d.seg_has_segment_files(seg_dir) or d.seg_read_build_meta(seg_dir) is not None
     ):
         d.seg_validate_shard_consistency(seg_dir, args.num_shards, current_mode=build_mode)
-    
+
     # Write build metadata if this is a fresh start
     # For multi-node: producer 0 writes it; for single-node: the writer writes it
     if is_multi_node:
@@ -1220,7 +1324,7 @@ def _build_or_update_indices(args):
     # ═══════════════════════════════════════════════════════════════════════════
     # DATABASE CONCURRENCY CONTRACT
     # ═══════════════════════════════════════════════════════════════════════════
-    # 
+    #
     # SQLite concurrency model for litkit builds:
     #
     #   1. PRODUCERS (--embed-producer): Each gets its own shard-specific DB file.
@@ -1238,11 +1342,16 @@ def _build_or_update_indices(args):
     #
     # See README.md "Concurrency Model" for the correct multi-node setup.
     # ═══════════════════════════════════════════════════════════════════════════
-    
+
     # Use shard-specific DB for producers (lock-free parallel writes)
     if args.embed_producer and not args.faiss_writer:
         _eprint(f"[build] Producer mode: using shard-specific DB for shard {args.shard_id}")
-        conn = d.db_init_shard_db(d.db_shard_db_path(SQLITE_DIR, args.shard_id), args.shard_id, args.sqlite_journal_mode, args.sqlite_busy_timeout_ms)
+        conn = d.db_init_shard_db(
+            d.db_shard_db_path(SQLITE_DIR, args.shard_id),
+            args.shard_id,
+            args.sqlite_journal_mode,
+            args.sqlite_busy_timeout_ms,
+        )
     else:
         _eprint(f"[build] using DB at {DB_PATH}")
         conn = d.db_init_db(DB_PATH, args.sqlite_journal_mode, args.sqlite_busy_timeout_ms)
@@ -1303,7 +1412,10 @@ def _build_or_update_indices(args):
             else (("papers", PAPER_INDEX_PATH), ("chunks", CHUNK_INDEX_PATH))
         )
         for table, path in checked_tables:
-            if not path.exists() and conn.execute(f"SELECT 1 FROM {table} WHERE in_index=1 LIMIT 1").fetchone():
+            if (
+                not path.exists()
+                and conn.execute(f"SELECT 1 FROM {table} WHERE in_index=1 LIMIT 1").fetchone()
+            ):
                 conn.close()
                 raise SystemExit(
                     f"[bootstrap] {path} is missing but SQLite records indexed {table}. "
@@ -1337,9 +1449,7 @@ def _build_or_update_indices(args):
             recorded = d.db_get_recorded_stage1_mode(conn)
             has_papers = conn.execute("SELECT 1 FROM papers LIMIT 1").fetchone() is not None
             existing_mode = (
-                recorded
-                if recorded is not None
-                else (DEFAULT_STAGE1_MODE if has_papers else None)
+                recorded if recorded is not None else (DEFAULT_STAGE1_MODE if has_papers else None)
             )
             if existing_mode is not None and requested != existing_mode:
                 conn.close()
@@ -1393,11 +1503,13 @@ def _build_or_update_indices(args):
         if not getattr(args, "force_rebuild", False):
             seg_dir = args.embed_outdir or EMBED_SEGMENTS_DIR
             conflict_reasons = []
-            
+
             # Check for unconsumed segment files
             if d.seg_has_segment_files(seg_dir):
-                conflict_reasons.append(f"Segment directory {seg_dir} contains unconsumed segment files")
-            
+                conflict_reasons.append(
+                    f"Segment directory {seg_dir} contains unconsumed segment files"
+                )
+
             from litkit.db.publication import unpublished_shards
             from litkit.db.sharding import list_shard_dbs
 
@@ -1413,8 +1525,10 @@ def _build_or_update_indices(args):
             # Check for producer completion markers (indicates multi-node run)
             # Use shard count from build_meta.json (if exists) to correctly interpret markers.
             meta = d.seg_read_build_meta(seg_dir)
-            effective_num_shards = meta.get("num_shards", args.num_shards) if meta else args.num_shards
-            
+            effective_num_shards = (
+                meta.get("num_shards", args.num_shards) if meta else args.num_shards
+            )
+
             coordinator = d.SegConsumerCoordinator(seg_dir, effective_num_shards)
             completed = coordinator.completed_shards()
             if completed:
@@ -1426,7 +1540,7 @@ def _build_or_update_indices(args):
                     conflict_reasons.append(
                         f"Prior multi-node run (not consumed): all {effective_num_shards} producer shards done"
                     )
-            
+
             if conflict_reasons:
                 reasons_str = "\n  • ".join(conflict_reasons)
                 raise SystemExit(
@@ -1437,7 +1551,7 @@ def _build_or_update_indices(args):
                     f"  • Or clean up manually: rm -rf {seg_dir}/*\n"
                     "  • Or force (DATA LOSS WARNING): --force-rebuild"
                 )
-        
+
         # Confirm before destructive actions
         _confirm_rebuild(conn)
         _eprint(
@@ -1512,6 +1626,8 @@ def _build_or_update_indices(args):
 
     include_tables = bool(getattr(args, "include_tables", False))
     max_table_chars = int(getattr(args, "max_table_chars", MAX_TABLE_CHARS_DEFAULT))
+    include_figures = bool(getattr(args, "include_figures", False))
+    max_figure_chars = int(getattr(args, "max_figure_chars", MAX_FIGURE_CHARS_DEFAULT))
 
     # If IVF-PQ needs training, run training pass (one-time)
     if needs_training:
@@ -1521,7 +1637,7 @@ def _build_or_update_indices(args):
                 "start a writer with --faiss-writer."
             )
             sys.exit(2)
-        
+
         chunk_index = build_train_ivfpq_index(
             chunk_dim=chunk_dim,
             chunk_embedder=chunk_embedder,
@@ -1531,13 +1647,13 @@ def _build_or_update_indices(args):
             pq_m=args.pq_m,
             nprobe=args.nprobe,
             ivf_nlist_forced=getattr(args, "_ivf_nlist_forced", False),
-            chunk_target_chars=int(
-                getattr(args, "chunk_target_chars", CHUNK_TARGET_CHARS)
-            ),
+            chunk_target_chars=int(getattr(args, "chunk_target_chars", CHUNK_TARGET_CHARS)),
             chunk_min_chars=int(getattr(args, "chunk_min_chars", BODY_MIN_CHARS)),
             chunk_overlap=int(getattr(args, "chunk_overlap", CHUNK_OVERLAP_CHARS)),
             include_tables=include_tables,
             max_table_chars=max_table_chars,
+            include_figures=include_figures,
+            max_figure_chars=max_figure_chars,
             chunk_embed_bs=args.chunk_embed_bs,
             train_samples=TRAIN_CHUNK_SAMPLES,
             batch_train_flush=BATCH_TRAIN_FLUSH,
@@ -1548,10 +1664,6 @@ def _build_or_update_indices(args):
             FileLock=FileLock,
             is_faiss_writer=args.faiss_writer,
         )
-
-    use_tar = (getattr(args, "tar_dir", None) is not None) or (
-        getattr(args, "tar_manifest", None) is not None
-    )
 
     # ----- TAR SHARD PATH (NO EXTRACTION) -----
     # NOTE: We materialize the tar_paths iterator into a list here for two reasons:
@@ -1613,6 +1725,8 @@ def _build_or_update_indices(args):
         parse_workers=args.parse_workers,
         include_tables=include_tables,
         max_table_chars=max_table_chars,
+        include_figures=include_figures,
+        max_figure_chars=max_figure_chars,
     )
 
     # Final commit + ensure on-disk indices are current *before* sanity
@@ -1635,12 +1749,24 @@ def _build_or_update_indices(args):
                 p_added = 0
             else:
                 paper_index, p_added = d.seg_ingest_paper_segments(
-                    conn, paper_index, seg_dir, FAISS_LOCK, PAPER_INDEX_PATH, DB_LOCK,
-                    FileLock=FileLock, errors=segment_errors
+                    conn,
+                    paper_index,
+                    seg_dir,
+                    FAISS_LOCK,
+                    PAPER_INDEX_PATH,
+                    DB_LOCK,
+                    FileLock=FileLock,
+                    errors=segment_errors,
                 )
             chunk_index, c_added = d.seg_ingest_chunk_segments(
-                conn, chunk_index, seg_dir, FAISS_LOCK, CHUNK_INDEX_PATH, DB_LOCK,
-                FileLock=FileLock, errors=segment_errors
+                conn,
+                chunk_index,
+                seg_dir,
+                FAISS_LOCK,
+                CHUNK_INDEX_PATH,
+                DB_LOCK,
+                FileLock=FileLock,
+                errors=segment_errors,
             )
             if c_added or p_added:
                 _eprint(
@@ -1670,7 +1796,7 @@ def _build_or_update_indices(args):
         #
         # Producers (--embed-producer) don't touch FAISS, so no reconcile needed.
         # ═══════════════════════════════════════════════════════════════════════════
-        
+
         # Reset any rows marked in_index=1 that are missing from FAISS
         p_reset, c_reset = reconcile_sqlite_flags_with_faiss(conn, paper_index, chunk_index)
         if p_reset or c_reset:
@@ -1699,7 +1825,9 @@ def _build_or_update_indices(args):
 
         if segment_errors:
             conn.close()
-            raise RuntimeError("Segment ingestion stopped before completion. " + " / ".join(segment_errors))
+            raise RuntimeError(
+                "Segment ingestion stopped before completion. " + " / ".join(segment_errors)
+            )
 
         if paper_index is not None:
             try:
@@ -1726,7 +1854,9 @@ def _build_or_update_indices(args):
             if not args.quiet:
                 _eprint("=================================================================")
 
-    _eprint(f"[done] indexed {papers_added_total} papers and {chunks_added_total} chunks (this run)")
+    _eprint(
+        f"[done] indexed {papers_added_total} papers and {chunks_added_total} chunks (this run)"
+    )
     conn.close()
     return
 
@@ -1734,15 +1864,12 @@ def _build_or_update_indices(args):
 # -------------------- Retrieval helpers --------------------
 
 
-
-
 def reconcile_sqlite_flags_with_faiss(conn, paper_index, chunk_index) -> tuple[int, int]:
     """Thin wrapper: delegates to litkit.build.backfill."""
     _load_heavy_deps()  # litkit.build pulls in faiss/numpy
     from litkit.build import reconcile_sqlite_flags_with_faiss as build_reconcile_sqlite_flags
+
     return build_reconcile_sqlite_flags(conn, paper_index, chunk_index)
-
-
 
 
 def shortlist_papers(
@@ -1757,6 +1884,7 @@ def shortlist_papers(
     d = deps()  # ensures loaded + returns namespace (consistent pattern)
     from litkit.index import faiss_load_cached, faiss_present_ids
     from litkit.retrieval import shortlist_papers as retrieval_shortlist_papers
+
     get_runtime()
     if k <= 0:
         return []
@@ -1773,7 +1901,8 @@ def shortlist_papers(
             else:
                 enc = d.make_paper_embedder()[0]
     return retrieval_shortlist_papers(
-        question, k,
+        question,
+        k,
         paper_index_path=PAPER_INDEX_PATH,
         embedder=enc,
         efsearch=efsearch,
@@ -1797,6 +1926,7 @@ def search_chunks_constrained(
     _require_faiss("retrieval")  # fail fast if FAISS missing (even if called directly)
     d = deps()  # ensures loaded + returns namespace (consistent pattern)
     from litkit.retrieval import search_chunks_constrained as retrieval_search_chunks_constrained
+
     get_runtime()
     enc = embedder or d.make_chunk_embedder()[0]
     return retrieval_search_chunks_constrained(
@@ -1823,6 +1953,7 @@ def get_chunks(conn, ids: list[int]) -> list[dict[str, Any]]:
     """Thin wrapper: delegates to litkit.retrieval.get_chunks."""
     _load_heavy_deps()  # litkit.retrieval pulls in faiss/numpy
     from litkit.retrieval import get_chunks as retrieval_get_chunks
+
     return retrieval_get_chunks(conn, ids)
 
 
@@ -1840,30 +1971,37 @@ def main():
     ):
         sys.stdout.reconfigure(encoding="utf-8", errors=sys.stdout.errors)
 
-    # Check Python version at runtime (moved from import-time for import purity)
-    if sys.version_info < (3, 10):
-        sys.stderr.write("[env] Python >= 3.10 required.\n")
-        sys.exit(2)
-
-    if sys.argv[1:2] and sys.argv[1] in {"export-vectors", "rebuild-from-vectors", "search-vectors"}:
+    if sys.argv[1:2] and sys.argv[1] in {
+        "export-vectors",
+        "rebuild-from-vectors",
+        "search-vectors",
+    }:
         from litkit.portable.cli import main as portable_main
+
         portable_main(sys.argv[1:])
         return
 
     if sys.argv[1:2] == ["build-fts"]:
+        import sqlite3
         from contextlib import closing
+
         from litkit.config.paths import WorkspacePaths
         from litkit.retrieval.progressive import build_chunks_fts
-        import sqlite3
 
-        parser = argparse.ArgumentParser(prog="litkit build-fts", description="Index passage text for exact search")
-        parser.add_argument("--workspace", type=Path, help="Workspace containing sqlite/ and indices/")
-        paths = WorkspacePaths.from_env_or_default(workspace_override=parser.parse_args(sys.argv[2:]).workspace)
+        parser = argparse.ArgumentParser(
+            prog="litkit build-fts", description="Index passage text for exact search"
+        )
+        parser.add_argument(
+            "--workspace", type=Path, help="Workspace containing sqlite/ and indices/"
+        )
+        paths = WorkspacePaths.from_env_or_default(
+            workspace_override=parser.parse_args(sys.argv[2:]).workspace
+        )
         if not paths.db_path.is_file():
             parser.error(f"Workspace database missing: {paths.db_path}")
-        with closing(sqlite3.connect(
-            paths.db_path.as_uri() + "?mode=rw", uri=True, timeout=120
-        )) as conn:
+        with closing(
+            sqlite3.connect(paths.db_path.as_uri() + "?mode=rw", uri=True, timeout=120)
+        ) as conn:
             try:
                 # Ingest acquires its advisory lock after writing SQLite. Wait
                 # for SQLite alone here so a publishing writer can finish.
@@ -1895,10 +2033,10 @@ def main():
             if sub_rc != 0:
                 sys.exit(sub_rc)
             return
-    
+
     # NOTE: get_runtime() is called AFTER --offline handling so that HF_HUB_OFFLINE
     # is set before setup_environment() runs. See below after parse_args().
-    
+
     # declare BEFORE any references to these names in this function (to satisfy Python rule)
     global PAPER_BATCH, CHUNK_BATCH, CKPT_EVERY
     global DEFAULT_BUSY_TIMEOUT_MS
@@ -1934,7 +2072,9 @@ def main():
     except ValueError:
         MIN_CPP_DEFAULT = 2.0
         # logging deferred to main(); use stderr for early warnings
-        sys.stderr.write(f"[args] WARNING: Ignoring invalid LITKIT_MIN_CHUNKS_PER_PAPER={min_cpp_env!r}; using 2.0\n")
+        sys.stderr.write(
+            f"[args] WARNING: Ignoring invalid LITKIT_MIN_CHUNKS_PER_PAPER={min_cpp_env!r}; using 2.0\n"
+        )
     ap.add_argument(
         "--min-chunks-per-paper",
         type=float,
@@ -1987,7 +2127,11 @@ def main():
         "true",
         "yes",
     )
-    ap.add_argument("--publication-manifest", type=Path, help="text-fetch .text-fetch/workspace.json for the input archives")
+    ap.add_argument(
+        "--publication-manifest",
+        type=Path,
+        help="text-fetch .text-fetch/workspace.json for the input archives",
+    )
     ap.add_argument(
         "--include-tables",
         action=argparse.BooleanOptionalAction,
@@ -1997,7 +2141,9 @@ def main():
     )
     max_table_env = os.environ.get("LITKIT_MAX_TABLE_CHARS")
     try:
-        max_table_default = int(max_table_env) if max_table_env is not None else MAX_TABLE_CHARS_DEFAULT
+        max_table_default = (
+            int(max_table_env) if max_table_env is not None else MAX_TABLE_CHARS_DEFAULT
+        )
     except ValueError:
         max_table_default = MAX_TABLE_CHARS_DEFAULT
         sys.stderr.write(
@@ -2010,6 +2156,21 @@ def main():
         default=max_table_default,
         help=f"Maximum characters emitted per <table-wrap> when --include-tables is enabled "
         f"(default {MAX_TABLE_CHARS_DEFAULT}).",
+    )
+
+    ap.add_argument(
+        "--include-figures",
+        action=argparse.BooleanOptionalAction,
+        default=os.environ.get("LITKIT_INCLUDE_FIGURES", "0").strip().lower()
+        in ("1", "true", "yes"),
+        help="Index each JATS figure label and caption as a separate passage "
+        "(default off, or set LITKIT_INCLUDE_FIGURES=1).",
+    )
+    ap.add_argument(
+        "--max-figure-chars",
+        type=int,
+        default=os.environ.get("LITKIT_MAX_FIGURE_CHARS", MAX_FIGURE_CHARS_DEFAULT),
+        help=f"Maximum characters per figure including its label (default {MAX_FIGURE_CHARS_DEFAULT}).",
     )
 
     ap.add_argument(
@@ -2303,6 +2464,8 @@ def main():
 
     if args.max_table_chars <= 0:
         sys.exit("[args] ERROR: --max-table-chars must be a positive integer.")
+    if args.max_figure_chars <= 0:
+        sys.exit("[args] ERROR: --max-figure-chars must be a positive integer.")
     if args.limit is not None and args.limit < 0:
         if args.json:
             from litkit.retrieval.cli_commands import emit_cli_error
@@ -2313,7 +2476,9 @@ def main():
         if args.json:
             from litkit.retrieval.cli_commands import emit_cli_error
 
-            emit_cli_error("invalid_argument", "--max-chars must be a positive integer.", as_json=True)
+            emit_cli_error(
+                "invalid_argument", "--max-chars must be a positive integer.", as_json=True
+            )
         sys.exit("[args] ERROR: --max-chars must be a positive integer.")
     if args.json:
         args.quiet = True
@@ -2321,7 +2486,7 @@ def main():
 
     # ivf_nlist_forced = "--ivf-nlist" in sys.argv
     seen_flags = {s.split("=", 1)[0] for s in sys.argv}
-    args._ivf_nlist_forced = ("--ivf-nlist" in seen_flags)
+    args._ivf_nlist_forced = "--ivf-nlist" in seen_flags
 
     # Honor --offline FIRST (before any heavy imports that touch transformers/HF)
     # Transformers checks HF_HUB_OFFLINE at import time, so this MUST come before _load_heavy_deps()
@@ -2358,7 +2523,7 @@ def main():
                 f"  PAPER_INDEX_PATH: {PAPER_INDEX_PATH}\n"
                 f"  CHUNK_INDEX_PATH: {CHUNK_INDEX_PATH}"
             )
-            raise SystemExit(2)
+            raise SystemExit(2) from e
 
     # Early guard for --consume-only with missing indices
     if args.consume_only and not _vector_store_exists():
@@ -2442,7 +2607,12 @@ def main():
 
     # Guard: building from scratch requires a writer/producer role
     # Without this, we'd create in-memory indices, do all the DB work, but never persist FAISS.
-    if needs_corpus and not args.faiss_writer and not args.embed_producer and not _vector_store_exists():
+    if (
+        needs_corpus
+        and not args.faiss_writer
+        and not args.embed_producer
+        and not _vector_store_exists()
+    ):
         raise SystemExit(
             "[build] No vector store found. A fresh build requires one of:\n"
             "  • --faiss-writer           (single-node build, or writer node in multi-node)\n"
@@ -2461,7 +2631,12 @@ def main():
         )
 
     # If a directory was resolved but has no tar files, exit with error message.
-    if needs_corpus and args.tar_manifest is None and args.tar_dir is not None and not _has_tars(args.tar_dir):
+    if (
+        needs_corpus
+        and args.tar_manifest is None
+        and args.tar_dir is not None
+        and not _has_tars(args.tar_dir)
+    ):
         raise SystemExit(
             f"No tar shards found in {args.tar_dir}\n"
             "Expected one of: *.tar, *.tar.gz, *.tar.*, *.tgz, or PubMed *.xml.gz.\n"
@@ -2520,7 +2695,7 @@ def main():
             "  • --init-indices-only only creates empty FAISS indices (bootstrap step).\n"
             "Run --init-indices-only first, then start producers separately."
         )
-    
+
     # Destructive / store-defining operations require writer role
     if args.rebuild and not args.faiss_writer:
         sys.exit(
@@ -2559,7 +2734,7 @@ def main():
         d = deps()  # ensures loaded + returns namespace (consistent pattern)
         # Lazy import for reconcile-only path
         from litkit.index import faiss_load, faiss_save_force
-        
+
         conn = d.db_connect_db(DB_PATH)
         try:
             _recover_writer_batch(conn)
@@ -2796,7 +2971,9 @@ def main():
 
     # If the user asked for retrieval only, print the context and exit
     if args.no_llm:
-        from litkit.llm import pack_context as llm_pack_context, LLMConfig
+        from litkit.llm import LLMConfig
+        from litkit.llm import pack_context as llm_pack_context
+
         if args.max_chars is not None:
             from litkit.retrieval.progressive import _apply_max_chars_to_passages
 
@@ -2830,11 +3007,7 @@ def main():
         if args.openai_api_key is not None
         else _default_api_key_for(args.llm_model)
     )
-    if (
-        args.llm_model.lower().startswith("o3")
-        and _is_openai_cloud(base_url)
-        and not api_key
-    ):
+    if args.llm_model.lower().startswith("o3") and _is_openai_cloud(base_url) and not api_key:
         raise SystemExit(
             "[llm] o-series on OpenAI cloud requires an API key. "
             "Either pass --openai-api-key, set OPENAI_API_KEY, "
@@ -2842,8 +3015,8 @@ def main():
         )
 
     # -------- LLM call (using litkit.llm module) --------
-    from litkit.llm import LLMConfig, answer_question, LLMError
     from litkit.formatting import normalize_citations
+    from litkit.llm import LLMConfig, LLMError, answer_question
 
     llm_cfg = LLMConfig.from_env_and_args(
         model=args.llm_model,
@@ -2887,6 +3060,7 @@ def main():
     else:
         # No model output -> print the context
         from litkit.llm import pack_context as llm_pack_context
+
         ctx_text, used_idx, _ = llm_pack_context(
             chunks, question, llm_cfg, max_out_tokens=args.max_out_tokens
         )

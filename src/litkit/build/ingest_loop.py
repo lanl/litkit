@@ -55,6 +55,7 @@ from litkit.index.ids import copy_hnsw_without_ids
 from litkit.index.introspection import kind_and_core
 from litkit.ingest import is_uncompressed_tar
 from litkit.ingest.ingest import (
+    DEFAULT_MAX_FIGURE_CHARS,
     DEFAULT_MAX_TABLE_CHARS,
     ArticleMeta,
     TarMemberMeta,
@@ -106,6 +107,8 @@ def iter_tar_articles(
     *,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
+    include_figures: bool = False,
+    max_figure_chars: int = DEFAULT_MAX_FIGURE_CHARS,
     legacy_member: Callable[[str, IO[bytes]], bool] | None = None,
 ) -> Iterator[tuple[TarMemberMeta, ArticleMeta]]:
     """Unified iterator over articles in a tar file.
@@ -132,6 +135,8 @@ def iter_tar_articles(
             workers=parse_workers,
             include_tables=include_tables,
             max_table_chars=max_table_chars,
+            include_figures=include_figures,
+            max_figure_chars=max_figure_chars,
         ):
             yield member_meta, article_meta
     else:
@@ -144,6 +149,8 @@ def iter_tar_articles(
                     tarinfo.name,
                     include_tables=include_tables,
                     max_table_chars=max_table_chars,
+                    include_figures=include_figures,
+                    max_figure_chars=max_figure_chars,
                 )
                 if article_meta is not None:
                     member_meta = TarMemberMeta(
@@ -249,6 +256,8 @@ def process_tar_files(
     parse_workers: int,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
+    include_figures: bool = False,
+    max_figure_chars: int = DEFAULT_MAX_FIGURE_CHARS,
     publication_manifest: Path | None = None,
     _producer_locked: bool = False,
 ) -> tuple[faiss.Index | None, faiss.Index, int, int]:
@@ -576,6 +585,8 @@ def process_tar_files(
             max_table_chars,
             paper_embedder,
             chunk_embedder,
+            include_figures=include_figures,
+            max_figure_chars=max_figure_chars,
         )
         rebuilding_tar = str(tpath) in rebuild_tars
         # Number of *persisted* members previously processed for this tar shard
@@ -672,6 +683,8 @@ def process_tar_files(
                 parse_workers=parse_workers,
                 include_tables=include_tables,
                 max_table_chars=max_table_chars,
+                include_figures=include_figures,
+                max_figure_chars=max_figure_chars,
             ):
                 f = f"tar://{tpath}!/{record_name(m,meta)}"
                 if getattr(m, "bulk_record", False):

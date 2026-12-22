@@ -173,6 +173,17 @@ litkit --no-llm "What mechanisms are described in these papers?"
 | `--update` | Append new files only |
 | `--tar-dir DIR` | Directory containing tar shards |
 | `--tar-manifest FILE` | File listing tar paths (one per line) |
+| `--include-figures` | Index each JATS figure caption as a separate passage (off by default) |
+| `--max-figure-chars N` | Limit each figure passage to N characters, including the label (default 4000) |
+
+To add captions to previously indexed papers, rerun your build with
+`--rebuild --include-figures` and the full set of source archives. This
+replaces the existing index. An `--update` skips papers already indexed.
+
+Caption passages use the figure label as their section (or `Figure` if
+unlabeled) and keep the physical page when available. LitKit reads the JATS
+caption text, including citations. It does not read images or supplementary
+files. You can also set `LITKIT_INCLUDE_FIGURES=1` and `LITKIT_MAX_FIGURE_CHARS`.
 
 ### Query Options
 
@@ -328,7 +339,7 @@ licenses in `attribution.jsonl`. The release omits abstracts and passage text.
 Pass `--license CC-BY-4.0` to include papers with that license. Repeat the
 option for more licenses. Articles without a license have the label `unknown`.
 
-New builds record each archive's SHA-256, chunk and table settings, LitKit
+New builds record each archive's SHA-256, chunk, table and figure settings, LitKit
 version and model snapshot revisions. For a legacy workspace, supply a JSON
 file with `--settings` and make its source archives available. The file uses
 the fields below. Substitute the actual model revisions and build options.
@@ -340,6 +351,7 @@ the fields below. Substitute the actual model revisions and build options.
  "chunk_model":{"name":"sentence-transformers/all-mpnet-base-v2","revision":"CHUNK_COMMIT"}}
 ```
 
+Releases without `include_figures` and `max_figure_chars` default to skipping figures.
 If archives used different settings, put shared fields in a `defaults` object
 and archive-specific fields in a `sources` object keyed by relative archive
 name. For example, `{"sources":{"old.tar":{"chunk_overlap":100}}}` fills that

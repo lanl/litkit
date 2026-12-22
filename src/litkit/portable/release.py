@@ -162,7 +162,10 @@ class LegacyArchives:
 
                     self.catalog.executemany(
                         "INSERT OR IGNORE INTO archive_members VALUES (?,?)",
-                        ((number, record_name(info, meta)) for info, meta in iter_tar_articles(path)),
+                        (
+                            (number, record_name(info, meta))
+                            for info, meta in iter_tar_articles(path)
+                        ),
                     )
                 else:
                     with tarfile.open(path, "r|*") as handle:
@@ -491,7 +494,8 @@ def export_vectors(workspace, output, *, licenses=(), settings=None, source_root
                 ),
             )
             for path, pid, current in db.execute(
-                f"SELECT f.path,f.paper_id,{member} FROM files f JOIN papers p ON p.id=f.paper_id" + where,
+                f"SELECT f.path,f.paper_id,{member} FROM files f JOIN papers p ON p.id=f.paper_id"
+                + where,
                 allowed,
             ):
                 original, member_name = legacy.member(path, archive_candidates(path, records))
@@ -627,6 +631,12 @@ def validate_settings(settings, mode):
         raise ValueError("Supply the LitKit version in the build settings")
     if not isinstance(settings["include_tables"], bool):
         raise ValueError("include_tables must be a boolean")
+    if not isinstance(settings.get("include_figures", False), bool):
+        raise ValueError("include_figures must be a boolean")
+    if settings.get("include_figures") or "max_figure_chars" in settings:
+        limit = settings.get("max_figure_chars")
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("max_figure_chars must be a positive integer")
     for key in ("chunk_target_chars", "chunk_min_chars", "chunk_overlap", "max_table_chars"):
         if type(settings[key]) is not int:
             raise ValueError(f"{key} must be an integer")

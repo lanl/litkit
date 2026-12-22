@@ -2,6 +2,7 @@
 
 This module provides functions for training IVF-PQ indices for chunk vectors.
 """
+
 from __future__ import annotations
 
 import json
@@ -10,29 +11,32 @@ import os
 import random
 import time
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import faiss
 import numpy as np
 
+from litkit.build.helpers import ensure_parent, maybe_fsync_dir, pack_body
 from litkit.index import (
+    PQ_BITS,
+    auto_set_nprobe,
+    faiss_save_force,
     flat_ip_index,
     ivfpq_index,
     safe_pq_m,
-    faiss_save_force,
-    auto_set_nprobe,
-    PQ_BITS,
 )
-from litkit.build.helpers import pack_body, ensure_parent, maybe_fsync_dir
 from litkit.ingest import iter_tar_paths
 from litkit.ingest.ingest import (
+    DEFAULT_MAX_FIGURE_CHARS,
     DEFAULT_MAX_TABLE_CHARS,
     count_tar_xml_members,
     iter_tar_xml_streams,
     parse_xml_fileobj,
 )
-from litkit.progress import eprint as _eprint, Progress as _Progress, Pulse as _Pulse, phase as _phase
+from litkit.progress import Progress as _Progress
+from litkit.progress import Pulse as _Pulse
+from litkit.progress import eprint as _eprint
+from litkit.progress import phase as _phase
 
 if TYPE_CHECKING:
     from litkit.embeddings.base import Embedder
@@ -51,24 +55,24 @@ def _effective_nlist(
     user_forced: bool = False,
 ) -> int:
     """Calculate effective nlist for IVF training based on data size.
-    
+
     Args:
         n_train: Number of training samples
         requested_nlist: Requested nlist value from user
         min_nlist: Minimum nlist floor
         user_forced: If True, user explicitly set --ivf-nlist
-    
+
     Returns:
         Effective nlist value, capped by training data constraints
     """
     if n_train <= 0:
         return 0
-    
+
     cap_by_data = min(requested_nlist, n_train)
     cap_by_heuristic = min(n_train, max(1, int(4 * math.sqrt(n_train))))
     dynamic_floor = 128 if (n_train >= 100_000 and not user_forced) else min_nlist
     floor = min(n_train, max(1, dynamic_floor))
-    
+
     return max(floor, min(cap_by_data, cap_by_heuristic))
 
 
@@ -85,7 +89,7 @@ def _clear_trained_flag(flag_path: Path) -> None:
 def train_ivfpq_index(
     *,
     chunk_dim: int,
-    chunk_embedder: "Embedder",
+    chunk_embedder: Embedder,
     tar_dir: Path | None,
     tar_manifest: Path | None,
     # Index parameters
@@ -99,6 +103,8 @@ def train_ivfpq_index(
     chunk_overlap: int = 200,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
+    include_figures: bool = False,
+    max_figure_chars: int = DEFAULT_MAX_FIGURE_CHARS,
     chunk_embed_bs: int = 64,
     # Training budget
     train_samples: int = TRAIN_CHUNK_SAMPLES,
@@ -113,11 +119,11 @@ def train_ivfpq_index(
     is_faiss_writer: bool = True,
 ) -> faiss.Index:
     """Train IVF-PQ chunk index or fall back to FLAT.
-    
+
     Collects training samples by streaming chunks from tar files,
     embeds them, and trains an IVF-PQ index. Falls back to FLAT
     if insufficient training data or training fails.
-    
+
     Args:
         chunk_dim: Embedding dimension for chunks
         chunk_embedder: Embedder instance for chunk encoding
@@ -139,13 +145,13 @@ def train_ivfpq_index(
         db_lock_path: Path to DB lock file
         FileLock: File lock class
         is_faiss_writer: Whether this process can write indices
-    
+
     Returns:
         Trained chunk index wrapped in IndexIDMap2
     """
     texts_buf: list[str] = []
     X_train_list: list[np.ndarray] = []
-    
+
     # Progress tracking
     samples_collected = 0
     _phase("IVF-PQ: learn IVF centroids and PQ codebooks")
@@ -155,13 +161,13 @@ def train_ivfpq_index(
         emit_final_line=False,
         force_append=True,  # Use newlines so log scrollback captures all updates
     )
-    
+
     def _flush_train(buf: list[str]) -> np.ndarray:
         """Embed buffered texts and return their embeddings."""
         nonlocal samples_collected, samples_prog
         if not buf:
             return np.zeros((0, chunk_dim), dtype="float32")
-        
+
         # Suppress inner batch progress (progress_label=None) to avoid
         # overwriting the outer samples_prog line when multiple progress
         # writers compete on the same terminal line.
@@ -171,20 +177,20 @@ def train_ivfpq_index(
             batch_size=chunk_embed_bs,
             progress_done_summary=False,
         )
-        
+
         samples_collected += int(X.shape[0])
         samples_prog.done = min(train_samples, samples_collected)
         samples_prog.tick(inc=0, force=True)
         return X
-    
+
     # Stream text chunks from tar files
     use_tar = tar_dir is not None or tar_manifest is not None
-    
+
     if use_tar:
         tar_paths_list = list(iter_tar_paths(tar_dir, tar_manifest))
         rng = random.Random(int(os.environ.get("LITKIT_TRAIN_SEED", "314159")))
         rng.shuffle(tar_paths_list)
-        
+
         _env_cap = int(os.environ.get("LITKIT_TRAIN_PER_PAPER", "0"))
         if _env_cap > 0:
             train_per_paper = _env_cap
@@ -201,9 +207,9 @@ def train_ivfpq_index(
                     pass
             est_papers = max(1, est_papers)
             train_per_paper = max(8, min(64, math.ceil(train_samples / est_papers)))
-        
+
         train_total = sum(int(x.shape[0]) for x in X_train_list)
-        
+
         for tpath in tar_paths_list:
             for member, fobj in iter_tar_xml_streams(tpath):
                 try:
@@ -212,12 +218,17 @@ def train_ivfpq_index(
                         member.name,
                         include_tables=include_tables,
                         max_table_chars=max_table_chars,
+                        include_figures=include_figures,
+                        max_figure_chars=max_figure_chars,
                     )
                     if not meta:
                         continue
-                    
+
                     chunks = [
-                        text for text, _ in pack_body(meta, chunk_target_chars, chunk_min_chars, chunk_overlap)
+                        text
+                        for text, _ in pack_body(
+                            meta, chunk_target_chars, chunk_min_chars, chunk_overlap
+                        )
                     ]
 
                     if chunks:
@@ -236,7 +247,7 @@ def train_ivfpq_index(
                                 texts_buf.clear()
                                 if train_total >= train_samples:
                                     break
-                    
+
                     if train_total + len(texts_buf) >= train_samples:
                         break
                 finally:
@@ -244,16 +255,16 @@ def train_ivfpq_index(
                         fobj.close()
                     except Exception:
                         pass
-            
+
             if train_total + len(texts_buf) >= train_samples:
                 break
-    
+
     # Flush remaining buffer
     if texts_buf and sum(x.shape[0] for x in X_train_list) < train_samples:
         Xb = _flush_train(texts_buf)
         X_train_list.append(Xb)
         texts_buf.clear()
-    
+
     samples_prog.finish()
 
     def flat_fallback() -> faiss.Index:
@@ -273,7 +284,7 @@ def train_ivfpq_index(
     X_train = np.vstack(X_train_list)
     if X_train.shape[0] > train_samples:
         X_train = X_train[:train_samples]
-    
+
     n_train = int(X_train.shape[0])
     _eprint(f"[train] chunk training samples: target={train_samples} collected={n_train}")
 
@@ -283,7 +294,7 @@ def train_ivfpq_index(
     min_for_micro = 256
     min_for_pq = 39 * k
     m_candidate = safe_pq_m(chunk_dim, pq_m)
-    
+
     # Check if we have enough data for IVF-PQ
     if n_train < max(min_for_micro, min_for_pq, 100 * m_candidate):
         _eprint(f"[train] not enough samples for IVF-PQ (n={n_train}); using FLAT IP")
@@ -293,12 +304,16 @@ def train_ivfpq_index(
     eff_nlist = _effective_nlist(n_train, ivf_nlist, user_forced=ivf_nlist_forced)
     max_by_samples = max(1, n_train // 40)
     if eff_nlist > max_by_samples:
-        _eprint(f"[train] note: reducing nlist {eff_nlist} -> {max_by_samples} due to limited samples (n={n_train})")
+        _eprint(
+            f"[train] note: reducing nlist {eff_nlist} -> {max_by_samples} due to limited samples (n={n_train})"
+        )
         eff_nlist = max_by_samples
-    
+
     # Re-check adequacy with final nlist
     if eff_nlist < 8 or n_train < max(min_for_pq, 50 * eff_nlist, 100 * m_candidate):
-        _eprint(f"[train] nlist/m under-sampled (n={n_train}, nlist={eff_nlist}, m={m_candidate}); using FLAT IP")
+        _eprint(
+            f"[train] nlist/m under-sampled (n={n_train}, nlist={eff_nlist}, m={m_candidate}); using FLAT IP"
+        )
         return flat_fallback()
 
     # Train IVF-PQ
@@ -306,10 +321,10 @@ def train_ivfpq_index(
     if m != pq_m:
         _eprint(f"[train] note: adjusted pq_m {pq_m} -> {m} to divide dim={chunk_dim}")
     _eprint(f"[train] training IVF-PQ: nlist={eff_nlist} m={m} (dim={chunk_dim})")
-    
+
     try:
         new_chunk_index = ivfpq_index(chunk_dim, nlist=eff_nlist, m=m, bits=pq_bits)
-        
+
         # Suppress FAISS verbosity
         try:
             if hasattr(new_chunk_index, "verbose"):
@@ -318,7 +333,7 @@ def train_ivfpq_index(
                 faiss.cvar.verbose = False
         except Exception:
             pass
-        
+
         _phase("IVF-PQ: train centroids and PQ codebooks using collected embeddings")
         pulse = _Pulse(
             f"[train] IVF-PQ (nlist={eff_nlist}, m={m}): k-means/codebook fitting",
@@ -329,11 +344,11 @@ def train_ivfpq_index(
             new_chunk_index.train(X_train)
         finally:
             pulse.stop()
-        
+
         # Verify training succeeded
         if not getattr(new_chunk_index, "is_trained", False):
             raise RuntimeError("IVF-PQ index not trained (is_trained=False)")
-        
+
         # Set nprobe
         auto_set_nprobe(new_chunk_index, nprobe)
         chunk_index = faiss.IndexIDMap2(new_chunk_index)

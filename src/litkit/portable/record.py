@@ -28,7 +28,18 @@ def model_record(embedder):
     }
 
 
-def settings_record(target, minimum, overlap, tables, table_limit, paper, chunk):
+def settings_record(
+    target,
+    minimum,
+    overlap,
+    tables,
+    table_limit,
+    paper,
+    chunk,
+    *,
+    include_figures,
+    max_figure_chars,
+):
     return dict(
         litkit_version=__version__,
         chunk_target_chars=target,
@@ -36,6 +47,8 @@ def settings_record(target, minimum, overlap, tables, table_limit, paper, chunk)
         chunk_overlap=overlap,
         include_tables=tables,
         max_table_chars=table_limit,
+        include_figures=include_figures,
+        max_figure_chars=max_figure_chars,
         paper_model=model_record(paper),
         chunk_model=model_record(chunk),
     )

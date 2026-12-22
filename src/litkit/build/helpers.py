@@ -32,13 +32,13 @@ def pack_paragraphs(
 ) -> list[str]:
     """Greedy pack paragraphs, then add a small character overlap between
     consecutive chunks to reduce claim-splitting.
-    
+
     Args:
         paras: List of paragraph strings to pack
         max_chars: Target maximum characters per chunk
         min_chars: Minimum characters per chunk (short chunks merge with previous)
         overlap_chars: Character overlap between consecutive chunks
-    
+
     Returns:
         List of packed chunk strings
     """
@@ -86,7 +86,9 @@ class PackedChunk(tuple):
         return obj
 
 
-def pack_body(meta: ArticleMeta, max_chars: int, min_chars: int, overlap_chars: int) -> list[PackedChunk]:
+def pack_body(
+    meta: ArticleMeta, max_chars: int, min_chars: int, overlap_chars: int
+) -> list[PackedChunk]:
     """Pack the body for indexing and training, keeping overlap within one page and section."""
     body_paras = meta["paragraphs"]
     if body_paras:
@@ -100,11 +102,17 @@ def pack_body(meta: ArticleMeta, max_chars: int, min_chars: int, overlap_chars: 
     else:
         return []
 
-    markers = meta.get("paragraph_citations", {}) if body_paras else {0: meta.get("abstract_citations", [])}
+    markers = (
+        meta.get("paragraph_citations", {})
+        if body_paras
+        else {0: meta.get("abstract_citations", [])}
+    )
     chunks: list[PackedChunk] = []
-    for (page, section), group in groupby(
+    # Each figure stands alone, even if adjacent captions or prose share its label.
+    figures = set(meta.get("figure_paragraphs", ()))
+    for (page, section, _), group in groupby(
         enumerate(zip(pages, sections, paragraphs, strict=True)),
-        key=lambda item: item[1][:2],
+        key=lambda item: (item[1][0], item[1][1], item[0] if item[0] in figures else None),
     ):
         texts: list[str] = []
         anchors: list[tuple[int, int, str]] = []
@@ -125,7 +133,7 @@ def pack_body(meta: ArticleMeta, max_chars: int, min_chars: int, overlap_chars: 
             chunk = PackedChunk(text, page, section)
             end = offset + len(base)
             left = end - len(text)
-            within = anchors[bisect_left(starts, left):bisect_left(starts, end)]
+            within = anchors[bisect_left(starts, left) : bisect_left(starts, end)]
             chunk.citations = tuple(dict.fromkeys(rid for _, b, rid in within if b <= end))
             chunks.append(chunk)
             previous = base
@@ -145,21 +153,25 @@ def article_passages(meta, paper_text, target, minimum, overlap):
     """Yield the stable ordinal, text, page, section and citations for each vector."""
     abstract_refs = tuple(dict.fromkeys(rid for _, _, rid in meta.get("abstract_citations", [])))
     if paper_text:
-        yield -1, paper_text, None, "Abstract" if (meta.get("abstract") or "").strip() else None, abstract_refs
+        yield -1, paper_text, None, (
+            "Abstract" if (meta.get("abstract") or "").strip() else None
+        ), abstract_refs
     for ordinal, chunk in enumerate(pack_body(meta, target, minimum, overlap)):
-        yield ordinal, chunk[0], chunk[1], getattr(chunk, "section", None), getattr(chunk, "citations", ())
+        yield ordinal, chunk[0], chunk[1], getattr(chunk, "section", None), getattr(
+            chunk, "citations", ()
+        )
 
 
 def dedupe_papers_with_doc_ids(
     ids: list[int], texts: list[str], doc_ids: list[str], *, keep_last: bool = False
 ) -> tuple[list[int], list[str], list[str]]:
     """Return aligned values in first-ID order, optionally retaining later revisions.
-    
+
     Args:
         ids: Paper database IDs
         texts: Paper text (title + abstract)
         doc_ids: Content-addressed document IDs
-    
+
     Returns:
         Tuple of (unique_ids, unique_texts, unique_doc_ids)
     """
@@ -174,13 +186,13 @@ def dedupe_chunks_with_doc_ids(
     ids: list[int], texts: list[str], paper_doc_ids: list[str], ords: list[int]
 ) -> tuple[list[int], list[str], list[str], list[int]]:
     """Keep the first occurrence of each id; return aligned id/text/paper_doc_id/ord lists.
-    
+
     Args:
         ids: Chunk database IDs
         texts: Chunk text content
         paper_doc_ids: Parent paper document IDs
         ords: Chunk ordinals within papers
-    
+
     Returns:
         Tuple of (unique_ids, unique_texts, unique_paper_doc_ids, unique_ords)
     """
@@ -207,7 +219,7 @@ def ensure_parent(path: Path) -> None:
 
 def maybe_fsync_dir(p: Path) -> None:
     """Optional: fsync the containing directory for extra safety on some NFS setups.
-    
+
     Controlled by env var LITKIT_SEGMENT_FSYNC_DIR (default "1" = enabled).
     """
     if os.environ.get("LITKIT_SEGMENT_FSYNC_DIR", "1") != "1":
