@@ -27,6 +27,7 @@ from litkit.index import (
 )
 from litkit.ingest import iter_tar_paths
 from litkit.ingest.ingest import (
+    DEFAULT_MAX_FIGURE_CHARS,
     DEFAULT_MAX_TABLE_CHARS,
     count_tar_xml_members,
     iter_tar_xml_streams,
@@ -102,6 +103,8 @@ def train_ivfpq_index(
     chunk_overlap: int = 200,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
+    include_figures: bool = False,
+    max_figure_chars: int = DEFAULT_MAX_FIGURE_CHARS,
     chunk_embed_bs: int = 64,
     # Training budget
     train_samples: int = TRAIN_CHUNK_SAMPLES,
@@ -215,6 +218,8 @@ def train_ivfpq_index(
                         member.name,
                         include_tables=include_tables,
                         max_table_chars=max_table_chars,
+                        include_figures=include_figures,
+                        max_figure_chars=max_figure_chars,
                     )
                     if not meta:
                         continue

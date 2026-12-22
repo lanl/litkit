@@ -631,6 +631,12 @@ def validate_settings(settings, mode):
         raise ValueError("Supply the LitKit version in the build settings")
     if not isinstance(settings["include_tables"], bool):
         raise ValueError("include_tables must be a boolean")
+    if not isinstance(settings.get("include_figures", False), bool):
+        raise ValueError("include_figures must be a boolean")
+    if settings.get("include_figures") or "max_figure_chars" in settings:
+        limit = settings.get("max_figure_chars")
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("max_figure_chars must be a positive integer")
     for key in ("chunk_target_chars", "chunk_min_chars", "chunk_overlap", "max_table_chars"):
         if type(settings[key]) is not int:
             raise ValueError(f"{key} must be an integer")

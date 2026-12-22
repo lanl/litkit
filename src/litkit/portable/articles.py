@@ -29,7 +29,9 @@ def passages(meta, settings):
 
 
 def parser_options(settings):
-    return {key: settings[key] for key in ("include_tables", "max_table_chars")}
+    # Releases predating figure support use the parser's default (off).
+    keys = ("include_tables", "max_table_chars", "include_figures", "max_figure_chars")
+    return {key: settings[key] for key in keys if key in settings}
 
 
 def license_allowed(meta, manifest):

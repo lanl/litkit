@@ -108,9 +108,11 @@ def pack_body(
         else {0: meta.get("abstract_citations", [])}
     )
     chunks: list[PackedChunk] = []
-    for (page, section), group in groupby(
+    # Each figure stands alone, even if adjacent captions or prose share its label.
+    figures = set(meta.get("figure_paragraphs", ()))
+    for (page, section, _), group in groupby(
         enumerate(zip(pages, sections, paragraphs, strict=True)),
-        key=lambda item: item[1][:2],
+        key=lambda item: (item[1][0], item[1][1], item[0] if item[0] in figures else None),
     ):
         texts: list[str] = []
         anchors: list[tuple[int, int, str]] = []

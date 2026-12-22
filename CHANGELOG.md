@@ -6,6 +6,9 @@ internal versions are summarized under 0.3.33.
 
 ## [Unreleased]
 
+### Added
+- Use `--include-figures` to search JATS figure captions as separate passages with figure labels, page numbers when available and citation links. Set `--max-figure-chars` to change the 4000-character limit. To add captions to previously indexed papers, rebuild from the original archives with `--rebuild --include-figures`. (#82)
+
 ### Changed
 - The Python distribution is now `chatty-litkit`. The command remains `litkit` and the Python import remains `litkit`.
 

@@ -862,6 +862,7 @@ CKPT_EVERY = 500  # checkpoint scan progress every N processed files
 BODY_MIN_CHARS = 300
 CHUNK_TARGET_CHARS = 1200
 CHUNK_OVERLAP_CHARS = 200
+MAX_FIGURE_CHARS_DEFAULT = 4000
 MAX_TABLE_CHARS_DEFAULT = 4000
 STAGE1_MODES = ("specter2", "mpnet", "none")
 DEFAULT_STAGE1_MODE = "specter2"
@@ -1121,6 +1122,8 @@ def iter_tar_articles(
     *,
     include_tables: bool = False,
     max_table_chars: int = MAX_TABLE_CHARS_DEFAULT,
+    include_figures: bool = False,
+    max_figure_chars: int = MAX_FIGURE_CHARS_DEFAULT,
 ) -> Iterator[tuple["TarMemberMeta | SimpleNamespace", "ArticleMeta"]]:
     """Unified iterator over articles in a tar file.
 
@@ -1148,6 +1151,8 @@ def iter_tar_articles(
             workers=parse_workers,
             include_tables=include_tables,
             max_table_chars=max_table_chars,
+            include_figures=include_figures,
+            max_figure_chars=max_figure_chars,
         ):
             yield member_meta, article_meta
     else:
@@ -1159,6 +1164,8 @@ def iter_tar_articles(
                     tarinfo.name,
                     include_tables=include_tables,
                     max_table_chars=max_table_chars,
+                    include_figures=include_figures,
+                    max_figure_chars=max_figure_chars,
                 )
                 if article_meta is not None:
                     # Wrap TarInfo in SimpleNamespace for consistent interface
@@ -1619,6 +1626,8 @@ def _build_or_update_indices(args):
 
     include_tables = bool(getattr(args, "include_tables", False))
     max_table_chars = int(getattr(args, "max_table_chars", MAX_TABLE_CHARS_DEFAULT))
+    include_figures = bool(getattr(args, "include_figures", False))
+    max_figure_chars = int(getattr(args, "max_figure_chars", MAX_FIGURE_CHARS_DEFAULT))
 
     # If IVF-PQ needs training, run training pass (one-time)
     if needs_training:
@@ -1643,6 +1652,8 @@ def _build_or_update_indices(args):
             chunk_overlap=int(getattr(args, "chunk_overlap", CHUNK_OVERLAP_CHARS)),
             include_tables=include_tables,
             max_table_chars=max_table_chars,
+            include_figures=include_figures,
+            max_figure_chars=max_figure_chars,
             chunk_embed_bs=args.chunk_embed_bs,
             train_samples=TRAIN_CHUNK_SAMPLES,
             batch_train_flush=BATCH_TRAIN_FLUSH,
@@ -1714,6 +1725,8 @@ def _build_or_update_indices(args):
         parse_workers=args.parse_workers,
         include_tables=include_tables,
         max_table_chars=max_table_chars,
+        include_figures=include_figures,
+        max_figure_chars=max_figure_chars,
     )
 
     # Final commit + ensure on-disk indices are current *before* sanity
@@ -2146,6 +2159,21 @@ def main():
     )
 
     ap.add_argument(
+        "--include-figures",
+        action=argparse.BooleanOptionalAction,
+        default=os.environ.get("LITKIT_INCLUDE_FIGURES", "0").strip().lower()
+        in ("1", "true", "yes"),
+        help="Index each JATS figure label and caption as a separate passage "
+        "(default off, or set LITKIT_INCLUDE_FIGURES=1).",
+    )
+    ap.add_argument(
+        "--max-figure-chars",
+        type=int,
+        default=os.environ.get("LITKIT_MAX_FIGURE_CHARS", MAX_FIGURE_CHARS_DEFAULT),
+        help=f"Maximum characters per figure including its label (default {MAX_FIGURE_CHARS_DEFAULT}).",
+    )
+
+    ap.add_argument(
         "--max-out-tokens",
         type=int,
         default=None,
@@ -2436,6 +2464,8 @@ def main():
 
     if args.max_table_chars <= 0:
         sys.exit("[args] ERROR: --max-table-chars must be a positive integer.")
+    if args.max_figure_chars <= 0:
+        sys.exit("[args] ERROR: --max-figure-chars must be a positive integer.")
     if args.limit is not None and args.limit < 0:
         if args.json:
             from litkit.retrieval.cli_commands import emit_cli_error

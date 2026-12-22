@@ -16,6 +16,7 @@ from litkit.ingest.ingest import (
     CHUNK_OVERLAP_CHARS,
     # Constants
     CHUNK_TARGET_CHARS,
+    DEFAULT_MAX_FIGURE_CHARS,
     DEFAULT_MAX_TABLE_CHARS,
     SMALL_FORMULA_MAX_CHARS,
     # Type definitions
@@ -46,6 +47,7 @@ __all__ = [
     "CHUNK_TARGET_CHARS",
     "BODY_MIN_CHARS",
     "CHUNK_OVERLAP_CHARS",
+    "DEFAULT_MAX_FIGURE_CHARS",
     "DEFAULT_MAX_TABLE_CHARS",
     "SMALL_FORMULA_MAX_CHARS",
     # XML parsing

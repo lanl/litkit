@@ -62,6 +62,7 @@ logger = logging.getLogger(__name__)
 CHUNK_TARGET_CHARS = 1200
 BODY_MIN_CHARS = 300
 CHUNK_OVERLAP_CHARS = 200
+DEFAULT_MAX_FIGURE_CHARS = 4000
 DEFAULT_MAX_TABLE_CHARS = 4000
 SMALL_FORMULA_MAX_CHARS = 300
 
@@ -88,7 +89,8 @@ _BLOCK_TAGS = frozenset(
         "label",
     }
 )
-_SKIP_IN_PROSE_TAGS = frozenset({"ref-list", "fig", "caption", "table-wrap", "table-wrap-group"})
+_FLOAT_TAGS = frozenset({"fig", "fig-group", "table-wrap", "table-wrap-group"})
+_SKIP_IN_PROSE_TAGS = _FLOAT_TAGS | {"ref-list", "caption", "supplementary-material"}
 _CLOSING_PUNCT = frozenset(".,;:!?)]}")
 _MAX_COLSPAN = 16
 
@@ -108,7 +110,7 @@ class ArticleMeta(TypedDict):
         Abstract text with whitespace normalized; empty string if missing.
     paragraphs : list[str]
         Nonempty, whitespace-normalized body paragraphs in document order,
-        excluding figures/tables/captions/refs.
+        optionally including figure captions and tables.
     """
 
     pmid: str
@@ -126,6 +128,7 @@ class ArticleMeta(TypedDict):
     references: NotRequired[list[dict[str, str]]]
     paragraph_citations: NotRequired[dict[int, list[tuple[int, int, str]]]]
     abstract_citations: NotRequired[list[tuple[int, int, str]]]
+    figure_paragraphs: NotRequired[list[int]]
     paragraph_pages: NotRequired[list[int | None]]
     paragraph_sections: NotRequired[list[str | None]]
     doi: NotRequired[str]
@@ -258,7 +261,7 @@ def _append_inline_token(parts: list[str], token: str) -> None:
 def _extract_prose_text(
     node: etree._Element,
     *,
-    nested_tables: list[etree._Element] | None = None,
+    nested_floats: list[etree._Element] | None = None,
     citations: list[tuple[int, int, str]] | None = None,
 ) -> str:
     """Extract normalized prose text from a JATS node, cleaning embedded math formulas."""
@@ -294,13 +297,8 @@ def _extract_prose_text(
                     parts.append(math)
                     parts.append(" ")
             elif tag in _SKIP_IN_PROSE_TAGS:
-                if nested_tables is not None:
-                    if tag == "table-wrap":
-                        nested_tables.append(child)
-                    elif tag == "table-wrap-group":
-                        for sub in child:
-                            if _localname(sub.tag) == "table-wrap":
-                                nested_tables.append(sub)
+                if nested_floats is not None and tag in _FLOAT_TAGS:
+                    nested_floats.append(child)
             elif tag == "xref" and child.get("ref-type") == "bibr" and citations is not None:
                 start = len(parts)
                 _walk(child)
@@ -357,7 +355,7 @@ def _truncate_text(text: str, max_chars: int) -> str:
 
 
 class _CitedText(str):
-    """Rendered table text with position-preserving bibliographic cross-references."""
+    """Rendered text with position-preserving bibliographic cross-references."""
 
     citations: list[tuple[int, int, str]]
 
@@ -367,7 +365,7 @@ class _CitedText(str):
         return result
 
 
-def _table_text(node: etree._Element, *, cell: bool = False) -> str:
+def _cited_text(node: etree._Element, *, cell: bool = False) -> str:
     markers: list[tuple[int, int, str]] = []
     text = _extract_prose_text(node, citations=markers)
     if cell and "|" in text:
@@ -378,7 +376,7 @@ def _table_text(node: etree._Element, *, cell: bool = False) -> str:
     return _CitedText(text, markers) if markers else text
 
 
-def _join_table(parts: list[str], sep: str) -> str:
+def _join_cited(parts: list[str], sep: str) -> str:
     text = sep.join(parts)
     markers: list[tuple[int, int, str]] = []
     offset = 0
@@ -389,13 +387,20 @@ def _join_table(parts: list[str], sep: str) -> str:
     return _CitedText(text, markers) if markers else text
 
 
-def _limit_table(text: str, limit: int) -> str:
+def _limit_cited(text: str, limit: int) -> str:
     result = _truncate_text(text, limit)
     if isinstance(text, _CitedText) and result != text:
         # Truncation replaces the omitted suffix with an ellipsis.
         kept = len(result.removesuffix("...").rstrip())
         return _CitedText(result, [(a, b, rid) for a, b, rid in text.citations if b <= kept])
     return result
+
+
+def _caption_text(label: str, caption: str) -> str:
+    if not label or not caption:
+        return caption or label
+    sep = " " if label[-1] in ".:;" else ": "
+    return _join_cited([label, caption], sep)
 
 
 def _linearize_table_wrap(
@@ -425,9 +430,9 @@ def _linearize_table_wrap(
         if not tag:
             continue
         if tag == "label" and not label:
-            label = _table_text(child)
+            label = _cited_text(child)
         elif tag == "caption" and not caption:
-            caption = _table_text(child)
+            caption = _cited_text(child)
         elif tag == "table" and table_el is None:
             table_el = child
         elif tag == "alternatives":
@@ -444,11 +449,7 @@ def _linearize_table_wrap(
         elif tag == "table-wrap-foot":
             foot_els.append(child)
 
-    if label and caption:
-        sep = " " if label[-1] in ".:;" else ": "
-        title_line = _join_table([label, caption], sep)
-    else:
-        title_line = caption or label
+    title_line = _caption_text(label, caption)
 
     header_rows: list[str] = []
     body_rows: list[str] = []
@@ -475,7 +476,7 @@ def _linearize_table_wrap(
                     continue
                 if ctag != "th":
                     all_th = False
-                cell_text = _table_text(cell, cell=True)
+                cell_text = _cited_text(cell, cell=True)
                 cells.append(cell_text)
                 row_chars += len(cell_text) + 3
                 colspan_raw = (cell.get("colspan") or "").strip()
@@ -489,7 +490,7 @@ def _linearize_table_wrap(
                     break
             if not cells or not any(cells):
                 return
-            row_line = _join_table(["| ", _join_table(cells, " | "), " |"], "")
+            row_line = _join_cited(["| ", _join_cited(cells, " | "), " |"], "")
             max_cols = max(max_cols, len(cells))
             scanned += len(row_line) + 1
             if in_thead or (all_th and not body_rows):
@@ -534,7 +535,7 @@ def _linearize_table_wrap(
         for p in para_els:
             if truncated:
                 break
-            line = _table_text(p)
+            line = _cited_text(p)
             if not line:
                 continue
             body_rows.append(line)
@@ -546,7 +547,7 @@ def _linearize_table_wrap(
     foot_lines: list[str] = []
     if not truncated:
         for foot in foot_els:
-            foot_text = _table_text(foot)
+            foot_text = _cited_text(foot)
             if foot_text:
                 foot_lines.append(foot_text)
                 scanned += len(foot_text) + 1
@@ -561,16 +562,16 @@ def _linearize_table_wrap(
     prefix_lines = [line for line in (title_line, *header_rows, sep_line) if line]
     data_lines = body_rows + foot_lines
     all_lines = prefix_lines + data_lines
-    full_text = _join_table(all_lines, "\n")
+    full_text = _join_cited(all_lines, "\n")
 
     if not truncated and len(full_text) <= min(max_chars, chunk_chars):
         return [full_text]
 
     if max_chars <= chunk_chars or not data_lines:
         if len(full_text) > max_chars:
-            return [_limit_table(full_text, max_chars)]
+            return [_limit_cited(full_text, max_chars)]
         if truncated:
-            return [_limit_table(_join_table([full_text, "..."], "\n"), max_chars)]
+            return [_limit_cited(_join_cited([full_text, "..."], "\n"), max_chars)]
         return [full_text]
 
     # Split larger tables on row boundaries so each segment fits comfortably in the
@@ -591,17 +592,17 @@ def _linearize_table_wrap(
     cur_len = sum(len(line) for line in cur_lines) + max(0, len(cur_lines) - 1)
     # Handle oversized prefix itself gracefully.
     if cur_len > max_chars:
-        return [_limit_table(_join_table(cur_lines, "\n"), max_chars)]
+        return [_limit_cited(_join_cited(cur_lines, "\n"), max_chars)]
 
     has_data_in_cur = False
     for line in data_lines:
         add_len = len(line) + (1 if cur_lines else 0)
         if has_data_in_cur and cur_len + add_len > chunk_chars:
-            seg = _join_table(cur_lines, "\n")
+            seg = _join_cited(cur_lines, "\n")
             if total_chars + len(seg) > max_chars:
                 rem = max_chars - total_chars
                 if rem > 0:
-                    trunc = _limit_table(seg, rem)
+                    trunc = _limit_cited(seg, rem)
                     segments.append(trunc)
                     total_chars += len(trunc)
                 hit_limit = True
@@ -617,7 +618,7 @@ def _linearize_table_wrap(
         if total_chars + cur_len + add_len > max_chars:
             if not segments and not has_data_in_cur:
                 cur_lines.append(line)
-                seg = _limit_table(_join_table(cur_lines, "\n"), max_chars)
+                seg = _limit_cited(_join_cited(cur_lines, "\n"), max_chars)
                 segments.append(seg)
                 total_chars += len(seg)
                 cur_lines = []
@@ -629,11 +630,11 @@ def _linearize_table_wrap(
         has_data_in_cur = True
 
     if cur_lines and (has_data_in_cur or not segments):
-        seg = _join_table(cur_lines, "\n")
+        seg = _join_cited(cur_lines, "\n")
         rem = max_chars - total_chars
         if rem > 0:
             if len(seg) > rem:
-                seg = _limit_table(seg, rem)
+                seg = _limit_cited(seg, rem)
                 hit_limit = True
             segments.append(seg)
             total_chars += len(seg)
@@ -643,9 +644,9 @@ def _linearize_table_wrap(
         if not last.endswith("..."):
             rem = max_chars - (total_chars - len(last))
             if len(last) + 4 <= rem:
-                segments[-1] = _join_table([last, "..."], "\n")
+                segments[-1] = _join_cited([last, "..."], "\n")
             else:
-                segments[-1] = _limit_table(_join_table([last, "..."], "\n"), rem)
+                segments[-1] = _limit_cited(_join_cited([last, "..."], "\n"), rem)
 
     return [s for s in segments if s]
 
@@ -815,12 +816,14 @@ def parse_jats(
     *,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
+    include_figures: bool = False,
+    max_figure_chars: int = DEFAULT_MAX_FIGURE_CHARS,
 ) -> ArticleMeta:
     """Parse JATS (N)XML article in a single lxml pass into metadata and body chunks.
 
     Extracts <tex-math> from <inline-formula> and <disp-formula> (attaching small
     display equations to surrounding prose on the same page and section), optionally
-    linearizes <table-wrap> elements bounded by `max_table_chars`, populates optional
+    includes bounded tables and figure captions, populates optional
     paper metadata (`doi`, `year`, `authors`, `journal`) and chunk `section` labels,
     attributes PDF content to enclosing <sec sec-type="page"> physical page numbers,
     and excludes <ref-list>.
@@ -846,6 +849,7 @@ def parse_jats(
     paragraph_citations: dict[int, list[tuple[int, int, str]]] = {}
     abstract_citations: list[tuple[int, int, str]] = []
     paras: list[str] = []
+    figure_paragraphs: list[int] = []
     pages: list[int | None] = []
     sections: list[str | None] = []
     prev_is_prose = False
@@ -888,14 +892,39 @@ def parse_jats(
         prev_section = section
 
     def _emit_table_wrap(tw: etree._Element, page: int | None) -> None:
-        if not include_tables:
-            return
         _flush_pending_formula()
         table_section = _extract_table_section_label(tw)
         for seg in _linearize_table_wrap(tw, max_chars=max_table_chars):
             if isinstance(seg, _CitedText):
                 paragraph_citations[len(paras)] = seg.citations
             _emit_item(str(seg), page, table_section, is_prose=False)
+
+    def _emit_figure(fig: etree._Element, page: int | None) -> None:
+        caption_node = fig.find("{*}caption")
+        if caption_node is None or max_figure_chars <= 0:
+            return
+        caption = _cited_text(caption_node)
+        if not caption:
+            return
+        label_node = fig.find("{*}label")
+        label = _cited_text(label_node) if label_node is not None else ""
+        text = _limit_cited(_caption_text(label, caption), max_figure_chars)
+        _flush_pending_formula()
+        figure_paragraphs.append(len(paras))
+        if isinstance(text, _CitedText) and text.citations:
+            paragraph_citations[len(paras)] = text.citations
+        section = label.rstrip(".:;").strip() or "Figure"
+        _emit_item(str(text), page, section, is_prose=False)
+
+    def _emit_float(node: etree._Element, page: int | None) -> None:
+        tag = _localname(node.tag)
+        if tag == "fig" and include_figures:
+            _emit_figure(node, page)
+        elif tag == "table-wrap" and include_tables:
+            _emit_table_wrap(node, page)
+        elif tag in ("fig-group", "table-wrap-group", "floats-group"):
+            for child in node:
+                _emit_float(child, page)
 
     def _walk_front(
         node: etree._Element,
@@ -985,7 +1014,7 @@ def parse_jats(
             if tag == "ref-list":
                 _add_references(child)
                 continue
-            if tag in ("fig", "caption"):
+            if tag in ("caption", "supplementary-material"):
                 continue
             if tag == "sec":
                 if child.get("sec-type") == "page":
@@ -1012,11 +1041,11 @@ def parse_jats(
                     if next_section != current_section:
                         _flush_pending_formula()
             elif tag == "p":
-                nested_tables: list[etree._Element] = []
+                nested_floats: list[etree._Element] = []
                 markers: list[tuple[int, int, str]] = []
                 text = _extract_prose_text(
                     child,
-                    nested_tables=nested_tables if include_tables else None,
+                    nested_floats=nested_floats if include_tables or include_figures else None,
                     citations=markers,
                 )
                 if text:
@@ -1036,8 +1065,8 @@ def parse_jats(
                     if markers:
                         paragraph_citations[len(paras)] = markers
                     _emit_item(text, current_page, current_section, is_prose=True)
-                for tw in nested_tables:
-                    _emit_table_wrap(tw, current_page)
+                for node in nested_floats:
+                    _emit_float(node, current_page)
             elif tag == "disp-formula":
                 eq = _extract_formula(child, display=True, allow_fallback=False)
                 if not eq:
@@ -1068,22 +1097,10 @@ def parse_jats(
                 else:
                     _flush_pending_formula()
                     _emit_item(eq, current_page, current_section, is_prose=False)
-            elif tag == "table-wrap":
-                _emit_table_wrap(child, current_page)
+            elif tag in _FLOAT_TAGS:
+                _emit_float(child, current_page)
             else:
                 _walk_body(child, current_page, current_section)
-
-    def _walk_floats(node: etree._Element) -> None:
-        if not include_tables:
-            return
-        for child in node:
-            tag = _localname(child.tag)
-            if not tag:
-                continue
-            if tag == "table-wrap":
-                _emit_table_wrap(child, None)
-            elif tag == "table-wrap-group":
-                _walk_floats(child)
 
     def _walk_root(node: etree._Element) -> None:
         nonlocal pmid, pmcid, doi, title_from_group, title_fallback, abstract, references
@@ -1106,7 +1123,7 @@ def parse_jats(
                 _walk_body(child, None, None)
                 _flush_pending_formula()
             elif tag == "floats-group":
-                _walk_floats(child)
+                _emit_float(child, None)
             elif tag == "article-id":
                 pub_type = (child.get("pub-id-type") or "").lower()
                 if pub_type == "pmid" and not pmid:
@@ -1171,6 +1188,8 @@ def parse_jats(
     meta["publication_types"], meta["retracted"] = classify(labels)
     if references is not None:
         meta["references"] = references
+    if figure_paragraphs:
+        meta["figure_paragraphs"] = figure_paragraphs
     if paragraph_citations:
         meta["paragraph_citations"] = paragraph_citations
     if abstract_citations:
@@ -1331,6 +1350,8 @@ def parse_xml_fileobj(
     *,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
+    include_figures: bool = False,
+    max_figure_chars: int = DEFAULT_MAX_FIGURE_CHARS,
 ) -> ArticleMeta | None:
     """Parse a single XML/JATS/PubMed record from an open binary file-like object.
 
@@ -1348,7 +1369,11 @@ def parse_xml_fileobj(
     include_tables : bool
         When True, linearize JATS <table-wrap> elements into indexable text.
     max_table_chars : int
-        Maximum total characters emitted per <table-wrap> when `include_tables` is True.
+        Maximum total characters emitted per <table-wrap> when enabled.
+    include_figures : bool
+        Emit JATS figure captions as standalone passages.
+    max_figure_chars : int
+        Maximum characters per figure, including its label.
 
     Returns:
     -------
@@ -1378,6 +1403,8 @@ def parse_xml_fileobj(
         member_name,
         include_tables=include_tables,
         max_table_chars=max_table_chars,
+        include_figures=include_figures,
+        max_figure_chars=max_figure_chars,
     )
 
 
@@ -1387,6 +1414,8 @@ def _parse_tree(
     *,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
+    include_figures: bool = False,
+    max_figure_chars: int = DEFAULT_MAX_FIGURE_CHARS,
 ) -> ArticleMeta | None:
     root = tree.getroot()
     if root is None:
@@ -1398,6 +1427,8 @@ def _parse_tree(
             member_name,
             include_tables=include_tables,
             max_table_chars=max_table_chars,
+            include_figures=include_figures,
+            max_figure_chars=max_figure_chars,
         )
     else:
         meta = parse_pubmed(tree)
@@ -1408,6 +1439,8 @@ def _parse_tree(
                 member_name,
                 include_tables=include_tables,
                 max_table_chars=max_table_chars,
+                include_figures=include_figures,
+                max_figure_chars=max_figure_chars,
             )
     if not (meta["title"] or meta["abstract"] or meta["paragraphs"]):
         return None
@@ -1656,6 +1689,8 @@ def _parse_xml_bytes(
     *,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
+    include_figures: bool = False,
+    max_figure_chars: int = DEFAULT_MAX_FIGURE_CHARS,
 ) -> tuple[ArticleMeta | None, int]:
     """Parse XML from bytes. Thread-safe worker function.
 
@@ -1678,6 +1713,8 @@ def _parse_xml_bytes(
             member_name,
             include_tables=include_tables,
             max_table_chars=max_table_chars,
+            include_figures=include_figures,
+            max_figure_chars=max_figure_chars,
         )
     except Exception:
         result = None
@@ -1717,6 +1754,8 @@ def parallel_iter_tar_articles(
     *,
     include_tables: bool = False,
     max_table_chars: int = DEFAULT_MAX_TABLE_CHARS,
+    include_figures: bool = False,
+    max_figure_chars: int = DEFAULT_MAX_FIGURE_CHARS,
 ) -> Iterator[tuple[TarMemberMeta, ArticleMeta]]:
     """Iterate over articles in a tar file, parsing XML in parallel.
 
@@ -1738,7 +1777,11 @@ def parallel_iter_tar_articles(
     include_tables : bool
         When True, linearize JATS <table-wrap> elements into indexable text.
     max_table_chars : int
-        Maximum total characters emitted per <table-wrap> when `include_tables` is True.
+        Maximum total characters emitted per <table-wrap> when enabled.
+    include_figures : bool
+        Emit JATS figure captions as standalone passages.
+    max_figure_chars : int
+        Maximum characters per figure, including its label.
 
     Yields
     ------
@@ -1770,13 +1813,15 @@ def parallel_iter_tar_articles(
                 except (tarfile.TarError, OSError, EOFError) as e:
                     logger.warning("[tar] cannot read %s from %s: %s", member.name, tar_path, e)
                     continue
-                if include_tables:
+                if include_tables or include_figures:
                     future = pool.submit(
                         _parse_xml_bytes,
                         data,
                         member.name,
                         include_tables=include_tables,
                         max_table_chars=max_table_chars,
+                        include_figures=include_figures,
+                        max_figure_chars=max_figure_chars,
                     )
                 else:
                     future = pool.submit(_parse_xml_bytes, data, member.name)
@@ -1814,6 +1859,7 @@ __all__ = [
     "CHUNK_TARGET_CHARS",
     "BODY_MIN_CHARS",
     "CHUNK_OVERLAP_CHARS",
+    "DEFAULT_MAX_FIGURE_CHARS",
     "DEFAULT_MAX_TABLE_CHARS",
     "SMALL_FORMULA_MAX_CHARS",
     # parsers + helpers
